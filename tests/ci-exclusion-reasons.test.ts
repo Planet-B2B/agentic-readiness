@@ -1,46 +1,44 @@
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { loadBenchmark } from '../src/load.js';
 import { assess } from '../src/score.js';
+import { gitFixture } from './support/git-fixture.js';
 
 const v04Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.4');
 
-const packageJson = JSON.stringify({
-  scripts: { test: 'vitest run', lint: 'eslint .' },
-});
+const nodeProject = {
+  'package.json': JSON.stringify({ scripts: { test: 'vitest run', lint: 'eslint .' } }),
+  'package-lock.json': '{}',
+};
 
-async function gitFixture(files: Record<string, string>): Promise<string> {
-  const repository = await mkdtemp(join(tmpdir(), 'adrb-ci-reasons-'));
-  execFileSync('git', ['-C', repository, 'init', '--quiet']);
-  for (const [path, contents] of Object.entries(files)) {
-    await mkdir(dirname(join(repository, path)), { recursive: true });
-    await writeFile(join(repository, path), contents, 'utf8');
-  }
-  execFileSync('git', ['-C', repository, 'add', '.']);
-  execFileSync('git', [
-    '-C',
-    repository,
-    '-c',
-    'user.name=Fixture',
-    '-c',
-    'user.email=fixture@example.invalid',
-    'commit',
-    '--quiet',
-    '-m',
-    'fixture',
-  ]);
-  return repository;
+interface WorkflowOptions {
+  header?: string[];
+  runner?: string;
+  jobs?: Record<string, string[]>;
 }
 
-async function ciSummaries(files: Record<string, string>): Promise<{
-  environment: { status: string; summary: string };
-  testing: { status: string; summary: string };
-}> {
-  const repository = await gitFixture(files);
+/** Builds a GitHub Actions workflow whose jobs each start with a checkout. */
+function workflow(steps: string[], options: WorkflowOptions = {}): string {
+  const jobs = options.jobs ?? { verify: steps };
+  return [
+    ...(options.header ?? ['on: [pull_request]']),
+    'jobs:',
+    ...Object.entries(jobs).flatMap(([name, jobSteps]) => [
+      `  ${name}:`,
+      `    runs-on: ${options.runner ?? 'ubuntu-latest'}`,
+      '    steps:',
+      '      - uses: actions/checkout@v4',
+      ...jobSteps.map((step) => `      ${step}`),
+    ]),
+  ].join('\n');
+}
+
+async function ciEvidence(
+  files: Record<string, string>,
+): Promise<Record<'environment' | 'testing', { status: string; summary: string }>> {
+  const repository = await gitFixture(files, 'adrb-ci-reasons-');
   try {
     const { benchmark, controls } = await loadBenchmark(v04Root);
     const report = await assess(repository, benchmark, controls, 'pr-creation');
@@ -55,29 +53,24 @@ async function ciSummaries(files: Record<string, string>): Promise<{
   }
 }
 
+const verifySteps = ['- run: npm ci', '- run: npm test', '- run: npm run lint'];
+
 describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
   it('names a cache-guarded install without changing the result', async () => {
-    const { environment, testing } = await ciSummaries({
-      'package.json': packageJson,
-      'package-lock.json': '{}',
-      '.github/workflows/verify.yml': [
-        'on: [pull_request]',
-        'jobs:',
-        '  verify:',
-        '    runs-on: ubuntu-latest',
-        '    steps:',
-        '      - uses: actions/checkout@v4',
-        '      - id: nm-cache',
-        '        uses: actions/cache@v4',
-        '        with:',
-        '          path: node_modules',
-        "          key: nm-${{ hashFiles('package-lock.json') }}",
-        '      - name: Install',
-        "        if: steps.nm-cache.outputs.cache-hit != 'true'",
-        '        run: npm ci',
-        '      - run: npm test',
-        '      - run: npm run lint',
-      ].join('\n'),
+    const { environment, testing } = await ciEvidence({
+      ...nodeProject,
+      '.github/workflows/verify.yml': workflow([
+        '- id: nm-cache',
+        '  uses: actions/cache@v4',
+        '  with:',
+        '    path: node_modules',
+        "    key: nm-${{ hashFiles('package-lock.json') }}",
+        '- name: Install',
+        "  if: steps.nm-cache.outputs.cache-hit != 'true'",
+        '  run: npm ci',
+        '- run: npm test',
+        '- run: npm run lint',
+      ]),
     });
     expect(environment.status).toBe('not_met');
     expect(environment.summary).toContain('strongest execution-group command-class match 2/3');
@@ -92,23 +85,10 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
   });
 
   it('names a dynamic runner label and the shell setting that resolves it', async () => {
-    const workflow = (defaults: string[]) =>
-      [
-        'on: [pull_request]',
-        ...defaults,
-        'jobs:',
-        '  verify:',
-        '    runs-on: pool=${{ github.run_id }}/cpu=2',
-        '    steps:',
-        '      - uses: actions/checkout@v4',
-        '      - run: npm ci',
-        '      - run: npm test',
-        '      - run: npm run lint',
-      ].join('\n');
-    const dynamic = await ciSummaries({
-      'package.json': packageJson,
-      'package-lock.json': '{}',
-      '.github/workflows/verify.yml': workflow([]),
+    const runner = 'pool=${{ github.run_id }}/cpu=2';
+    const dynamic = await ciEvidence({
+      ...nodeProject,
+      '.github/workflows/verify.yml': workflow(verifySteps, { runner }),
     });
     expect(dynamic.environment.status).toBe('not_met');
     expect(dynamic.environment.summary).toContain('3 recognized candidate(s) excluded');
@@ -116,30 +96,26 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
     expect(dynamic.environment.summary).toContain('defaults.run.shell: bash');
     expect(dynamic.testing.summary).toContain('runner label is dynamic');
 
-    const explicitShell = await ciSummaries({
-      'package.json': packageJson,
-      'package-lock.json': '{}',
-      '.github/workflows/verify.yml': workflow(['defaults:', '  run:', '    shell: bash']),
+    const explicitShell = await ciEvidence({
+      ...nodeProject,
+      '.github/workflows/verify.yml': workflow(verifySteps, {
+        runner,
+        header: ['on: [pull_request]', 'defaults:', '  run:', '    shell: bash'],
+      }),
     });
     expect(explicitShell.environment.status).toBe('met');
     expect(explicitShell.testing.status).toBe('met');
   });
 
   it('names package scripts that CI invokes but package.json does not define', async () => {
-    const { testing } = await ciSummaries({
+    const { testing } = await ciEvidence({
       'package.json': JSON.stringify({ scripts: { lint: 'eslint .' } }),
-      '.github/workflows/verify.yml': [
-        'on: [pull_request]',
-        'jobs:',
-        '  verify:',
-        '    runs-on: ubuntu-latest',
-        '    steps:',
-        '      - uses: actions/checkout@v4',
-        '      - run: npm test',
-        '      - run: npm run test:ci',
-        '      - run: npm run build -w packages/app',
-        '      - run: npm run lint',
-      ].join('\n'),
+      '.github/workflows/verify.yml': workflow([
+        '- run: npm test',
+        '- run: npm run test:ci',
+        '- run: npm run build -w packages/app',
+        '- run: npm run lint',
+      ]),
     });
     expect(testing.status).toBe('not_met');
     expect(testing.summary).toContain(
@@ -148,23 +124,15 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
   });
 
   it('explains fan-out jobs that satisfy the classes only in aggregate', async () => {
-    const job = (name: string, command: string) => [
-      `  ${name}:`,
-      '    runs-on: ubuntu-latest',
-      '    steps:',
-      '      - uses: actions/checkout@v4',
-      `      - run: ${command}`,
-    ];
-    const { environment } = await ciSummaries({
-      'package.json': packageJson,
-      'package-lock.json': '{}',
-      '.github/workflows/verify.yml': [
-        'on: [pull_request]',
-        'jobs:',
-        ...job('install', 'npm ci'),
-        ...job('test', 'npm test'),
-        ...job('lint', 'npm run lint'),
-      ].join('\n'),
+    const { environment } = await ciEvidence({
+      ...nodeProject,
+      '.github/workflows/verify.yml': workflow([], {
+        jobs: {
+          install: ['- run: npm ci'],
+          test: ['- run: npm test'],
+          lint: ['- run: npm run lint'],
+        },
+      }),
     });
     expect(environment.status).toBe('not_met');
     expect(environment.summary).toContain(
@@ -173,20 +141,11 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
   });
 
   it('names workflows that do not run on every pull-request update', async () => {
-    const { testing } = await ciSummaries({
-      'package.json': packageJson,
-      '.github/workflows/verify.yml': [
-        'on:',
-        '  pull_request:',
-        '    paths: [src/**]',
-        'jobs:',
-        '  verify:',
-        '    runs-on: ubuntu-latest',
-        '    steps:',
-        '      - uses: actions/checkout@v4',
-        '      - run: npm test',
-        '      - run: npm run lint',
-      ].join('\n'),
+    const { testing } = await ciEvidence({
+      ...nodeProject,
+      '.github/workflows/verify.yml': workflow(verifySteps, {
+        header: ['on:', '  pull_request:', '    paths: [src/**]'],
+      }),
     });
     expect(testing.status).toBe('not_met');
     expect(testing.summary).toContain('workflow does not run on every pull-request update');
@@ -194,20 +153,14 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
   });
 
   it('does not list steps that would not match the control', async () => {
-    const { testing } = await ciSummaries({
+    const { testing } = await ciEvidence({
       'package.json': JSON.stringify({ scripts: { lint: 'eslint .' } }),
-      '.github/workflows/verify.yml': [
-        'on: [pull_request]',
-        'jobs:',
-        '  verify:',
-        '    runs-on: ubuntu-latest',
-        '    steps:',
-        '      - uses: actions/checkout@v4',
-        '      - run: npm run lint',
-        '      - name: Upload report',
-        '        if: failure()',
-        '        run: echo uploading',
-      ].join('\n'),
+      '.github/workflows/verify.yml': workflow([
+        '- run: npm run lint',
+        '- name: Upload report',
+        '  if: failure()',
+        '  run: echo uploading',
+      ]),
     });
     expect(testing.status).toBe('not_met');
     expect(testing.summary).not.toContain('Upload report');

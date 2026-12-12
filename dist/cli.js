@@ -1661,10 +1661,8 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
     relevant.set(exclusion.reason, locations);
   }
   for (const [reason, locations] of relevant) {
-    const shown = locations.slice(0, ciExclusionLocationLimit).join(", ");
-    const more = locations.length > ciExclusionLocationLimit ? ` and ${locations.length - ciExclusionLocationLimit} more` : "";
     notes.push(
-      `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${shown}${more})`
+      `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${limitedList(locations, ciExclusionLocationLimit)})`
     );
   }
   if (check.tool_match_mode === "same-execution" && matches2.aggregate >= check.min_tools && matches2.strongestExecution < check.min_tools) {
@@ -1678,13 +1676,15 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
     check.invocation_grammar
   );
   if (missingScripts.length > 0) {
-    const shown = missingScripts.slice(0, ciMissingScriptLimit).join(", ");
-    const more = missingScripts.length > ciMissingScriptLimit ? ` and ${missingScripts.length - ciMissingScriptLimit} more` : "";
     notes.push(
-      `package script(s) invoked in CI but not found in the root package.json, so their commands could not be inspected: ${shown}${more}`
+      `package script(s) invoked in CI but not found in the root package.json, so their commands could not be inspected: ${limitedList(missingScripts, ciMissingScriptLimit)}`
     );
   }
   return notes.length > 0 ? `. Not counted: ${notes.join("; ")}` : "";
+}
+function limitedList(items, limit) {
+  const shown = items.slice(0, limit).join(", ");
+  return items.length > limit ? `${shown} and ${items.length - limit} more` : shown;
 }
 function missingPackageScripts(invocations, bindings, grammar) {
   const missing = /* @__PURE__ */ new Set();
@@ -1703,7 +1703,7 @@ function missingPackageScripts(invocations, bindings, grammar) {
       });
     }
   }
-  return [...missing].sort();
+  return [...missing].sort((left, right) => left.localeCompare(right));
 }
 var packageContextSwitches = /* @__PURE__ */ new Set([
   "-c",

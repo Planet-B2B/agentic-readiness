@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import fg from 'fast-glob';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
@@ -10,38 +10,12 @@ import { loadAttestations, loadBenchmark } from '../src/load.js';
 import { toMarkdown } from '../src/report.js';
 import { assess } from '../src/score.js';
 import type { AgentEvidenceFile, AttestationFile } from '../src/schema.js';
+import { gitFixture as createGitFixture } from './support/git-fixture.js';
 
 const v04Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.4');
 
 async function gitFixture(files: Record<string, string>): Promise<string> {
-  const repository = await mkdtemp(join(tmpdir(), 'adrb-v04-'));
-  execFileSync('git', ['-C', repository, 'init', '--quiet']);
-  execFileSync('git', [
-    '-C',
-    repository,
-    'remote',
-    'add',
-    'origin',
-    'https://example.invalid/acme/repository.git',
-  ]);
-  for (const [path, contents] of Object.entries(files)) {
-    await mkdir(dirname(join(repository, path)), { recursive: true });
-    await writeFile(join(repository, path), contents, 'utf8');
-  }
-  execFileSync('git', ['-C', repository, 'add', '.']);
-  execFileSync('git', [
-    '-C',
-    repository,
-    '-c',
-    'user.name=Fixture',
-    '-c',
-    'user.email=fixture@example.invalid',
-    'commit',
-    '--quiet',
-    '-m',
-    'fixture',
-  ]);
-  return repository;
+  return createGitFixture(files, 'adrb-v04-');
 }
 
 async function gitDirectoryFixture(directory: string): Promise<string> {
