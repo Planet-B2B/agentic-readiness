@@ -881,7 +881,8 @@ type CiExclusionReason =
   | 'step-condition'
   | 'checkout'
   | 'working-directory'
-  | 'shell';
+  | 'shell'
+  | 'explicit-shell';
 
 interface CiExclusion {
   invocations: CiInvocation[];
@@ -908,6 +909,8 @@ const ciExclusionDescriptions: Record<CiExclusionReason, string> = {
   'working-directory': 'step runs outside the repository root',
   shell:
     'runner label is dynamic or names no Linux or macOS image, so the default shell is unknown; set shell: bash on the step or defaults.run.shell: bash',
+  'explicit-shell':
+    'configured shell is not bash or sh, so a failing command may not fail the step; change that shell setting to bash (a step-level shell overrides defaults.run.shell)',
 };
 
 const ciExclusionLocationLimit = 3;
@@ -944,7 +947,7 @@ function ciNotCountedExplanation(
     matches.strongestExecution < check.min_tools
   ) {
     notes.push(
-      `recognized command classes are split across separate jobs (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job`,
+      `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`,
     );
   }
   const missingScripts = missingPackageScripts(
@@ -973,13 +976,14 @@ function missingPackageScripts(
   const missing = new Set<string>();
   for (const invocation of invocations) {
     if (invocation.kind !== 'command') continue;
-    for (const fragment of invocation.value.split(/\r?\n|&&|\|\||;/)) {
+    const statements = shellStatements(invocation.value, false, true);
+    for (const fragment of statements.flatMap((statement) => statement.split(/&&|\|\|/))) {
       const tokens = fragment
         .trim()
         .replace(/^(?:[a-z_][a-z0-9_]*=[^\s]+\s+)*/i, '')
         .split(/\s+/)
         .filter(Boolean);
-      if (tokens.some(isPackageContextSwitch)) continue;
+      if (tokens.some(isPackageContextSwitch) || isBunNativeTest(tokens)) continue;
       tokens.forEach((token, executableIndex) => {
         if (!['bun', 'npm', 'pnpm', 'yarn'].includes(executableIdentity(token))) return;
         if (!isSupportedExecutablePosition(tokens, executableIndex, grammar)) return;
@@ -1009,6 +1013,16 @@ const packageContextSwitches = new Set([
   'workspace',
   'workspaces',
 ]);
+
+function isBunNativeTest(tokens: string[]): boolean {
+  if (executableIdentity(tokens[0] ?? '') !== 'bun') return false;
+  return (
+    tokens
+      .slice(1)
+      .find((token) => !token.startsWith('-'))
+      ?.toLowerCase() === 'test'
+  );
+}
 
 function isPackageContextSwitch(token: string): boolean {
   const option = token.toLowerCase().split('=')[0] ?? '';
@@ -1323,7 +1337,7 @@ function githubStepInvocations(
   runner: unknown,
   executionGroup: string,
   events: Set<string>,
-  excludeCommand?: (reason: 'shell' | 'working-directory') => void,
+  excludeCommand?: (reason: 'explicit-shell' | 'shell' | 'working-directory') => void,
 ): CiInvocation[] {
   const step = asRecord(value);
   if (!step || isDisabledCiNode(step)) return [];
@@ -1336,7 +1350,9 @@ function githubStepInvocations(
       ? invocationFromField(step, 'run', 'command', executionGroup, shell.failFast)
       : null;
   if (!command && typeof step.run === 'string') {
-    excludeCommand?.(atRoot ? 'shell' : 'working-directory');
+    const configuredShell = step.shell ?? defaultShell;
+    const shellReason = configuredShell === undefined ? 'shell' : 'explicit-shell';
+    excludeCommand?.(atRoot ? shellReason : 'working-directory');
   }
   const invocations = [action, command].filter(
     (invocation): invocation is CiInvocation => invocation !== null,

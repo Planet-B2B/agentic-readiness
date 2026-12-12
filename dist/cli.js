@@ -1642,7 +1642,8 @@ var ciExclusionDescriptions = {
   "step-condition": "step condition is not statically known to run on pull requests, for example a cache-hit guard",
   checkout: "step runs without a preceding checkout of the change under review",
   "working-directory": "step runs outside the repository root",
-  shell: "runner label is dynamic or names no Linux or macOS image, so the default shell is unknown; set shell: bash on the step or defaults.run.shell: bash"
+  shell: "runner label is dynamic or names no Linux or macOS image, so the default shell is unknown; set shell: bash on the step or defaults.run.shell: bash",
+  "explicit-shell": "configured shell is not bash or sh, so a failing command may not fail the step; change that shell setting to bash (a step-level shell overrides defaults.run.shell)"
 };
 var ciExclusionLocationLimit = 3;
 var ciMissingScriptLimit = 5;
@@ -1667,7 +1668,7 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
   }
   if (check.tool_match_mode === "same-execution" && matches2.aggregate >= check.min_tools && matches2.strongestExecution < check.min_tools) {
     notes.push(
-      `recognized command classes are split across separate jobs (aggregate ${matches2.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job`
+      `recognized command classes are split across separate jobs or trigger events (aggregate ${matches2.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`
     );
   }
   const missingScripts = missingPackageScripts(
@@ -1690,9 +1691,10 @@ function missingPackageScripts(invocations, bindings, grammar) {
   const missing = /* @__PURE__ */ new Set();
   for (const invocation of invocations) {
     if (invocation.kind !== "command") continue;
-    for (const fragment of invocation.value.split(/\r?\n|&&|\|\||;/)) {
+    const statements = shellStatements(invocation.value, false, true);
+    for (const fragment of statements.flatMap((statement) => statement.split(/&&|\|\|/))) {
       const tokens = fragment.trim().replace(/^(?:[a-z_][a-z0-9_]*=[^\s]+\s+)*/i, "").split(/\s+/).filter(Boolean);
-      if (tokens.some(isPackageContextSwitch)) continue;
+      if (tokens.some(isPackageContextSwitch) || isBunNativeTest(tokens)) continue;
       tokens.forEach((token, executableIndex) => {
         if (!["bun", "npm", "pnpm", "yarn"].includes(executableIdentity(token))) return;
         if (!isSupportedExecutablePosition(tokens, executableIndex, grammar)) return;
@@ -1721,6 +1723,10 @@ var packageContextSwitches = /* @__PURE__ */ new Set([
   "workspace",
   "workspaces"
 ]);
+function isBunNativeTest(tokens) {
+  if (executableIdentity(tokens[0] ?? "") !== "bun") return false;
+  return tokens.slice(1).find((token) => !token.startsWith("-"))?.toLowerCase() === "test";
+}
 function isPackageContextSwitch(token) {
   const option = token.toLowerCase().split("=")[0] ?? "";
   return packageContextSwitches.has(option);
@@ -1950,7 +1956,9 @@ function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, run
   const atRoot = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory);
   const command = atRoot && shell.supported ? invocationFromField(step, "run", "command", executionGroup, shell.failFast) : null;
   if (!command && typeof step.run === "string") {
-    excludeCommand?.(atRoot ? "shell" : "working-directory");
+    const configuredShell = step.shell ?? defaultShell;
+    const shellReason = configuredShell === void 0 ? "shell" : "explicit-shell";
+    excludeCommand?.(atRoot ? shellReason : "working-directory");
   }
   const invocations = [action, command].filter(
     (invocation) => invocation !== null
