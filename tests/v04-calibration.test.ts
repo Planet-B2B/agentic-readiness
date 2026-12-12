@@ -3403,22 +3403,28 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
     const { testing } = await ciCommandEvidence({
       'package.json': JSON.stringify({ scripts: { lint: 'eslint .' } }),
       '.github/workflows/verify.yml': checkoutWorkflow([
-        '- run: npm test',
+        '- run: npm run unit',
         '- run: npm run test:ci',
         '- run: npm run build -w packages/app',
         '- run: bun test',
+        '- run: sudo bun test --coverage',
         '- run: |',
         '    cat <<EOF',
         '    npm run printed-only',
         '    EOF',
+        '- run: cd packages/app && npm run app-only',
+        '- run: npm run in-package-dir',
+        '  working-directory: packages/app',
         '- run: npm run lint',
       ]),
     });
     expect(testing.status).toBe('not_met');
     expect(testing.summary).toContain(
-      'package script(s) invoked in CI but not found in the root package.json, so their commands could not be inspected: test, test:ci',
+      'package script(s) invoked in CI but not found in the root package.json, so their commands could not be inspected: test:ci, unit',
     );
-    expect(testing.summary).not.toContain('printed-only');
+    for (const notMissing of ['printed-only', 'app-only', 'in-package-dir']) {
+      expect(testing.summary).not.toContain(notMissing);
+    }
   });
 
   it('explains command classes split across jobs or trigger events', async () => {

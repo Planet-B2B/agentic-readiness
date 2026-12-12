@@ -1671,8 +1671,9 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
       `recognized command classes are split across separate jobs or trigger events (aggregate ${matches2.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`
     );
   }
+  const rootInvocations = exclusions.filter(({ reason }) => reason !== "working-directory").flatMap(({ invocations }) => invocations);
   const missingScripts = missingPackageScripts(
-    [...countedInvocations, ...exclusions.flatMap(({ invocations }) => invocations)],
+    [...countedInvocations, ...rootInvocations],
     bindings,
     check.invocation_grammar
   );
@@ -1694,11 +1695,14 @@ function missingPackageScripts(invocations, bindings, grammar) {
     const statements = shellStatements(invocation.value, false, true);
     for (const fragment of statements.flatMap((statement) => statement.split(/&&|\|\|/))) {
       const tokens = fragment.trim().replace(/^(?:[a-z_][a-z0-9_]*=[^\s]+\s+)*/i, "").split(/\s+/).filter(Boolean);
-      if (tokens.some(isPackageContextSwitch) || isBunNativeTest(tokens)) continue;
+      if (["cd", "pushd"].includes(tokens[0] ?? "")) break;
+      if (tokens.some(isPackageContextSwitch)) continue;
       tokens.forEach((token, executableIndex) => {
         if (!["bun", "npm", "pnpm", "yarn"].includes(executableIdentity(token))) return;
         if (!isSupportedExecutablePosition(tokens, executableIndex, grammar)) return;
-        const packageInvocation = packageScriptInvocation(tokens.slice(executableIndex));
+        const command = tokens.slice(executableIndex);
+        if (isBunNativeTest(command)) return;
+        const packageInvocation = packageScriptInvocation(command);
         if (packageInvocation && !bindings.packageScripts.has(packageInvocation.task)) {
           missing.add(packageInvocation.task);
         }
