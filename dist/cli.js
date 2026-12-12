@@ -1580,10 +1580,14 @@ async function evaluateCiCommand(context, check) {
       paths: new Set(await matches(context, provider.files))
     }))
   );
+  const exclusions = [];
+  const countedInvocations = [];
   const inspected = files.map(({ path, text }) => {
+    const sink = { path, exclusions };
     const invocations = providerPaths.flatMap(
-      ({ id, paths }) => paths.has(path) ? ciIntegrationInvocations(id, text) : []
+      ({ id, paths }) => paths.has(path) ? ciIntegrationInvocations(id, text, sink) : []
     );
+    countedInvocations.push(...invocations);
     const matchesByExecution = /* @__PURE__ */ new Map();
     for (const invocation of invocations) {
       const matches2 = matchesByExecution.get(invocation.executionGroup) ?? /* @__PURE__ */ new Set();
@@ -1616,13 +1620,134 @@ async function evaluateCiCommand(context, check) {
   );
   const passed = check.tool_match_mode === "same-execution" ? strongestExecutionMatch >= check.min_tools : matchedToolIds.size >= check.min_tools;
   const matchSummary = check.tool_match_mode === "same-execution" ? `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}` : `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  const explanation = passed ? "" : ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, {
+    aggregate: matchedToolIds.size,
+    strongestExecution: strongestExecutionMatch
+  });
   return result(
     check.type,
     check.scope,
     passed ? "met" : "not_met",
-    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}`,
+    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${explanation}`,
     contributing.map(({ path }) => path)
   );
+}
+var ciExclusionDescriptions = {
+  "integration-trigger": "workflow does not run on every pull-request update (pull_request with opened, synchronize and reopened, or merge_group, without path filters)",
+  "run-defaults": "workflow or job run defaults have an unsupported shape",
+  "job-disabled": "job is disabled or allowed to fail",
+  "job-condition": "job condition is not statically known to run on pull requests",
+  "job-shape": "job has no runner or no steps",
+  "step-disabled": "step is disabled or allowed to fail",
+  "step-condition": "step condition is not statically known to run on pull requests, for example a cache-hit guard",
+  checkout: "step runs without a preceding checkout of the change under review",
+  "working-directory": "step runs outside the repository root",
+  shell: "runner label is dynamic or names no Linux or macOS image, so the default shell is unknown; set shell: bash on the step or defaults.run.shell: bash"
+};
+var ciExclusionLocationLimit = 3;
+var ciMissingScriptLimit = 5;
+function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, matches2) {
+  const notes = [];
+  const relevant = /* @__PURE__ */ new Map();
+  for (const exclusion of exclusions) {
+    const matchesTool = exclusion.invocations.some(
+      (invocation) => check.tools.some(
+        (tool) => invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)
+      )
+    );
+    if (!matchesTool) continue;
+    const locations = relevant.get(exclusion.reason) ?? [];
+    if (!locations.includes(exclusion.location)) locations.push(exclusion.location);
+    relevant.set(exclusion.reason, locations);
+  }
+  for (const [reason, locations] of relevant) {
+    const shown = locations.slice(0, ciExclusionLocationLimit).join(", ");
+    const more = locations.length > ciExclusionLocationLimit ? ` and ${locations.length - ciExclusionLocationLimit} more` : "";
+    notes.push(
+      `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${shown}${more})`
+    );
+  }
+  if (check.tool_match_mode === "same-execution" && matches2.aggregate >= check.min_tools && matches2.strongestExecution < check.min_tools) {
+    notes.push(
+      `recognized command classes are split across separate jobs (aggregate ${matches2.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job`
+    );
+  }
+  const missingScripts = missingPackageScripts(
+    [...countedInvocations, ...exclusions.flatMap(({ invocations }) => invocations)],
+    bindings,
+    check.invocation_grammar
+  );
+  if (missingScripts.length > 0) {
+    const shown = missingScripts.slice(0, ciMissingScriptLimit).join(", ");
+    const more = missingScripts.length > ciMissingScriptLimit ? ` and ${missingScripts.length - ciMissingScriptLimit} more` : "";
+    notes.push(
+      `package script(s) invoked in CI but not found in the root package.json, so their commands could not be inspected: ${shown}${more}`
+    );
+  }
+  return notes.length > 0 ? `. Not counted: ${notes.join("; ")}` : "";
+}
+function missingPackageScripts(invocations, bindings, grammar) {
+  const missing = /* @__PURE__ */ new Set();
+  for (const invocation of invocations) {
+    if (invocation.kind !== "command") continue;
+    for (const fragment of invocation.value.split(/\r?\n|&&|\|\||;/)) {
+      const tokens = fragment.trim().replace(/^(?:[a-z_][a-z0-9_]*=[^\s]+\s+)*/i, "").split(/\s+/).filter(Boolean);
+      if (tokens.some(isPackageContextSwitch)) continue;
+      tokens.forEach((token, executableIndex) => {
+        if (!["bun", "npm", "pnpm", "yarn"].includes(executableIdentity(token))) return;
+        if (!isSupportedExecutablePosition(tokens, executableIndex, grammar)) return;
+        const packageInvocation = packageScriptInvocation(tokens.slice(executableIndex));
+        if (packageInvocation && !bindings.packageScripts.has(packageInvocation.task)) {
+          missing.add(packageInvocation.task);
+        }
+      });
+    }
+  }
+  return [...missing].sort();
+}
+var packageContextSwitches = /* @__PURE__ */ new Set([
+  "-c",
+  "-f",
+  "-r",
+  "-w",
+  "-ws",
+  "--cwd",
+  "--dir",
+  "--filter",
+  "--prefix",
+  "--recursive",
+  "--workspace",
+  "--workspaces",
+  "workspace",
+  "workspaces"
+]);
+function isPackageContextSwitch(token) {
+  const option = token.toLowerCase().split("=")[0] ?? "";
+  return packageContextSwitches.has(option);
+}
+function recordCiExclusion(sink, reason, location, invocations) {
+  if (!sink || invocations.length === 0) return;
+  sink.exclusions.push({ reason, location: `${sink.path}: ${location}`, invocations });
+}
+function githubPotentialStepInvocations(stepValue, executionGroup) {
+  const step = asRecord(stepValue);
+  if (!step || githubCheckoutDisposition(step)) return [];
+  const invocations = [];
+  if (typeof step.uses === "string") {
+    invocations.push({ kind: "action", value: step.uses, executionGroup });
+  }
+  if (typeof step.run === "string") {
+    invocations.push({ kind: "command", value: step.run, executionGroup, failFast: true });
+  }
+  return invocations;
+}
+function githubPotentialJobInvocations(jobValue, executionGroup) {
+  const job = asRecord(jobValue);
+  if (!job) return [];
+  return asArray(job.steps).flatMap((step) => githubPotentialStepInvocations(step, executionGroup));
+}
+function githubStepLabel(step, index) {
+  return typeof step.name === "string" && step.name.trim().length > 0 ? `step "${step.name.trim().replace(/\s+/g, " ")}"` : `step ${index + 1}`;
 }
 async function repositoryCommandBindings(context, tools) {
   const commandPaths = [
@@ -1668,41 +1793,61 @@ function isRepositoryCommandPath(value) {
 function normalizeCommandPath(value) {
   return value.replace(/^\.\//, "");
 }
-function ciIntegrationInvocations(provider, text) {
+function ciIntegrationInvocations(provider, text, sink) {
   try {
     const document = asRecord(parse2(text, { maxAliasCount: 50 }));
     if (!document) return [];
-    if (provider === "github-actions") return githubIntegrationInvocations(document);
+    if (provider === "github-actions") return githubIntegrationInvocations(document, sink);
     if (provider === "gitlab-ci") return gitlabIntegrationInvocations(document);
     return azureIntegrationInvocations(document);
   } catch {
     return [];
   }
 }
-function githubIntegrationInvocations(document) {
-  const events = githubIntegrationTriggers(document.on);
-  if (events.size === 0) return [];
+function githubIntegrationInvocations(document, sink) {
   const jobs = asRecord(document.jobs);
+  const potentialWorkflowInvocations = () => Object.entries(jobs ?? {}).flatMap(
+    ([name, job]) => githubPotentialJobInvocations(job, `github:${name}`)
+  );
+  const events = githubIntegrationTriggers(document.on);
+  if (events.size === 0) {
+    recordCiExclusion(sink, "integration-trigger", "workflow", potentialWorkflowInvocations());
+    return [];
+  }
   if (!jobs) return [];
   const workflowDefaults = githubRunDefaults(document.defaults);
-  if (!workflowDefaults.valid) return [];
+  if (!workflowDefaults.valid) {
+    recordCiExclusion(sink, "run-defaults", "workflow", potentialWorkflowInvocations());
+    return [];
+  }
   return Object.entries(jobs).flatMap(
-    ([name, job]) => githubJobInvocations(job, events, workflowDefaults, `github:${name}`)
+    ([name, job]) => githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name)
   );
 }
-function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup) {
+function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup, sink, jobName = executionGroup) {
   const job = asRecord(value);
-  if (!job || isDisabledCiNode(job)) return [];
+  if (!job) return [];
+  const jobLocation = `job ${jobName}`;
+  const excludeJob = (reason) => {
+    recordCiExclusion(
+      sink,
+      reason,
+      jobLocation,
+      githubPotentialJobInvocations(job, executionGroup)
+    );
+    return [];
+  };
+  if (isDisabledCiNode(job)) return excludeJob("job-disabled");
   const jobCondition = githubConditionEvents(job.if, parentEvents);
-  if (!jobCondition.certain || jobCondition.events.size === 0) return [];
+  if (!jobCondition.certain || jobCondition.events.size === 0) return excludeJob("job-condition");
   const events = jobCondition.events;
   const steps = asArray(job.steps);
-  if (steps.length === 0 || !hasGithubRunner(job["runs-on"])) return [];
+  if (steps.length === 0 || !hasGithubRunner(job["runs-on"])) return excludeJob("job-shape");
   const jobDefaults = githubRunDefaults(job.defaults);
-  if (!jobDefaults.valid) return [];
+  if (!jobDefaults.valid) return excludeJob("run-defaults");
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = /* @__PURE__ */ new Set();
-  return steps.flatMap((stepValue) => {
+  return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord(stepValue);
     if (!step) return [];
     const condition = githubConditionEvents(step.if, events);
@@ -1717,18 +1862,39 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
       });
       return [];
     }
-    if (!condition.certain || isDisabledCiNode(step)) return [];
+    const stepLocation = `${jobLocation}, ${githubStepLabel(step, stepIndex)}`;
+    const excludeStep = (reason) => {
+      recordCiExclusion(
+        sink,
+        reason,
+        stepLocation,
+        githubPotentialStepInvocations(step, executionGroup)
+      );
+      return [];
+    };
+    if (isDisabledCiNode(step)) return excludeStep("step-disabled");
+    if (!condition.certain) return excludeStep("step-condition");
     const stepEvents = condition.events;
-    if (stepEvents.size === 0) return [];
+    if (stepEvents.size === 0) return excludeStep("step-condition");
     const executableEvents = new Set([...stepEvents].filter((event) => checkoutEvents.has(event)));
-    if (executableEvents.size === 0) return [];
+    if (executableEvents.size === 0) return excludeStep("checkout");
     return githubStepInvocations(
       step,
       runDefaults.workingDirectory,
       runDefaults.shell,
       job["runs-on"],
       executionGroup,
-      executableEvents
+      executableEvents,
+      (reason) => {
+        recordCiExclusion(
+          sink,
+          reason,
+          stepLocation,
+          githubPotentialStepInvocations(step, executionGroup).filter(
+            ({ kind }) => kind === "command"
+          )
+        );
+      }
     );
   });
 }
@@ -1775,13 +1941,17 @@ function mergeGithubRunDefaults(workflow, job) {
     workingDirectory: job.workingDirectory ?? workflow.workingDirectory
   };
 }
-function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, runner, executionGroup, events) {
+function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, runner, executionGroup, events, excludeCommand) {
   const step = asRecord(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== void 0 && step.run !== void 0) return [];
   const action = invocationFromField(step, "uses", "action", executionGroup);
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
-  const command = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory) && shell.supported ? invocationFromField(step, "run", "command", executionGroup, shell.failFast) : null;
+  const atRoot = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory);
+  const command = atRoot && shell.supported ? invocationFromField(step, "run", "command", executionGroup, shell.failFast) : null;
+  if (!command && typeof step.run === "string") {
+    excludeCommand?.(atRoot ? "shell" : "working-directory");
+  }
   const invocations = [action, command].filter(
     (invocation) => invocation !== null
   );
@@ -3442,7 +3612,7 @@ function countLines(contents) {
 
 // src/cli.ts
 var program = new Command();
-program.name("agentic-scorecard").description("Evidence-backed readiness assessment for agentic software development harnesses").version("0.4.0");
+program.name("agentic-scorecard").description("Evidence-backed readiness assessment for agentic software development harnesses").version("0.4.1");
 program.command("validate").description("Validate the bundled benchmark catalog").action(async () => {
   const { benchmark, controls } = await loadBenchmark();
   process.stdout.write(
