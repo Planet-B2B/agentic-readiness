@@ -1,0 +1,232 @@
+dimension: resilience
+controls:
+  - id: ADRB-RES-001
+    level: 1
+    title: Changes have a documented recovery path
+    outcome: Contributors can locate actionable rollback, revert, recovery, or incident guidance.
+    risk: A harmful agent change persists because recovery is improvised under pressure.
+    allow_agent_evidence: true
+    agent_evidence_scopes: [repository]
+    evidence:
+      - type: content_terms
+        scope: repository
+        files:
+          [
+            README.md,
+            CONTRIBUTING.md,
+            AGENTS.md,
+            Agents.md,
+            agents.md,
+            .ai/AGENTS.md,
+            .ai/Agents.md,
+            .ai/constitution.md,
+            .ai/instructions/**/*.md,
+            .ai/rules/**/*.md,
+            .ai/skills/**/*.md,
+            .agents/**/*.md,
+            docs/recovery/**,
+            docs/operations/**,
+            docs/agentic/**,
+            runbooks/**,
+          ]
+        terms: [rollback, revert, recovery, incident, restore]
+        min_terms: 2
+        required_any_terms: [change, deployment, release, agent, task, pull request]
+        max_span_lines: 100
+        max_files_per_pattern: 50
+    remediation: Document how to stop work, revert code, recover affected state, and escalate an incident.
+  - id: ADRB-RES-002
+    level: 2
+    title: Failure containment and stop conditions are documented
+    outcome: Agent guidance defines mutation limits, resource budgets, retry and review-round bounds, stop triggers with a decision at budget, escalation, and recovery ownership.
+    risk: A looping or confused agent continues spending or mutating beyond the intended scope.
+    allow_agent_evidence: true
+    agent_evidence_scopes: [repository]
+    evidence:
+      - type: content_groups
+        scope: repository
+        files:
+          [
+            AGENTS.md,
+            Agents.md,
+            agents.md,
+            SECURITY.md,
+            .ai/AGENTS.md,
+            .ai/Agents.md,
+            .ai/constitution.md,
+            .ai/instructions/**/*.md,
+            .ai/rules/**/*.md,
+            .ai/skills/**/*.md,
+            .agents/**/*.md,
+            docs/agentic/**,
+            docs/recovery/**,
+            runbooks/**,
+            templates/**,
+          ]
+        groups:
+          - id: mutation-scope
+            terms:
+              [
+                mutation limit,
+                allowed mutation,
+                allowed mutations,
+                allowed tools and mutations,
+                permitted mutation,
+                permitted mutations,
+                allowed path,
+                allowed paths,
+                allowed prefix,
+                allowed prefixes,
+                write scope,
+                out of scope,
+                outside scope,
+                edit only,
+                do not edit,
+                do not continue outside allowed paths,
+                do not continue outside the allowed paths,
+              ]
+          - id: resource-bounds
+            terms:
+              [
+                resource budget,
+                token budget,
+                time budget,
+                cost budget,
+                tool call budget,
+                tool-call budget,
+                token limit,
+                time limit,
+                cost limit,
+                tool call limit,
+                tool-call limit,
+                wall clock limit,
+                wall-clock limit,
+              ]
+          - id: retry-bounds
+            terms: [retry limit, retry budget, max retries, bounded retries, maximum attempts]
+          - id: stop-trigger
+            terms:
+              [
+                stop condition,
+                stop and ask,
+                stop and surface,
+                stop safely,
+                must stop,
+                halt work,
+                abort,
+                do not continue,
+                kill switch,
+              ]
+          - id: escalation
+            terms:
+              [
+                escalation,
+                escalate,
+                ask the coordinator,
+                ask coordinator,
+                surface to coordinator,
+                hand back,
+                ask a human,
+                escalate to a human,
+                hand back to a human,
+              ]
+          - id: recovery-ownership
+            terms:
+              [
+                recovery owner,
+                rollback owner,
+                incident owner,
+                responsible for recovery,
+                recovery responsibility,
+                on-call owner,
+              ]
+          - id: review-round-bounds
+            terms:
+              [
+                review round,
+                review rounds,
+                repair round,
+                repair rounds,
+                rounds on one pull request,
+                round budget,
+                round limit,
+                max rounds,
+                maximum rounds,
+                review loop,
+                review loops,
+                repair loop,
+                repair loops,
+                review and repair loops,
+              ]
+          - id: decision-at-budget
+            terms:
+              [
+                narrow the claim,
+                change the mechanism,
+                hand it to a human,
+                hand the pull request to a human,
+                hand off to a human,
+                hand it back to a human,
+                at the round budget,
+                at that round budget,
+                when the budget is reached,
+                budget is reached,
+              ]
+        min_groups: 8
+        max_span_lines: 120
+        max_files_per_pattern: 50
+    remediation: Add bounded scope, budget, retry, review-round, stop, escalation, and recovery requirements to task preflight, and name the decision taken when a review loop reaches its round budget.
+  - id: ADRB-RES-003
+    level: 3
+    title: Containment and recovery controls are exercised
+    outcome: Cancellation, credential revocation, rollback, timeout, and partial-failure recovery are tested.
+    risk: Recovery mechanisms exist on paper but fail when the harness behaves unexpectedly.
+    allow_attestation: true
+    allow_agent_evidence: true
+    evidence:
+      - type: manual
+        scope: organization
+        prompt: Show recent automated tests or exercises for stop, timeout, revocation, rollback, and partial failure.
+    remediation: Add failure-injection tests and periodic exercises for containment and reversible recovery.
+  - id: ADRB-RES-005
+    level: 3
+    title: Unattended runs and review loops have enforced caps
+    outcome: Every unattended or CI-started agent run has a turn, time or spend cap that the harness or platform enforces and ends in a named decision when it reaches the cap, and review and repair loops on one pull request count rounds across runs and stop at a declared budget with a named decision.
+    risk: Each review round starts a fresh run, so per-run caps alone never stop a loop, and an agent nobody is watching keeps spending and changing a pull request.
+    allow_attestation: true
+    allow_agent_evidence: true
+    evidence_mode: any
+    evidence:
+      - type: harness_config
+        scope: repository
+        facet: run-caps
+        round_terms:
+          [rounds, review round, repair round, agent round, round budget, round count, round limit]
+        decision_terms:
+          [
+            to a human,
+            needs human,
+            hand off,
+            handoff,
+            human review,
+            escalate,
+            escalation,
+            narrow the claim,
+            change the mechanism,
+          ]
+      - type: manual
+        scope: platform
+        prompt: Show the managed turn, time or spend cap on every agent run that starts without a person watching, the record that counts review and repair rounds on one pull request across runs, the round budget, and the decision taken when a run reaches its cap or a loop reaches its budget.
+    remediation: Cap every agent run that starts without a person watching by turns, time or spend in the harness or the CI job, add a step that names the decision when a run stops at its cap, and before each review or repair run read a round count kept in a label, check or run record and stop at a declared budget with a named decision.
+  - id: ADRB-RES-004
+    level: 4
+    title: Recovery outcomes drive improvement
+    outcome: Time-to-detect, time-to-stop, rollback success, impact, and recurrence trends improve containment.
+    risk: The same failure patterns repeat because recovery performance and residual impact are unknown.
+    allow_attestation: true
+    allow_agent_evidence: true
+    evidence:
+      - type: manual
+        scope: outcome
+        prompt: Provide recovery outcome trends and a recent containment or rollback improvement driven by them.
+    remediation: Trend containment and recovery outcomes and feed them into autonomy and tool design.

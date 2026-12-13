@@ -116,6 +116,7 @@ const CiCommandSignatureSchema = z.object({
   max_arguments: z.number().int().nonnegative().optional(),
   prohibited_arguments: z.array(z.string().min(1)).default([]),
   prohibited_argument_sequences: z.array(z.array(z.string().min(1)).min(2)).default([]),
+  resolve_computed_exit_codes: z.boolean().default(false),
 });
 
 const CiToolSchema = z
@@ -153,18 +154,182 @@ const CiInvocationGrammarSchema = z
   })
   .strict();
 
+const CiActionIdentitySchema = z.string().regex(/^[^/@\s]+\/[^@\s]+$/);
+
+const CiRuntimeSetupSchema = z
+  .object({
+    action: CiActionIdentitySchema,
+    version_inputs: z.array(z.string().min(1)).default([]),
+    version_file_inputs: z.array(z.string().min(1)).default([]),
+    version_outputs: z.array(z.string().min(1)).default([]),
+  })
+  .strict()
+  .refine(
+    (setup) => setup.version_inputs.length > 0 || setup.version_file_inputs.length > 0,
+    'A runtime setup must name at least one version input',
+  );
+
+const CiCacheGuardSchema = z
+  .object({
+    action: CiActionIdentitySchema,
+    hit_output: z.string().min(1),
+    path_input: z.string().min(1),
+    key_input: z.string().min(1),
+    lookup_only_input: z.string().min(1).optional(),
+    installed_paths: z.array(z.string().min(1)).min(1),
+    lockfiles: z.array(z.string().min(1)).min(1),
+    runtime_files: z.array(z.string().min(1)).default([]),
+  })
+  .strict();
+
 const CiCommandSchema = z.object({
   type: z.literal('ci_command'),
   scope: z.literal('repository').default('repository'),
   providers: z.array(CiProviderSchema).default([]),
   tools: z.array(CiToolSchema).default([]),
   min_tools: z.number().int().positive().default(1),
-  tool_match_mode: z.enum(['aggregate', 'same-execution']).default('aggregate'),
+  tool_match_mode: z.enum(['aggregate', 'same-execution', 'same-workflow']).default('aggregate'),
+  job_required_tools: z.array(z.string().regex(/^[a-z0-9-]+$/)).default([]),
+  job_requires_pinned_runtime: z.boolean().default(false),
+  runtime_setups: z.array(CiRuntimeSetupSchema).default([]),
+  cache_guards: z.array(CiCacheGuardSchema).default([]),
+  binding_declarations: z.array(z.string().min(1)).default([]),
+  resolve_computed_exit_codes: z.boolean().default(false),
   invocation_grammar: CiInvocationGrammarSchema.default({
     wrappers: [],
     wrapper_options_with_values: [],
   }),
   max_files_per_pattern: z.number().int().positive().max(250).optional(),
+});
+
+const HarnessHookFileSchema = z
+  .object({
+    path: z.string().min(1),
+    format: z.literal('hooks-json'),
+  })
+  .strict();
+
+const HarnessUnsupportedHookFileSchema = z
+  .object({
+    path: z.string().min(1),
+    pattern: SourcePatternSchema,
+    reason: z.string().min(1),
+  })
+  .strict();
+
+const HarnessJsonDecisionSchema = z
+  .object({
+    field: z.string().regex(/^[A-Za-z]+$/),
+    value: z.string().regex(/^[a-z]+$/),
+  })
+  .strict();
+
+const HarnessBlockingEventSchema = z
+  .object({
+    event: z.string().regex(/^[A-Za-z]+$/),
+    before: z.enum(['every-prompt', 'every-tool-call']),
+    matcher_must_cover_all: z.boolean().default(false),
+    json_decisions: z.array(HarnessJsonDecisionSchema).default([]),
+  })
+  .strict();
+
+const HarnessLauncherSchema = z
+  .object({
+    executables: z.array(z.string().regex(/^[^\s/]+$/)).default([]),
+    arguments: z.array(z.string().min(1)).default([]),
+    actions: z.array(z.string().regex(/^[^@\s]+$/)).default([]),
+  })
+  .strict()
+  .refine(
+    ({ executables, actions }) => executables.length > 0 || actions.length > 0,
+    'A harness launcher must name executables or actions',
+  );
+
+export const HarnessSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    hook_files: z.array(HarnessHookFileSchema).min(1),
+    unsupported_hook_files: z.array(HarnessUnsupportedHookFileSchema).default([]),
+    project_dir_variables: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]*$/)).default([]),
+    blocking_events: z.array(HarnessBlockingEventSchema).min(1),
+    blocking_exit_code: z.number().int().min(1).max(255),
+    exit_requires_stderr_reason: z.boolean(),
+    launchers: z.array(HarnessLauncherSchema).default([]),
+  })
+  .strict();
+export type Harness = z.infer<typeof HarnessSchema>;
+export type HarnessBlockingEvent = z.infer<typeof HarnessBlockingEventSchema>;
+
+const PermissionRuleFileSchema = z
+  .object({
+    pattern: z.string().min(1),
+    format: z.enum(['claude-code-settings', 'codex-prefix-rules']),
+  })
+  .strict();
+
+/**
+ * A harness whose tracked configuration can deny, ask for or allow commands. Adapters declare the
+ * rule files and their format; the scanner parses a fixed subset of each format and fails closed on
+ * anything else.
+ */
+export const PermissionHarnessSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    rule_files: z.array(PermissionRuleFileSchema).min(1),
+  })
+  .strict();
+export type PermissionHarness = z.infer<typeof PermissionHarnessSchema>;
+
+/**
+ * A harness that CI or a scheduler can start without a person watching. Adapters declare how a CI
+ * step starts it and which command-line arguments cap a run's turns or spend; a time cap comes from
+ * the CI job or a `timeout` wrapper instead.
+ */
+export const RunCapHarnessSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    launchers: z.array(HarnessLauncherSchema).min(1),
+    cap_arguments: z.array(z.string().regex(/^--?[a-z][a-z0-9-]*$/)).default([]),
+  })
+  .strict();
+export type RunCapHarness = z.infer<typeof RunCapHarnessSchema>;
+
+export const AuthorityActionIdSchema = z.string().regex(/^[a-z]+(?:-[a-z]+)*$/);
+
+const HarnessConfigSchema = z.object({
+  type: z.literal('harness_config'),
+  scope: z.literal('repository').default('repository'),
+  facet: z.enum(['blocking-preflight', 'permission-rules', 'run-caps']),
+  harnesses: z.array(HarnessSchema).default([]),
+  providers: z.array(CiProviderSchema).default([]),
+  permission_harnesses: z.array(PermissionHarnessSchema).default([]),
+  /** Canonical commands that perform each authority action, from platform adapters. */
+  action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).default({}),
+  run_cap_harnesses: z.array(RunCapHarnessSchema).default([]),
+  /** Words that show a step counts review or repair rounds. */
+  round_terms: z.array(z.string().min(1)).default([]),
+  /** Words that show a step names the decision taken at a cap or budget. */
+  decision_terms: z.array(z.string().min(1)).default([]),
+});
+
+/**
+ * The per-action authority of the identity agents act under, read from an authority record in
+ * agent-collected or attested evidence rather than from a status claim, because one matrix is
+ * judged separately for every readiness profile.
+ */
+const AuthorityMatrixSchema = z.object({
+  type: z.literal('authority_matrix'),
+  scope: z.literal('platform').default('platform'),
+  prompt: z.string().min(1),
 });
 
 const MaxBytesSchema = z.object({
@@ -189,6 +354,8 @@ export const EvidenceCheckSchema = z.discriminatedUnion('type', [
   ContentTermsSchema,
   ContentGroupsSchema,
   CiCommandSchema,
+  HarnessConfigSchema,
+  AuthorityMatrixSchema,
   MaxBytesSchema,
   ManualSchema,
 ]);
@@ -236,6 +403,15 @@ const DetectorAdapterExtensionSchema = z
     required_any_terms: z.array(z.string().min(1)).min(1).optional(),
     ci_providers: z.array(CiProviderSchema).min(1).optional(),
     ci_tools: z.array(CiToolSchema).min(1).optional(),
+    ci_runtime_setups: z.array(CiRuntimeSetupSchema).min(1).optional(),
+    ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
+    harnesses: z.array(HarnessSchema).min(1).optional(),
+    permission_harnesses: z.array(PermissionHarnessSchema).min(1).optional(),
+    run_cap_harnesses: z.array(RunCapHarnessSchema).min(1).optional(),
+    action_commands: z
+      .record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1))
+      .refine((commands) => Object.keys(commands).length > 0, 'Declare at least one action')
+      .optional(),
   })
   .strict()
   .superRefine((extension, context) => {
@@ -246,12 +422,18 @@ const DetectorAdapterExtensionSchema = z
       extension.required_any_terms,
       extension.ci_providers,
       extension.ci_tools,
+      extension.ci_runtime_setups,
+      extension.ci_cache_guards,
+      extension.harnesses,
+      extension.permission_harnesses,
+      extension.run_cap_harnesses,
+      extension.action_commands,
     ].filter(Boolean).length;
     if (extensionKinds !== 1) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, or ci_tools',
+          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, or action_commands',
       });
     }
   });
@@ -293,7 +475,22 @@ const ReadinessProfileSchema = z.object({
   title: z.string().min(1),
   description: z.string().min(1),
   floors: FloorsSchema,
+  /** v0.5: the authority actions this profile needs and the ones it excludes. */
+  authority: z
+    .object({
+      needs: z.array(AuthorityActionIdSchema).default([]),
+      excludes: z.array(AuthorityActionIdSchema).default([]),
+    })
+    .strict()
+    .optional(),
 });
+
+const AuthorityActionSchema = z
+  .object({
+    id: AuthorityActionIdSchema,
+    title: z.string().min(1),
+  })
+  .strict();
 
 export const BenchmarkSchema = z.object({
   id: z.string().min(1),
@@ -303,6 +500,7 @@ export const BenchmarkSchema = z.object({
   maturity_levels: z.record(z.string(), z.string()),
   dimensions: z.array(DimensionSchema).length(dimensionIds.length),
   readiness_profiles: z.array(ReadinessProfileSchema).min(1),
+  authority_actions: z.array(AuthorityActionSchema).optional(),
   scoring: z.object({
     dimension_method: z.literal('consecutive-levels'),
     overall_method: z.literal('sum'),
@@ -345,13 +543,47 @@ export const AttestationFileSchema = z.object({
   attestations: z.record(z.string(), AttestationSchema).default({}),
 });
 
-export const AttestationFileV04Schema = z
+function targetedAttestationFileSchema<const Version extends '0.4.0' | '0.5.0'>(version: Version) {
+  return z
+    .object({
+      benchmark_version: z.literal(version),
+      target: AttestationTargetV04Schema,
+      attestations: z.record(AttestationControlIdV04Schema, AttestationV04Schema),
+    })
+    .strict();
+}
+
+export const AttestationFileV04Schema = targetedAttestationFileSchema('0.4.0');
+
+export const AuthorityPermissionSchema = z.enum(['permitted', 'denied', 'unknown']);
+export type AuthorityPermission = z.infer<typeof AuthorityPermissionSchema>;
+
+/** Names an identity; never a credential. Presence and scope only. */
+const AuthorityIdentitySchema = z
+  .string()
+  .min(1)
+  .max(100)
+  .regex(/^[A-Za-z0-9][\w.@/[\] -]*$/u, 'Name the identity, not a credential');
+
+const AuthorityActionsSchema = z
+  .record(AuthorityActionIdSchema, AuthorityPermissionSchema)
+  .refine((actions) => Object.keys(actions).length > 0, 'Record at least one action');
+
+export const AttestedAuthoritySchema = z
   .object({
-    benchmark_version: z.literal('0.4.0'),
-    target: AttestationTargetV04Schema,
-    attestations: z.record(AttestationControlIdV04Schema, AttestationV04Schema),
+    agent_identity: AuthorityIdentitySchema,
+    actions: AuthorityActionsSchema,
+    evidence: z.string().min(1),
+    owner: z.string().min(1),
+    reviewed_at: z.string().date(),
+    expires_at: z.string().date(),
   })
   .strict();
+export type AttestedAuthority = z.infer<typeof AttestedAuthoritySchema>;
+
+export const AttestationFileV05Schema = targetedAttestationFileSchema('0.5.0').extend({
+  authority: AttestedAuthoritySchema.optional(),
+});
 
 export const LegacyAttestationFileSchema = z.object({
   benchmark_version: z.string().min(1),
@@ -364,6 +596,7 @@ export interface AttestationFile {
   benchmark_version: string;
   target?: { repository: string };
   attestations: Record<string, Attestation>;
+  authority?: AttestedAuthority | undefined;
 }
 
 export const AgentEvidenceClaimSchema = z
@@ -438,7 +671,9 @@ export const AgentEvidenceClaimV03Schema = z
     }
   });
 
-function modernAgentEvidenceFileSchema<const Version extends '0.3.0' | '0.4.0'>(version: Version) {
+function modernAgentEvidenceFileSchema<const Version extends '0.3.0' | '0.4.0' | '0.5.0'>(
+  version: Version,
+) {
   return z
     .object({
       schema_version: z.literal(version),
@@ -464,12 +699,60 @@ export const AgentEvidenceFileV03Schema = modernAgentEvidenceFileSchema('0.3.0')
 
 export const AgentEvidenceFileV04Schema = modernAgentEvidenceFileSchema('0.4.0');
 
+/**
+ * What an assessed agent session actually ran with. Committed harness settings take effect only
+ * after a local trust step, so harness_config matches score only when an unexpired session record
+ * shows the settings were trusted and the hook ran. Permission rules are recorded for the harness
+ * side of authority checks.
+ */
+export const HarnessSessionSchema = z
+  .object({
+    harness: z
+      .string()
+      .regex(/^[a-z0-9-]+$/)
+      .optional(),
+    entry_path: z.string().min(1).default('interactive'),
+    collected_at: z.string().datetime(),
+    expires_at: z.string().datetime(),
+    project_settings_trusted: z.boolean(),
+    effective_hooks: z
+      .array(z.object({ event: z.string().min(1), command: z.string().min(1) }).strict())
+      .default([]),
+    effective_permission_rules: z
+      .object({
+        allow: z.array(z.string().min(1)).default([]),
+        ask: z.array(z.string().min(1)).default([]),
+        deny: z.array(z.string().min(1)).default([]),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type HarnessSession = z.infer<typeof HarnessSessionSchema>;
+
+export const CollectedAuthoritySchema = z
+  .object({
+    agent_identity: AuthorityIdentitySchema,
+    actions: AuthorityActionsSchema,
+    references: z.array(z.string().min(1)).min(1),
+    collected_at: z.string().datetime(),
+    expires_at: z.string().datetime(),
+  })
+  .strict();
+export type CollectedAuthority = z.infer<typeof CollectedAuthoritySchema>;
+
+export const AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema('0.5.0').extend({
+  sessions: z.array(HarnessSessionSchema).default([]),
+  authority: CollectedAuthoritySchema.optional(),
+});
+
 export type AgentEvidenceClaim =
   z.infer<typeof AgentEvidenceClaimSchema> | z.infer<typeof AgentEvidenceClaimV03Schema>;
 export type AgentEvidenceFile =
   | z.infer<typeof AgentEvidenceFileSchema>
   | z.infer<typeof AgentEvidenceFileV03Schema>
-  | z.infer<typeof AgentEvidenceFileV04Schema>;
+  | z.infer<typeof AgentEvidenceFileV04Schema>
+  | z.infer<typeof AgentEvidenceFileV05Schema>;
 
 export type CheckStatus = 'met' | 'not_met' | 'unknown';
 export type ControlStatus = CheckStatus | 'not_applicable';
@@ -481,6 +764,10 @@ export interface EvidenceResult {
   status: CheckStatus;
   summary: string;
   references: string[];
+  /** Set when the match relies on committed agent-harness settings rather than a merge gate. */
+  enforcement?: 'harness-enforced';
+  /** Set when a met result depends on agent-collected session evidence. */
+  confirmed_by?: 'agent-collected';
 }
 
 export interface ControlResult {
@@ -496,7 +783,41 @@ export interface ControlResult {
   evidence: EvidenceResult[];
   agent_evidence: AgentEvidenceClaim | null;
   attestation: Attestation | null;
+  /** Profile-bound authority results; only controls with an authority_matrix check carry them. */
+  authority?: AuthorityResult;
   remediation: string;
+}
+
+export type AuthorityHarnessDisposition = 'confirmed' | 'declared' | 'unsupported' | 'none';
+
+export interface AuthorityActionRow {
+  action: string;
+  title: string;
+  platform: AuthorityPermission;
+  platform_source: 'agent-collected' | 'attested' | null;
+  platform_expires_at: string | null;
+  /** Whether a harness rule denies at least one of the action's commands (blocks a needed action). */
+  harness_blocks: AuthorityHarnessDisposition;
+  /** Whether harness rules deny every command for the action, in every harness with rules. */
+  harness_denies: AuthorityHarnessDisposition;
+  harness_rules: string[];
+}
+
+export interface AuthorityProfileResult {
+  id: string;
+  status: CheckStatus;
+  confidence: EvidenceConfidence;
+  needs: string[];
+  excludes: string[];
+  failing: Array<{ action: string; reason: string }>;
+  unresolved: Array<{ action: string; reason: string }>;
+}
+
+export interface AuthorityResult {
+  agent_identity: string | null;
+  target_profile: string;
+  actions: AuthorityActionRow[];
+  profiles: AuthorityProfileResult[];
 }
 
 export interface DimensionResult {
@@ -524,7 +845,7 @@ export interface ProfileResult {
 }
 
 export interface AssessmentReport {
-  schema_version: '0.2.0' | '0.3.0' | '0.4.0';
+  schema_version: '0.2.0' | '0.3.0' | '0.4.0' | '0.5.0';
   benchmark: { id: string; version: string };
   target: {
     repository: string;

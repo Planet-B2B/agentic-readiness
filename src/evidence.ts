@@ -2,7 +2,11 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, resolve, sep } from 'node:path';
 import fg from 'fast-glob';
 import { parse } from 'yaml';
+import { z } from 'zod';
 
+import { evaluateAuthority, type AuthorityInput, type PermissionRuleFile } from './authority.js';
+import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
+import { evaluateRunCaps, runCapScriptPaths } from './runcaps.js';
 import { generatedEvidenceIgnores, type RepositoryContext } from './repository.js';
 import type {
   AgentEvidenceClaim,
@@ -13,6 +17,7 @@ import type {
   EvidenceCheck,
   EvidenceResult,
   EvidenceScope,
+  HarnessSession,
 } from './schema.js';
 
 const maxContentFileBytes = 512_000;
@@ -796,8 +801,11 @@ function strongestGroupMatch(
 
 async function evaluateCiCommand(
   context: RepositoryContext,
-  check: Extract<EvidenceCheck, { type: 'ci_command' }>,
+  declaredCheck: Extract<EvidenceCheck, { type: 'ci_command' }>,
+  controlId: string,
 ): Promise<EvidenceResult> {
+  const declaredScripts = await declaredControlScripts(context, declaredCheck, controlId);
+  const check = effectiveCiCommandCheck(declaredCheck, declaredScripts.scripts);
   const bindings = await repositoryCommandBindings(context, check.tools);
   const patterns = check.providers.flatMap(({ files }) => files);
   const files = await readSearchableFiles(context, patterns, check.max_files_per_pattern, true);
@@ -807,27 +815,26 @@ async function evaluateCiCommand(
       paths: new Set(await matches(context, provider.files)),
     })),
   );
+  const githubOptions: GithubCiOptions = {
+    cacheGuards: check.cache_guards,
+    runtimeSetups: check.runtime_setups,
+  };
   const exclusions: CiExclusion[] = [];
   const countedInvocations: CiInvocation[] = [];
+  let ineligibleJobs = 0;
   const inspected = files.map(({ path, text }) => {
     const sink: CiExclusionSink = { path, exclusions };
     const invocations = providerPaths.flatMap(({ id, paths }) =>
-      paths.has(path) ? ciIntegrationInvocations(id, text, sink) : [],
+      paths.has(path) ? ciIntegrationInvocations(id, text, sink, githubOptions) : [],
     );
     countedInvocations.push(...invocations);
-    const matchesByExecution = new Map<string, Set<string>>();
-    for (const invocation of invocations) {
-      const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
-      for (const tool of check.tools) {
-        if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
-          matches.add(tool.id);
-        }
-      }
-      matchesByExecution.set(invocation.executionGroup, matches);
-    }
+    const executions = ciExecutionMatches(invocations, check, bindings);
+    const { matchesByExecution } = executions;
     const matchedToolIds = new Set(
       [...matchesByExecution.values()].flatMap((identities) => [...identities]),
     );
+    const { workflowMatches, ineligible } = ciWorkflowMatches(executions, check);
+    ineligibleJobs += ineligible;
     return {
       path,
       matchedTools: check.tools.filter(({ id }) => matchedToolIds.has(id)),
@@ -835,6 +842,7 @@ async function evaluateCiCommand(
         0,
         ...[...matchesByExecution.values()].map(({ size }) => size),
       ),
+      strongestWorkflowMatch: Math.max(0, ...[...workflowMatches.values()].map(({ size }) => size)),
     };
   });
   const matchedToolIds = new Set(
@@ -845,27 +853,264 @@ async function evaluateCiCommand(
     0,
     ...inspected.map(({ strongestExecutionMatch }) => strongestExecutionMatch),
   );
-  const passed =
-    check.tool_match_mode === 'same-execution'
-      ? strongestExecutionMatch >= check.min_tools
-      : matchedToolIds.size >= check.min_tools;
-  const matchSummary =
-    check.tool_match_mode === 'same-execution'
-      ? `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}`
-      : `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  const strongestWorkflowMatch = Math.max(
+    0,
+    ...inspected.map(({ strongestWorkflowMatch }) => strongestWorkflowMatch),
+  );
+  const passed = (() => {
+    if (check.tool_match_mode === 'same-execution')
+      return strongestExecutionMatch >= check.min_tools;
+    if (check.tool_match_mode === 'same-workflow') {
+      return Math.max(strongestExecutionMatch, strongestWorkflowMatch) >= check.min_tools;
+    }
+    return matchedToolIds.size >= check.min_tools;
+  })();
+  const matchSummary = (() => {
+    if (check.tool_match_mode === 'same-execution') {
+      return `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}`;
+    }
+    if (check.tool_match_mode === 'same-workflow') {
+      return `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}; strongest same-workflow command-class match ${strongestWorkflowMatch}/${check.tools.length}`;
+    }
+    return `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  })();
   const explanation = passed
     ? ''
     : ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, {
         aggregate: matchedToolIds.size,
         strongestExecution: strongestExecutionMatch,
+        strongestWorkflow: strongestWorkflowMatch,
+        ineligibleJobs,
       });
+  const bindingSummary = declaredScripts.summary ? `; ${declaredScripts.summary}` : '';
   return result(
     check.type,
     check.scope,
     passed ? 'met' : 'not_met',
-    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${explanation}`,
-    contributing.map(({ path }) => path),
+    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${bindingSummary}${explanation}`,
+    [...contributing.map(({ path }) => path), ...declaredScripts.references],
   );
+}
+
+type CiCommandCheck = Extract<EvidenceCheck, { type: 'ci_command' }>;
+
+interface CiExecutionMatches {
+  matchesByExecution: Map<string, Set<string>>;
+  pinnedExecutions: Set<string>;
+}
+
+function ciExecutionMatches(
+  invocations: CiInvocation[],
+  check: CiCommandCheck,
+  bindings: RepositoryCommandBindings,
+): CiExecutionMatches {
+  const matchesByExecution = new Map<string, Set<string>>();
+  const pinnedExecutions = new Set<string>();
+  for (const invocation of invocations) {
+    const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
+    for (const tool of check.tools) {
+      if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
+        matches.add(tool.id);
+      }
+    }
+    matchesByExecution.set(invocation.executionGroup, matches);
+    if (invocationPinsRuntime(invocation, check.runtime_setups)) {
+      pinnedExecutions.add(invocation.executionGroup);
+    }
+  }
+  return { matchesByExecution, pinnedExecutions };
+}
+
+/**
+ * Combines the jobs of one workflow file and trigger event for the same-workflow mode. A job
+ * contributes only when it proves every job-required tool and, when required, a pinned runtime.
+ */
+function ciWorkflowMatches(
+  { matchesByExecution, pinnedExecutions }: CiExecutionMatches,
+  check: CiCommandCheck,
+): { workflowMatches: Map<string, Set<string>>; ineligible: number } {
+  const workflowMatches = new Map<string, Set<string>>();
+  let ineligible = 0;
+  if (check.tool_match_mode !== 'same-workflow') return { workflowMatches, ineligible };
+  for (const [executionGroup, identities] of matchesByExecution) {
+    if (identities.size === 0) continue;
+    const eligible =
+      (!check.job_requires_pinned_runtime || pinnedExecutions.has(executionGroup)) &&
+      check.job_required_tools.every((id) => identities.has(id));
+    if (!eligible) {
+      ineligible += 1;
+      continue;
+    }
+    const partition = ciEventPartition(executionGroup);
+    const combined = workflowMatches.get(partition) ?? new Set<string>();
+    identities.forEach((id) => combined.add(id));
+    workflowMatches.set(partition, combined);
+  }
+  return { workflowMatches, ineligible };
+}
+
+interface GithubCiOptions {
+  cacheGuards: CiCommandCheck['cache_guards'];
+  runtimeSetups: CiCommandCheck['runtime_setups'];
+}
+
+const emptyGithubCiOptions: GithubCiOptions = { cacheGuards: [], runtimeSetups: [] };
+
+function ciEventPartition(executionGroup: string): string {
+  const marker = executionGroup.lastIndexOf(':event-');
+  return marker === -1 ? executionGroup : executionGroup.slice(marker + 1);
+}
+
+function actionIdentity(value: string): string | null {
+  const action = /^([^@\s]+)@([^@\s]+)$/.exec(value.trim());
+  return action ? (action[1]?.toLowerCase() ?? null) : null;
+}
+
+function invocationPinsRuntime(
+  invocation: CiInvocation,
+  setups: CiCommandCheck['runtime_setups'],
+): boolean {
+  if (invocation.kind !== 'action' || !invocation.inputs) return false;
+  const identity = actionIdentity(invocation.value);
+  const setup = setups.find(({ action }) => action.toLowerCase() === identity);
+  if (!setup) return false;
+  const inputs = invocation.inputs;
+  return (
+    setup.version_file_inputs.some((input) => isStaticPathInput(inputs[input])) ||
+    setup.version_inputs.some((input) => isPinnedVersionInput(inputs[input]))
+  );
+}
+
+function isStaticPathInput(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('${{');
+}
+
+function isPinnedVersionInput(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'string') return false;
+  const version = value.trim();
+  return /^v?\d/.test(version) && !version.includes('${{') && !/[*^~<>|]/.test(version);
+}
+
+interface DeclaredControlScripts {
+  references: string[];
+  scripts: string[];
+  summary: string;
+}
+
+const ControlBindingFileSchema = z
+  .object({
+    bindings: z
+      .array(
+        z
+          .object({
+            control: z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/),
+            script: z.string().min(1),
+          })
+          .strict(),
+      )
+      .default([]),
+  })
+  .strict();
+
+async function declaredControlScripts(
+  context: RepositoryContext,
+  check: CiCommandCheck,
+  controlId: string,
+): Promise<DeclaredControlScripts> {
+  const none: DeclaredControlScripts = { references: [], scripts: [], summary: '' };
+  if (check.binding_declarations.length === 0) return none;
+  const files = await readSearchableFiles(context, check.binding_declarations, undefined, true);
+  const references: string[] = [];
+  const scripts: string[] = [];
+  const rejected: string[] = [];
+  for (const { path, text } of files) {
+    const found = fileControlBindings(path, text, controlId);
+    rejected.push(...found.rejected);
+    if (found.scripts.length > 0 && !references.includes(path)) references.push(path);
+    for (const script of found.scripts) {
+      if (!scripts.includes(script)) scripts.push(script);
+    }
+  }
+  const notes = [
+    ...(scripts.length > 0
+      ? [`declared binding(s) for ${controlId}: ${limitedList(scripts, ciMissingScriptLimit)}`]
+      : []),
+    ...rejected,
+  ];
+  return { references, scripts, summary: notes.join('; ') };
+}
+
+function fileControlBindings(
+  path: string,
+  text: string,
+  controlId: string,
+): { scripts: string[]; rejected: string[] } {
+  let parsed: z.infer<typeof ControlBindingFileSchema>;
+  try {
+    parsed = ControlBindingFileSchema.parse(parse(text, { maxAliasCount: 50 }) ?? {});
+  } catch {
+    return { scripts: [], rejected: [`${path} is not a valid control-binding file`] };
+  }
+  const scripts: string[] = [];
+  const rejected: string[] = [];
+  for (const binding of parsed.bindings) {
+    if (binding.control !== controlId) continue;
+    const script = binding.script.trim().replace(/^\.\//, '');
+    if (isRepositoryRelativeScript(script)) {
+      scripts.push(script);
+    } else {
+      rejected.push(`${path} binds ${controlId} to an unsupported script path ${binding.script}`);
+    }
+  }
+  return { scripts, rejected };
+}
+
+function isRepositoryRelativeScript(path: string): boolean {
+  if (path.length === 0 || path.includes('${{') || /\s/.test(path)) return false;
+  if (path.startsWith('/') || path.startsWith('~') || /^[a-z]:[\\/]/i.test(path)) return false;
+  return !path.split(/[\\/]+/).some((segment) => segment === '..' || segment === '');
+}
+
+function scriptLanguage(path: string): string | null {
+  if (/\.[cm]?[jt]sx?$/i.test(path)) return 'javascript';
+  if (/\.py$/i.test(path)) return 'python';
+  if (/\.(?:ba)?sh$/i.test(path)) return 'shell';
+  return null;
+}
+
+function effectiveCiCommandCheck(check: CiCommandCheck, declaredScripts: string[]): CiCommandCheck {
+  if (declaredScripts.length === 0 && !check.resolve_computed_exit_codes) return check;
+  return {
+    ...check,
+    tools: check.tools.map((tool) => ({
+      ...tool,
+      commands: tool.commands.map((signature) => {
+        const scriptGroupIndex = signature.argument_groups.findIndex((group) =>
+          group.some(isRepositoryCommandPath),
+        );
+        const languages = new Set(
+          (signature.argument_groups[scriptGroupIndex] ?? [])
+            .filter(isRepositoryCommandPath)
+            .map(scriptLanguage),
+        );
+        const additions = declaredScripts
+          .filter((script) => languages.has(scriptLanguage(script)))
+          .map((script) => `./${script}`);
+        return {
+          ...signature,
+          resolve_computed_exit_codes:
+            signature.resolve_computed_exit_codes || check.resolve_computed_exit_codes,
+          argument_groups:
+            additions.length === 0
+              ? signature.argument_groups
+              : signature.argument_groups.map((group, index) =>
+                  index === scriptGroupIndex ? [...new Set([...group, ...additions])] : group,
+                ),
+        };
+      }),
+    })),
+  };
 }
 
 type CiExclusionReason =
@@ -876,6 +1121,7 @@ type CiExclusionReason =
   | 'job-shape'
   | 'step-disabled'
   | 'step-condition'
+  | 'cache-guard'
   | 'checkout'
   | 'working-directory'
   | 'shell'
@@ -902,6 +1148,8 @@ const ciExclusionDescriptions: Record<CiExclusionReason, string> = {
   'step-disabled': 'step is disabled or allowed to fail',
   'step-condition':
     'step condition is not statically known to run on pull requests, for example a cache-hit guard',
+  'cache-guard':
+    'step is skipped on a cache hit, and that cache does not restore the installed dependency tree keyed on both the lockfile and the runtime',
   checkout: 'step runs without a preceding checkout of the change under review',
   'working-directory': 'step runs outside the repository root',
   shell:
@@ -918,7 +1166,7 @@ function ciNotCountedExplanation(
   bindings: RepositoryCommandBindings,
   exclusions: CiExclusion[],
   countedInvocations: CiInvocation[],
-  matches: { aggregate: number; strongestExecution: number },
+  matches: CiMatchCounts,
 ): string {
   const notes: string[] = [];
   const relevant = new Map<CiExclusionReason, string[]>();
@@ -938,15 +1186,8 @@ function ciNotCountedExplanation(
       `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${limitedList(locations, ciExclusionLocationLimit)})`,
     );
   }
-  if (
-    check.tool_match_mode === 'same-execution' &&
-    matches.aggregate >= check.min_tools &&
-    matches.strongestExecution < check.min_tools
-  ) {
-    notes.push(
-      `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`,
-    );
-  }
+  const splitNote = ciSplitMatchNote(check, matches);
+  if (splitNote) notes.push(splitNote);
   const rootInvocations = exclusions
     .filter(({ reason }) => reason !== 'working-directory')
     .flatMap(({ invocations }) => invocations);
@@ -961,6 +1202,34 @@ function ciNotCountedExplanation(
     );
   }
   return notes.length > 0 ? `. Not counted: ${notes.join('; ')}` : '';
+}
+
+interface CiMatchCounts {
+  aggregate: number;
+  strongestExecution: number;
+  strongestWorkflow?: number;
+  ineligibleJobs?: number;
+}
+
+function ciSplitMatchNote(check: CiCommandCheck, matches: CiMatchCounts): string | null {
+  if (matches.aggregate < check.min_tools) return null;
+  if (check.tool_match_mode === 'same-execution') {
+    if (matches.strongestExecution >= check.min_tools) return null;
+    return `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`;
+  }
+  if (check.tool_match_mode !== 'same-workflow') return null;
+  if (Math.max(matches.strongestExecution, matches.strongestWorkflow ?? 0) >= check.min_tools) {
+    return null;
+  }
+  const requirements = [
+    ...check.job_required_tools,
+    ...(check.job_requires_pinned_runtime ? ['a pinned runtime'] : []),
+  ];
+  const ineligible =
+    (matches.ineligibleJobs ?? 0) > 0
+      ? `; ${matches.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(', ')}`
+      : '';
+  return `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches.aggregate}/${check.tools.length})${ineligible}`;
 }
 
 function limitedList(items: string[], limit: number): string {
@@ -1075,6 +1344,7 @@ interface CiInvocation {
   executionGroup: string;
   kind: 'action' | 'command';
   failFast?: boolean;
+  inputs?: Record<string, unknown>;
   value: string;
 }
 
@@ -1144,11 +1414,14 @@ function ciIntegrationInvocations(
   provider: CiProviderId,
   text: string,
   sink?: CiExclusionSink,
+  githubOptions: GithubCiOptions = emptyGithubCiOptions,
 ): CiInvocation[] {
   try {
     const document = asRecord(parse(text, { maxAliasCount: 50 }));
     if (!document) return [];
-    if (provider === 'github-actions') return githubIntegrationInvocations(document, sink);
+    if (provider === 'github-actions') {
+      return githubIntegrationInvocations(document, sink, githubOptions);
+    }
     if (provider === 'gitlab-ci') return gitlabIntegrationInvocations(document);
     return azureIntegrationInvocations(document);
   } catch {
@@ -1159,6 +1432,7 @@ function ciIntegrationInvocations(
 function githubIntegrationInvocations(
   document: Record<string, unknown>,
   sink?: CiExclusionSink,
+  options: GithubCiOptions = emptyGithubCiOptions,
 ): CiInvocation[] {
   const jobs = asRecord(document.jobs);
   const potentialWorkflowInvocations = () =>
@@ -1177,7 +1451,7 @@ function githubIntegrationInvocations(
     return [];
   }
   return Object.entries(jobs).flatMap(([name, job]) =>
-    githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name),
+    githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name, options),
   );
 }
 
@@ -1188,6 +1462,7 @@ function githubJobInvocations(
   executionGroup: string,
   sink?: CiExclusionSink,
   jobName = executionGroup,
+  options: GithubCiOptions = emptyGithubCiOptions,
 ): CiInvocation[] {
   const job = asRecord(value);
   if (!job) return [];
@@ -1211,10 +1486,24 @@ function githubJobInvocations(
   if (!jobDefaults.valid) return excludeJob('run-defaults');
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = new Set<string>();
+  const priorSteps = new Map<string, GithubPriorStep>();
   return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord(stepValue);
     if (!step) return [];
-    const condition = githubConditionEvents(step.if, events);
+    const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
+    const condition =
+      cacheGuard === 'qualified'
+        ? { certain: true, events: new Set(events) }
+        : githubConditionEvents(step.if, events);
+    if (typeof step.id === 'string' && step.id.trim().length > 0) {
+      priorSteps.set(step.id.trim(), {
+        step,
+        unconditional:
+          !isDisabledCiNode(step) &&
+          condition.certain &&
+          [...events].every((event) => condition.events.has(event)),
+      });
+    }
     const checkout = githubCheckoutDisposition(step);
     if (checkout) {
       if (checkout === 'preserve') return [];
@@ -1237,6 +1526,7 @@ function githubJobInvocations(
       return [];
     };
     if (isDisabledCiNode(step)) return excludeStep('step-disabled');
+    if (cacheGuard === 'unqualified') return excludeStep('cache-guard');
     if (!condition.certain) return excludeStep('step-condition');
     const stepEvents = condition.events;
     if (stepEvents.size === 0) return excludeStep('step-condition');
@@ -1346,7 +1636,9 @@ function githubStepInvocations(
   const step = asRecord(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== undefined && step.run !== undefined) return [];
-  const action = invocationFromField(step, 'uses', 'action', executionGroup);
+  const baseAction = invocationFromField(step, 'uses', 'action', executionGroup);
+  const actionInputs = asRecord(step.with);
+  const action = baseAction && actionInputs ? { ...baseAction, inputs: actionInputs } : baseAction;
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
   const atRoot = githubWorkingDirectoryIsRoot(step['working-directory'] ?? defaultWorkingDirectory);
   const command =
@@ -1677,6 +1969,103 @@ function githubTriggerAllowsIntegration(value: unknown, name: string): boolean {
 interface GitHubConditionEvents {
   certain: boolean;
   events: Set<string>;
+}
+
+interface GithubPriorStep {
+  step: Record<string, unknown>;
+  unconditional: boolean;
+}
+
+/**
+ * Recognises `steps.<id>.<hit output> != 'true'` on a step. Returns `qualified` only when `<id>` is
+ * an earlier, unconditional cache step from a configured guard that restores the installed
+ * dependency tree under a key bound to both a lockfile hash and the runtime; `unqualified` for any
+ * other cache-miss guard; and null when the condition is not a cache-miss guard at all.
+ */
+function githubCacheMissGuard(
+  value: unknown,
+  priorSteps: Map<string, GithubPriorStep>,
+  options: GithubCiOptions,
+  events: Set<string>,
+): 'qualified' | 'unqualified' | null {
+  if (options.cacheGuards.length === 0 || typeof value !== 'string' || events.size === 0) {
+    return null;
+  }
+  const expression =
+    /^\s*(?:\$\{\{\s*)?steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)\s*!=\s*(['"])true\3\s*(?:\}\}\s*)?$/i.exec(
+      value,
+    );
+  if (!expression) return null;
+  const [, stepId = '', output = ''] = expression;
+  const prior = priorSteps.get(stepId);
+  if (!prior?.unconditional || typeof prior.step.uses !== 'string') return 'unqualified';
+  const identity = actionIdentity(prior.step.uses);
+  const inputs = asRecord(prior.step.with);
+  if (!inputs) return 'unqualified';
+  const qualifies = options.cacheGuards
+    .filter(
+      ({ action, hit_output: hitOutput }) =>
+        action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase(),
+    )
+    .some((guard) => githubCacheStepQualifies(guard, inputs, priorSteps, options));
+  return qualifies ? 'qualified' : 'unqualified';
+}
+
+function githubCacheStepQualifies(
+  guard: GithubCiOptions['cacheGuards'][number],
+  inputs: Record<string, unknown>,
+  priorSteps: Map<string, GithubPriorStep>,
+  options: GithubCiOptions,
+): boolean {
+  if (guard.lookup_only_input && githubInputIsEnabled(inputs[guard.lookup_only_input])) {
+    return false;
+  }
+  const paths = inputs[guard.path_input];
+  const key = inputs[guard.key_input];
+  if (typeof paths !== 'string' || typeof key !== 'string') return false;
+  const restoresInstalledTree = paths
+    .split(/\r?\n/)
+    .map((entry) => trimTrailingSlashes(entry.trim().replace(/^\.\//, '')))
+    .some((entry) =>
+      guard.installed_paths.some((installed) => entry === installed || entry === `**/${installed}`),
+    );
+  const hashedFiles = githubHashedFiles(key);
+  const keyedOnLockfile = hashedFiles.some((file) => guard.lockfiles.includes(file));
+  const keyedOnRuntime =
+    hashedFiles.some((file) => guard.runtime_files.includes(file)) ||
+    githubStepOutputReferences(key).some(({ stepId: setupId, output: setupOutput }) => {
+      const setupStep = priorSteps.get(setupId);
+      if (!setupStep?.unconditional || typeof setupStep.step.uses !== 'string') return false;
+      const setupIdentity = actionIdentity(setupStep.step.uses);
+      return options.runtimeSetups.some(
+        ({ action, version_outputs: outputs }) =>
+          action.toLowerCase() === setupIdentity &&
+          outputs.some((candidate) => candidate.toLowerCase() === setupOutput),
+      );
+    });
+  return restoresInstalledTree && keyedOnLockfile && keyedOnRuntime;
+}
+
+function githubInputIsEnabled(value: unknown): boolean {
+  if (value === true) return true;
+  return typeof value === 'string' && value.trim().toLowerCase() !== 'false';
+}
+
+function githubHashedFiles(key: string): string[] {
+  return [...key.matchAll(/hashfiles\s*\(([^)]*)\)/gi)].flatMap((match) =>
+    (match[1] ?? '')
+      .split(',')
+      .map((argument) => argument.trim().replace(/^['"]|['"]$/g, ''))
+      .map((file) => file.replace(/^(?:\*\*\/)+/, '').replace(/^\.\//, ''))
+      .filter((file) => file.length > 0 && !/[*?[\]{}]/.test(file)),
+  );
+}
+
+function githubStepOutputReferences(key: string): Array<{ output: string; stepId: string }> {
+  return [...key.matchAll(/steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)/gi)].map((match) => ({
+    stepId: match[1] ?? '',
+    output: (match[2] ?? '').toLowerCase(),
+  }));
 }
 
 function githubConditionEvents(value: unknown, parentEvents: Set<string>): GitHubConditionEvents {
@@ -2147,14 +2536,21 @@ function commandSourceMatches(
     .flat()
     .filter(isRepositoryCommandPath)
     .map(normalizeCommandPath)
-    .filter((path) => arguments_.some((argument) => normalizeCommandPath(argument) === path));
+    .filter((path) =>
+      arguments_.some(
+        (argument) => normalizeCommandPath(argument).toLowerCase() === path.toLowerCase(),
+      ),
+    );
   return sourcePaths.some((path) => {
     const source = bindings.commandSources.get(path);
     if (source === undefined) return false;
     const uncommented = stripSourceComments(source, path);
     if (hasUnresolvedJavascriptCallable(uncommented, path)) return false;
     if (hasObviouslyUnreachableBranch(uncommented, path)) return false;
-    const executableSource = executableValidationSource(uncommented, path);
+    const reachableSource = executableValidationSource(uncommented, path);
+    const executableSource = signature.resolve_computed_exit_codes
+      ? resolveComputedExitCodes(reachableSource, path)
+      : reachableSource;
     return (
       sourceGroupsAreCoLocated(
         executableSource,
@@ -2174,6 +2570,80 @@ interface SourceFunctionBlock {
   end: number;
   name: string;
   start: number;
+}
+
+/**
+ * Rewrites `process.exit(run())`, `process.exitCode = run()`, `sys.exit(main())` and
+ * `raise SystemExit(main())` to a literal non-zero exit when the named function, read without its
+ * nested functions, has a `return` of a non-zero integer literal. Line count is preserved so the
+ * co-location windows of the source checks are unchanged.
+ */
+function resolveComputedExitCodes(source: string, path: string): string {
+  const lines = source.split(/\r?\n/);
+  const blocks = sourceFunctionBlocks(lines, path);
+  const python = /\.py$/i.test(path);
+  const javascript = /\.[cm]?[jt]sx?$/i.test(path);
+  if (!python && !javascript) return source;
+  const returnsNonZero = (name: string): boolean =>
+    blocks
+      .filter((block) => block.name === name)
+      .some((block) =>
+        lines.slice(block.start, block.end + 1).some((line, offset) => {
+          const index = block.start + offset;
+          const nested = blocks.some(
+            (other) =>
+              other !== block &&
+              other.start > block.start &&
+              other.end <= block.end &&
+              index >= other.start &&
+              index <= other.end,
+          );
+          return !nested && returnsNonZeroLiteral(line);
+        }),
+      );
+  const calls = javascript
+    ? [
+        {
+          pattern: /\bprocess\.exit\s*\(\s*(?:await\s+)?([a-z_$][\w$]*)\s*\(\s*\)\s*\)/gi,
+          replacement: 'process.exit(1)',
+        },
+        {
+          pattern: /\bprocess\.exitcode\s*=\s*(?:await\s+)?([a-z_$][\w$]*)\s*\(\s*\)/gi,
+          replacement: 'process.exitCode = 1',
+        },
+      ]
+    : [
+        {
+          pattern: /\bsys\.exit\s*\(\s*([a-z_]\w*)\s*\(\s*\)\s*\)/gi,
+          replacement: 'sys.exit(1)',
+        },
+        {
+          pattern: /\braise\s+systemexit\s*\(\s*([a-z_]\w*)\s*\(\s*\)\s*\)/gi,
+          replacement: 'sys.exit(1)',
+        },
+      ];
+  return lines
+    .map((line) =>
+      calls.reduce(
+        (current, { pattern, replacement }) =>
+          current.replace(pattern, (match: string, name: string) =>
+            returnsNonZero(name) ? replacement : match,
+          ),
+        line,
+      ),
+    )
+    .join('\n');
+}
+
+/** True when a source line ends in `return <non-zero integer>`, optionally parenthesised. */
+function returnsNonZeroLiteral(line: string): boolean {
+  return /\breturn\s[\s(]*[1-9]\d*[\s)]*;?$/.test(line.trim());
+}
+
+function trimTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end -= 1;
+  return path.slice(0, end);
 }
 
 function executableValidationSource(source: string, path: string): string {
@@ -2933,9 +3403,89 @@ function result(
   return { type, scope, status, summary, references };
 }
 
+/** Evidence a check may need beyond the repository: active session records and the clock. */
+interface CheckSupplement {
+  sessions: HarnessSession[];
+  now: Date;
+}
+
+async function evaluateHarnessConfig(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'harness_config' }>,
+  supplement: CheckSupplement,
+): Promise<EvidenceResult> {
+  if (check.facet === 'permission-rules') {
+    return result(
+      'harness_config',
+      check.scope,
+      'unknown',
+      'Harness permission rules are judged with the authority matrix of the same control',
+      [],
+    );
+  }
+  const read = async (paths: string[]) =>
+    paths.length === 0
+      ? []
+      : readSearchableFiles(
+          context,
+          paths.map((path) => fg.escapePath(path)),
+          undefined,
+          true,
+        );
+  const providers = await Promise.all(
+    check.providers.map(async ({ id, files }) => ({
+      id,
+      files: await readSearchableFiles(context, files, undefined, true),
+    })),
+  );
+  if (check.facet === 'run-caps') {
+    const scriptPaths = runCapScriptPaths(providers, check.run_cap_harnesses);
+    const outcome = evaluateRunCaps({
+      harnesses: check.run_cap_harnesses,
+      providers,
+      scripts: new Map((await read(scriptPaths)).map(({ path, text }) => [path, text])),
+      roundTerms: check.round_terms,
+      decisionTerms: check.decision_terms,
+    });
+    return {
+      ...result('harness_config', check.scope, outcome.status, outcome.summary, outcome.references),
+      ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
+    };
+  }
+  const hookFiles = await read(
+    check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path)),
+  );
+  const unsupportedFiles = await read(
+    check.harnesses.flatMap(({ unsupported_hook_files: files }) => files.map(({ path }) => path)),
+  );
+  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles).hooks.flatMap((hook) => {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    return 'script' in resolution ? [resolution.script] : [];
+  });
+  const scripts = new Map(
+    (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text]),
+  );
+  const outcome = evaluateHarnessPreflight({
+    harnesses: check.harnesses,
+    hookFiles,
+    unsupportedFiles,
+    scripts,
+    providers,
+    sessions: supplement.sessions,
+    now: supplement.now,
+  });
+  return {
+    ...result('harness_config', check.scope, outcome.status, outcome.summary, outcome.references),
+    ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
+    ...(outcome.confirmed_by ? { confirmed_by: outcome.confirmed_by } : {}),
+  };
+}
+
 async function evaluateCheck(
   context: RepositoryContext,
   check: EvidenceCheck,
+  controlId: string,
+  supplement: CheckSupplement,
 ): Promise<EvidenceResult> {
   switch (check.type) {
     case 'path_any':
@@ -2952,12 +3502,96 @@ async function evaluateCheck(
     case 'content_groups':
       return evaluateContentGroups(context, check);
     case 'ci_command':
-      return evaluateCiCommand(context, check);
+      return evaluateCiCommand(context, check, controlId);
+    case 'harness_config':
+      return evaluateHarnessConfig(context, check, supplement);
     case 'max_bytes':
       return evaluateMaxBytes(context, check);
+    case 'authority_matrix':
     case 'manual':
-      return result('manual', check.scope, 'unknown', check.prompt, []);
+      return result(check.type, check.scope, 'unknown', check.prompt, []);
   }
+}
+
+/** What the scorer knows that a profile-bound authority control needs beyond the repository. */
+export type AuthorityContext = Pick<
+  AuthorityInput,
+  'actions' | 'profiles' | 'targetProfile' | 'collected' | 'attested'
+>;
+
+async function readPermissionRuleFiles(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'harness_config' }>,
+): Promise<PermissionRuleFile[]> {
+  const files = await Promise.all(
+    check.permission_harnesses.flatMap((harness) =>
+      harness.rule_files.map(async ({ pattern, format }) =>
+        (await readSearchableFiles(context, [pattern], undefined, true)).map(({ path, text }) => ({
+          harness,
+          format,
+          path,
+          text,
+        })),
+      ),
+    ),
+  );
+  return files.flat();
+}
+
+async function evaluateAuthorityControl(
+  context: RepositoryContext,
+  control: Control,
+  authority: AuthorityContext | null,
+  supplement: CheckSupplement,
+): Promise<ControlResult> {
+  if (!authority) {
+    throw new Error(`${control.id} is profile-bound and needs the benchmark's authority actions`);
+  }
+  const permissionChecks = control.evidence.filter(
+    (check): check is Extract<EvidenceCheck, { type: 'harness_config' }> =>
+      check.type === 'harness_config' && check.facet === 'permission-rules',
+  );
+  const ruleFiles = (
+    await Promise.all(
+      permissionChecks.map(async (check) => readPermissionRuleFiles(context, check)),
+    )
+  ).flat();
+  const actionCommands: Record<string, string[]> = {};
+  for (const check of permissionChecks) {
+    for (const [action, commands] of Object.entries(check.action_commands)) {
+      actionCommands[action] = [...new Set([...(actionCommands[action] ?? []), ...commands])];
+    }
+  }
+  const outcome = evaluateAuthority({
+    ...authority,
+    ruleFiles,
+    actionCommands,
+    sessions: supplement.sessions,
+    now: supplement.now,
+  });
+  const evidence = control.evidence.map((check): EvidenceResult => {
+    const side = check.type === 'authority_matrix' ? outcome.matrix : outcome.harness;
+    return {
+      ...result(check.type, check.scope, side.status, side.summary, side.references),
+      ...(side.enforcement ? { enforcement: side.enforcement } : {}),
+      ...(side.confirmed_by ? { confirmed_by: side.confirmed_by } : {}),
+    };
+  });
+  return {
+    id: control.id,
+    dimension: control.dimension,
+    level: control.level,
+    title: control.title,
+    outcome: control.outcome,
+    risk: control.risk,
+    status: outcome.status,
+    confidence: outcome.confidence,
+    evidence,
+    agent_evidence: null,
+    attestation: null,
+    authority: outcome.result,
+    remediation: control.remediation,
+  };
 }
 
 function activeAttestation(
@@ -3000,10 +3634,28 @@ function repositoryEvidencePasses(
   checksPassed: boolean,
 ): boolean {
   const hasRepositoryMatch = evidence.some(
-    ({ scope, status }) => scope === 'repository' && status === 'met',
+    ({ confirmed_by: confirmedBy, scope, status }) =>
+      scope === 'repository' && status === 'met' && confirmedBy === undefined,
   );
   const hasManualCheck = control.evidence.some(({ type }) => type === 'manual');
   return checksPassed && hasRepositoryMatch && (!hasManualCheck || control.evidence_mode === 'any');
+}
+
+/**
+ * A harness_config match that agent-collected session evidence confirms is not repository-detected:
+ * it scores as agent-collected, and only when every check passes.
+ */
+function sessionConfirmedEvidencePasses(
+  control: Control,
+  evidence: EvidenceResult[],
+  checksPassed: boolean,
+): boolean {
+  if (!checksPassed || control.evidence_mode === 'any') return false;
+  if (control.evidence.some(({ type }) => type === 'manual')) return false;
+  return evidence.some(
+    ({ confirmed_by: confirmedBy, status }) =>
+      status === 'met' && confirmedBy === 'agent-collected',
+  );
 }
 
 function externalEvidenceConflicts(
@@ -3152,6 +3804,9 @@ function resolveControl(
   if (repositoryEvidencePasses(control, evidence, checksPassed)) {
     return { confidence: 'repository-detected', status: 'met' };
   }
+  if (sessionConfirmedEvidencePasses(control, evidence, checksPassed)) {
+    return { confidence: 'agent-collected', status: 'met' };
+  }
   if (control.evidence_mode === 'any') {
     return alternativeSupplementalResolution(evidence, attestation, agentEvidence);
   }
@@ -3168,9 +3823,16 @@ export async function evaluateControl(
   attestations: AttestationFile | null,
   agentClaim: AgentEvidenceClaim | null,
   now = new Date(),
+  sessions: HarnessSession[] = [],
+  authority: AuthorityContext | null = null,
 ): Promise<ControlResult> {
+  if (control.evidence.some(({ type }) => type === 'authority_matrix')) {
+    return evaluateAuthorityControl(context, control, authority, { sessions, now });
+  }
   const evidence = await Promise.all(
-    control.evidence.map(async (check) => evaluateCheck(context, check)),
+    control.evidence.map(async (check) =>
+      evaluateCheck(context, check, control.id, { sessions, now }),
+    ),
   );
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);

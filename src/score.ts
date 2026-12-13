@@ -6,15 +6,19 @@ import type {
   AgentEvidenceFile,
   AssessmentScope,
   AttestationFile,
+  AttestedAuthority,
   Benchmark,
+  CollectedAuthority,
   Control,
   ControlResult,
   DimensionId,
+  HarnessSession,
   DimensionResult,
   Level,
   ProfileResult,
 } from './schema.js';
-import { evaluateControl } from './evidence.js';
+import { looksLikeCredential } from './authority.js';
+import { evaluateControl, type AuthorityContext } from './evidence.js';
 import {
   createRepositoryContext,
   normalizeRepositoryTarget,
@@ -26,8 +30,12 @@ function controlPasses(control: ControlResult): boolean {
   return control.status === 'met' || control.status === 'not_applicable';
 }
 
-function usesModernEvidence(version: string): version is '0.3.0' | '0.4.0' {
-  return version === '0.3.0' || version === '0.4.0';
+function usesModernEvidence(version: string): version is '0.3.0' | '0.4.0' | '0.5.0' {
+  return version === '0.3.0' || version === '0.4.0' || version === '0.5.0';
+}
+
+function usesTargetedAttestations(version: string): boolean {
+  return version === '0.4.0' || version === '0.5.0';
 }
 
 function reportSchemaVersion(version: string): AssessmentReport['schema_version'] {
@@ -104,14 +112,22 @@ function repositoryScore(
   };
 }
 
-function assessProfiles(
-  benchmark: Benchmark,
-  dimensions: DimensionResult[],
-  controls: ControlResult[],
-): ProfileResult[] {
+/**
+ * A profile-bound control (ADRB-SEC-008) carries a result for every profile; each profile's floor
+ * check uses its own result, so a pass for one profile never carries over to another.
+ */
+function profileControls(controls: ControlResult[], profileId: string): ControlResult[] {
+  return controls.map((control) => {
+    const bound = control.authority?.profiles.find(({ id }) => id === profileId);
+    return bound ? { ...control, status: bound.status, confidence: bound.confidence } : control;
+  });
+}
+
+function assessProfiles(benchmark: Benchmark, allControls: ControlResult[]): ProfileResult[] {
   return benchmark.readiness_profiles.map((profile) => {
+    const controls = profileControls(allControls, profile.id);
     const blockers = benchmark.dimensions.flatMap(({ id }) => {
-      const actual = dimensions.find((dimension) => dimension.id === id)?.score ?? 0;
+      const actual = dimensionScore(controls, id);
       const required = profile.floors[id];
       if (actual >= required) return [];
       return [
@@ -180,6 +196,7 @@ export async function assess(
   validateAttestations(benchmark, catalog, context, options.attestations ?? null, now);
   await validateAgentEvidence(benchmark, catalog, context, options.agentEvidence ?? null, now);
 
+  const authority = authorityContext(benchmark, profileId, options);
   const controls = await Promise.all(
     catalog.map(async (control) =>
       evaluateControl(
@@ -188,6 +205,8 @@ export async function assess(
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
         now,
+        harnessSessions(options.agentEvidence ?? null),
+        authority,
       ),
     ),
   );
@@ -198,10 +217,13 @@ export async function assess(
         'Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence.',
       );
     }
-    const hasActiveSupplementalEvidence = controls.some(
-      ({ agent_evidence: agentEvidence, attestation }) =>
-        agentEvidence !== null || attestation !== null,
-    );
+    const hasActiveSupplementalEvidence =
+      authority?.collected != null ||
+      authority?.attested != null ||
+      controls.some(
+        ({ agent_evidence: agentEvidence, attestation }) =>
+          agentEvidence !== null || attestation !== null,
+      );
     const unresolvedExternalOrOutcome = controls.some(
       ({ evidence, status }) =>
         (status === 'unknown' || status === 'not_met') &&
@@ -225,7 +247,7 @@ export async function assess(
       controls_total: dimensionControls.length,
     };
   });
-  const profiles = assessProfiles(benchmark, dimensions, controls);
+  const profiles = assessProfiles(benchmark, controls);
   const total = dimensions.reduce((sum, { score }) => sum + score, 0);
   const repository = modernEvidence
     ? repositoryScore(catalog, controls, benchmark.dimensions)
@@ -299,7 +321,7 @@ function validateAttestations(
   attestations: AttestationFile | null,
   now: Date,
 ): void {
-  if (!attestations || benchmark.version !== '0.4.0') return;
+  if (!attestations || !usesTargetedAttestations(benchmark.version)) return;
   if (attestations.benchmark_version !== benchmark.version) {
     throw new Error(
       `Attestation benchmark ${attestations.benchmark_version} does not match ${benchmark.version}`,
@@ -309,11 +331,13 @@ function validateAttestations(
     repositoryEvidenceTarget(context.metadata).repository,
   );
   if (!attestations.target) {
-    throw new Error('ADRB v0.4 attestations require a repository target');
+    throw new Error(`ADRB v${benchmark.version} attestations require a repository target`);
   }
   if (normalizeRepositoryTarget(attestations.target.repository) !== expectedTarget) {
     throw new Error('Attestation target does not match the assessed repository');
   }
+  if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
+  rejectProfileBoundAttestations(catalog, attestations);
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
@@ -331,6 +355,90 @@ function validateAttestations(
     ) {
       throw new Error(`${controlId} contains unresolved TODO attestation evidence`);
     }
+  }
+}
+
+function harnessSessions(evidence: AgentEvidenceFile | null): HarnessSession[] {
+  return evidence && 'sessions' in evidence ? evidence.sessions : [];
+}
+
+function collectedAuthority(evidence: AgentEvidenceFile | null): CollectedAuthority | null {
+  return evidence && 'authority' in evidence ? (evidence.authority ?? null) : null;
+}
+
+function authorityContext(
+  benchmark: Benchmark,
+  profileId: string,
+  options: { attestations?: AttestationFile | null; agentEvidence?: AgentEvidenceFile | null },
+): AuthorityContext | null {
+  if (!benchmark.authority_actions) return null;
+  return {
+    actions: benchmark.authority_actions,
+    profiles: benchmark.readiness_profiles,
+    targetProfile: profileId,
+    collected: collectedAuthority(options.agentEvidence ?? null),
+    attested: options.attestations?.authority ?? null,
+  };
+}
+
+/** A profile-bound control is judged from the authority record, never from a status attestation. */
+function rejectProfileBoundAttestations(catalog: Control[], attestations: AttestationFile): void {
+  const profileBound = catalog.find(
+    ({ id, evidence }) =>
+      id in attestations.attestations && evidence.some(({ type }) => type === 'authority_matrix'),
+  );
+  if (profileBound) {
+    throw new Error(
+      `${profileBound.id} is judged per profile from the authority record; attest the authority record instead of a status`,
+    );
+  }
+}
+
+function validateAttestedAuthority(
+  benchmark: Benchmark,
+  authority: AttestedAuthority,
+  now: Date,
+): void {
+  validateAuthorityRecord(benchmark, 'The attested authority record', authority);
+  if (new Date(`${authority.reviewed_at}T00:00:00.000Z`) > now) {
+    throw new Error('The attested authority record has a future review date');
+  }
+  if ([authority.owner, authority.evidence].some((value) => /^\s*TODO(?:\b|:)/i.test(value))) {
+    throw new Error('The attested authority record contains unresolved TODO evidence');
+  }
+}
+
+function validateCollectedAuthority(
+  benchmark: Benchmark,
+  authority: CollectedAuthority,
+  now: Date,
+): void {
+  validateAuthorityRecord(benchmark, 'The agent-collected authority record', authority);
+  if (new Date(authority.collected_at) > new Date(authority.expires_at)) {
+    throw new Error('The agent-collected authority record expires before it was collected');
+  }
+  if (new Date(authority.collected_at) > now) {
+    throw new Error('The agent-collected authority record has a future collection timestamp');
+  }
+  if (authority.references.some((reference) => reference.startsWith('TODO'))) {
+    throw new Error('The agent-collected authority record contains unresolved TODO evidence');
+  }
+}
+
+/** Authority records name actions the benchmark declares and identities, never credentials. */
+function validateAuthorityRecord(
+  benchmark: Benchmark,
+  label: string,
+  record: { agent_identity: string; actions: Record<string, unknown> },
+): void {
+  const actions = new Set((benchmark.authority_actions ?? []).map(({ id }) => id));
+  if (actions.size === 0) {
+    throw new Error(`ADRB v${benchmark.version} does not define authority actions for ${label}`);
+  }
+  const unknown = Object.keys(record.actions).find((action) => !actions.has(action));
+  if (unknown) throw new Error(`${label} names unknown authority action ${unknown}`);
+  if (looksLikeCredential(record.agent_identity)) {
+    throw new Error(`${label} must name the agent identity, never a credential value`);
   }
 }
 
@@ -363,11 +471,17 @@ async function validateAgentEvidence(
   }
 
   const controls = new Map(catalog.map((control) => [control.id, control]));
+  const authority = collectedAuthority(evidence);
+  if (authority) validateCollectedAuthority(benchmark, authority, now);
   if (
-    Object.keys(evidence.claims).length > 0 &&
+    (Object.keys(evidence.claims).length > 0 ||
+      harnessSessions(evidence).length > 0 ||
+      authority !== null) &&
     (evidence.collector.name.startsWith('TODO') || evidence.collector.version.startsWith('TODO'))
   ) {
-    throw new Error('Agent evidence with claims must identify the collector name and version');
+    throw new Error(
+      'Agent evidence with claims, sessions or an authority record must identify the collector name and version',
+    );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {
     const control = controls.get(controlId);

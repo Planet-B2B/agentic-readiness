@@ -7,12 +7,19 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
-import { loadAttestations, loadBenchmark } from '../src/load.js';
+import { loadAttestations, loadBenchmark, validateCatalog } from '../src/load.js';
 import { toMarkdown } from '../src/report.js';
+import { evaluateRunCaps } from '../src/runcaps.js';
 import { assess } from '../src/score.js';
-import type { AgentEvidenceFile, AttestationFile } from '../src/schema.js';
+import {
+  AgentEvidenceFileV05Schema,
+  AttestationFileV05Schema,
+  type AgentEvidenceFile,
+  type AttestationFile,
+} from '../src/schema.js';
 
 const v04Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.4');
+const v05Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.5');
 
 async function gitFixture(files: Record<string, string>): Promise<string> {
   const repository = await mkdtemp(join(tmpdir(), 'adrb-v04-'));
@@ -3524,6 +3531,20 @@ const v05ChangedControls = [
   'ADRB-SEC-007',
 ];
 const v05VocabularyControls = ['ADRB-TST-003'];
+// Controls whose v0.5 rules benchmark/v0.5 implements so far; the rest still carry v0.4 rules there.
+const v05ImplementedControls = [
+  'ADRB-CTX-003',
+  'ADRB-ENV-003',
+  'ADRB-ENV-005',
+  'ADRB-ENV-006',
+  'ADRB-GOV-006',
+  'ADRB-LRN-003',
+  'ADRB-RES-002',
+  'ADRB-RES-005',
+  'ADRB-SEC-008',
+  'ADRB-SPC-003',
+  'ADRB-TST-003',
+];
 const v05Findings = [
   'draft-skipped-required-check',
   'guidance-over-load-limit',
@@ -3760,4 +3781,1162 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(cases.length).toBeGreaterThan(0);
     expect(mismatches).toEqual([]);
   }, 120_000);
+
+  it('reaches the expected v0.5 result for every control whose v0.5 rules are implemented', async () => {
+    const implemented = new Set(v05ImplementedControls);
+    const cases = (await loadCalibrationCases())
+      .map(({ calibration }) => calibration)
+      .filter((calibration) =>
+        Object.keys(calibration.expected['v0.5'].controls ?? {}).some((id) => implemented.has(id)),
+      );
+    expect(cases.length).toBeGreaterThan(17);
+    expect(await v05ControlMismatches(cases, implemented)).toEqual([]);
+  }, 120_000);
+
+  it('keeps the v0.5 CI evidence rules narrow at their edges', async () => {
+    expect(await v05ControlMismatches(v05EdgeCases, new Set(v05ImplementedControls))).toEqual([]);
+  }, 60_000);
+
+  it('judges a harness preflight by its blocking effect, entry paths and session evidence', async () => {
+    expect(await v05ControlMismatches(v05HarnessEdgeCases, new Set(['ADRB-ENV-006']))).toEqual([]);
+  }, 60_000);
+
+  it('judges CI agent run caps, the decision at a cap and round gates on loop triggers', async () => {
+    const { controls } = await loadBenchmark(v05Root);
+    const check = controls.find(({ id }) => id === 'ADRB-RES-005')?.evidence[0];
+    if (check?.type !== 'harness_config') throw new Error('RES-005 lost its run-caps check');
+    const mismatches = v05RunCapEdgeCases.flatMap(({ id, files, status, summary }) => {
+      const outcome = evaluateRunCaps({
+        harnesses: check.run_cap_harnesses,
+        providers: [
+          { id: 'github-actions', files: v05FilesUnder(files, '.github/workflows/') },
+          { id: 'gitlab-ci', files: v05FilesUnder(files, '.gitlab-ci.yml') },
+        ],
+        scripts: new Map(Object.entries(files)),
+        roundTerms: check.round_terms,
+        decisionTerms: check.decision_terms,
+      });
+      const summaryMatches = summary === undefined || outcome.summary.includes(summary);
+      return outcome.status === status && summaryMatches
+        ? []
+        : [`${id}: expected ${status}, got ${outcome.status}: ${outcome.summary}`];
+    });
+    expect(mismatches).toEqual([]);
+  });
+
+  it('judges agent authority per action from platform records and confirmed harness rules', async () => {
+    expect(await v05ControlMismatches(v05AuthorityEdgeCases, new Set(['ADRB-SEC-008']))).toEqual(
+      [],
+    );
+  }, 60_000);
+
+  it('judges agent authority separately for every readiness profile', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({ 'README.md': '# Fixture\n' });
+    try {
+      const evidence = v05AgentEvidence(
+        { ...v05AuthorityCase('profile-bound', {}, 'met'), evidence: [v05PlatformRecord()] },
+        repository,
+      );
+      const assessFor = async (profile: string) =>
+        assess(repository, benchmark, controls, profile, {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence: evidence,
+        });
+      const prCreation = await assessFor('pr-creation');
+      const readOnly = await assessFor('read-only-analysis');
+      const authority = controlStatus(prCreation, 'ADRB-SEC-008')?.authority;
+      expect(controlStatus(prCreation, 'ADRB-SEC-008')?.status).toBe('met');
+      expect(controlStatus(readOnly, 'ADRB-SEC-008')?.status).toBe('not_met');
+      expect(authority?.profiles.map(({ id, status }) => `${id} ${status}`)).toEqual([
+        'read-only-analysis not_met',
+        'planning not_met',
+        'local-implementation not_met',
+        'pr-creation met',
+        'limited-autonomous-maintenance met',
+      ]);
+      expect(
+        controlStatus(readOnly, 'ADRB-SEC-008')?.authority?.profiles.find(
+          ({ id }) => id === 'read-only-analysis',
+        )?.failing[0],
+      ).toEqual({
+        action: 'create-branch',
+        reason: 'excluded, but permitted to the agent identity and no harness rule denies it',
+      });
+      const maintenance = (report: typeof prCreation) =>
+        report.profiles
+          .find(({ id }) => id === 'limited-autonomous-maintenance')
+          ?.blockers.flatMap(({ control_ids: ids }) => ids);
+      expect(maintenance(readOnly)).not.toContain('ADRB-SEC-008');
+      expect(maintenance(prCreation)).toEqual(maintenance(readOnly));
+
+      const markdown = toMarkdown(prCreation);
+      expect(markdown).toContain('## Agent authority (ADRB-SEC-008)');
+      expect(markdown).toContain('| Action | Platform | Harness rules | pr-creation |');
+      expect(markdown).toContain(
+        '| merge — Merge a pull request | denied (agent-collected, until 2027-01-12T09:00:00Z) | — | excluded: PASS |',
+      );
+      expect(markdown).toContain('Other profiles: read-only-analysis FAIL');
+      expect(markdown).toContain('- Assessment mode: **evidence-assisted assessment**');
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('refuses authority records that name unknown actions, credentials or status attestations', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({ 'README.md': '# Fixture\n' });
+    try {
+      const run = (agentEvidence: AgentEvidenceFile | null, attestations: AttestationFile | null) =>
+        assess(repository, benchmark, controls, 'pr-creation', {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence,
+          attestations,
+        });
+      const base = v05AuthorityCase('refusals', {}, 'met');
+      const withRecord = (claims: Record<string, unknown>) =>
+        v05AgentEvidence({ ...base, evidence: [v05PlatformRecord(claims)] }, repository);
+      await expect(run(withRecord({ actions: { 'force-push': 'denied' } }), null)).rejects.toThrow(
+        /unknown authority action force-push/,
+      );
+      await expect(
+        run(withRecord({ agent_identity: `ghp_${'a'.repeat(36)}` }), null),
+      ).rejects.toThrow(/never a credential value/);
+      const statusAttestation = AttestationFileV05Schema.parse({
+        benchmark_version: '0.5.0',
+        target: { repository: 'https://example.invalid/acme/repository.git' },
+        attestations: {
+          'ADRB-SEC-008': {
+            status: 'met',
+            evidence: v05CorpusReference,
+            owner: 'Repository administrators',
+            reviewed_at: '2026-12-12',
+            expires_at: '2027-01-12',
+          },
+        },
+      });
+      await expect(run(null, statusAttestation)).rejects.toThrow(/attest the authority record/);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('refuses the authority_matrix evidence type in a historical benchmark version', async () => {
+    const v05 = await loadBenchmark(v05Root);
+    const matrix = v05.controls.find(({ id }) => id === 'ADRB-SEC-008')?.evidence[0];
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const security = controls.find(({ id }) => id === 'ADRB-SEC-005');
+    if (!matrix || !security) throw new Error('missing authority or security control');
+    security.evidence = [matrix];
+    security.allow_attestation = false;
+    security.allow_agent_evidence = false;
+    expect(() => {
+      validateCatalog(benchmark, controls);
+    }).toThrow(/authority_matrix evidence type introduced in v0\.5/);
+  });
+
+  it('refuses v0.5 CI evidence rules in a historical benchmark version', async () => {
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const environment = controls.find(({ id }) => id === 'ADRB-ENV-003');
+    const check = environment?.evidence[0];
+    if (check?.type !== 'ci_command') throw new Error('ADRB-ENV-003 has no CI command evidence');
+    check.tool_match_mode = 'same-workflow';
+    expect(() => {
+      validateCatalog(benchmark, controls);
+    }).toThrow(/introduced in v0\.5/);
+  });
+
+  it('refuses the harness_config evidence type in a historical benchmark version', async () => {
+    const v05 = await loadBenchmark(v05Root);
+    const harnessCheck = v05.controls.find(({ id }) => id === 'ADRB-ENV-006')?.evidence[0];
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const environment = controls.find(({ id }) => id === 'ADRB-ENV-003');
+    if (!harnessCheck || !environment) throw new Error('missing harness or environment control');
+    environment.evidence = [harnessCheck];
+    expect(() => {
+      validateCatalog(benchmark, controls);
+    }).toThrow(/harness_config evidence type introduced in v0\.5/);
+  });
 });
+
+async function v05ControlMismatches(
+  cases: CalibrationCase[],
+  implemented: Set<string>,
+): Promise<string[]> {
+  const { benchmark, controls } = await loadBenchmark(v05Root);
+  const mismatches: string[] = [];
+  for (const calibration of cases) {
+    const repository = await materializeCalibrationCase(calibration);
+    try {
+      const report = await assess(
+        repository,
+        benchmark,
+        controls,
+        calibration.profile ?? 'pr-creation',
+        {
+          now: new Date(calibration.assessed_at ?? v05DefaultAssessedAt),
+          agentEvidence: v05AgentEvidence(calibration, repository),
+          attestations: v05Attestations(calibration),
+        },
+      );
+      for (const [id, status] of Object.entries(calibration.expected['v0.5'].controls ?? {})) {
+        if (!implemented.has(id)) continue;
+        const actual = controlStatus(report, id);
+        if (actual?.status !== status) {
+          const summaries = actual?.evidence.map(({ summary }) => summary).join(' | ');
+          mismatches.push(
+            `${calibration.id}: ${id} expected ${status}, got ${actual?.status}: ${summaries}`,
+          );
+        }
+      }
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }
+  return mismatches;
+}
+
+type CalibrationEvidence = NonNullable<CalibrationCase['evidence']>[number];
+const v05CorpusReference = 'https://example.invalid/acme/repository/settings';
+
+/**
+ * Turns a case's agent-collected records into the v0.5 agent evidence the scanner reads: session
+ * records, the platform authority matrix, and GOV-006 and RES-005 claims derived from the
+ * identity and run-cap facts.
+ */
+function v05AgentEvidence(
+  calibration: CalibrationCase,
+  repository: string,
+): AgentEvidenceFile | null {
+  const collected = (calibration.evidence ?? []).filter(
+    ({ source }) => source === 'agent-collected',
+  );
+  const sessions = collected.filter(
+    ({ scope, claims }) => scope === 'session' && 'project_settings_trusted' in claims,
+  );
+  const platform = collected.filter(({ scope }) => scope === 'platform');
+  const authority = platform.find(({ claims }) => 'actions' in claims);
+  const identity = platform.find(({ claims }) => 'agent_identity_distinct_from_operator' in claims);
+  const runCaps = platform.find(({ claims }) => 'managed_run_caps' in claims);
+  if (sessions.length === 0 && !authority && !identity && !runCaps) return null;
+  const gitHead = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+  }).trim();
+  return AgentEvidenceFileV05Schema.parse({
+    schema_version: '0.5.0',
+    benchmark_version: '0.5.0',
+    target: { repository: 'https://example.invalid/acme/repository.git', git_head: gitHead },
+    collector: { name: 'calibration-corpus', version: '1.0.0' },
+    claims: {
+      ...(identity ? { 'ADRB-GOV-006': v05IdentityClaim(identity) } : {}),
+      ...(runCaps ? { 'ADRB-RES-005': v05RunCapClaim(runCaps) } : {}),
+    },
+    sessions: sessions.map(({ collected_at: collectedAt, expires_at: expiresAt, claims }) => ({
+      collected_at: collectedAt,
+      expires_at: expiresAt,
+      ...claims,
+    })),
+    ...(authority
+      ? {
+          authority: {
+            agent_identity: authority.claims.agent_identity,
+            actions: authority.claims.actions,
+            references: [v05CorpusReference],
+            collected_at: authority.collected_at,
+            expires_at: authority.expires_at,
+          },
+        }
+      : {}),
+  });
+}
+
+/** GOV-006 is met only when the identity is distinct and its approval never counts as review. */
+function v05IdentityClaim({
+  claims,
+  collected_at: collectedAt,
+  expires_at: expiresAt,
+}: CalibrationEvidence) {
+  const distinct = claims.agent_identity_distinct_from_operator === true;
+  const countsAsReview = claims.agent_approval_satisfies_required_review !== false;
+  return {
+    status: distinct && !countsAsReview ? 'met' : 'not_met',
+    scope: 'platform',
+    summary: `Agents act as ${String(claims.agent_identity)}; distinct from the operator: ${String(distinct)}; agent approval satisfies the required review: ${String(countsAsReview)}`,
+    references: [`${v05CorpusReference}/rules`],
+    collected_at: collectedAt,
+    expires_at: expiresAt,
+  };
+}
+
+/** RES-005 is met on the platform only when runs are capped and rounds are recorded there. */
+function v05RunCapClaim({
+  claims,
+  collected_at: collectedAt,
+  expires_at: expiresAt,
+}: CalibrationEvidence) {
+  const caps = String(claims.managed_run_caps);
+  const rounds = String(claims.review_round_record);
+  return {
+    status: caps !== 'none' && rounds !== 'none' ? 'met' : 'not_met',
+    scope: 'platform',
+    summary: `Managed run caps: ${caps}; review round record: ${rounds}`,
+    references: [`${v05CorpusReference}/runs`],
+    collected_at: collectedAt,
+    expires_at: expiresAt,
+  };
+}
+
+/** Turns a case's attested authority matrix into a v0.5 attestation file. */
+function v05Attestations(calibration: CalibrationCase): AttestationFile | null {
+  const attested = (calibration.evidence ?? []).find(
+    ({ source, claims }) => source === 'attested' && 'actions' in claims,
+  );
+  if (!attested) return null;
+  return AttestationFileV05Schema.parse({
+    benchmark_version: '0.5.0',
+    target: { repository: 'https://example.invalid/acme/repository.git' },
+    attestations: {},
+    authority: {
+      agent_identity: attested.claims.agent_identity,
+      actions: attested.claims.actions,
+      evidence: v05CorpusReference,
+      owner: 'Repository administrators',
+      reviewed_at: attested.collected_at.slice(0, 10),
+      expires_at: attested.expires_at.slice(0, 10),
+    },
+  });
+}
+
+const v05NodeWorkflow = (steps: string): string =>
+  [
+    'name: Verify',
+    'on: [pull_request]',
+    'jobs:',
+    '  verify:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - uses: actions/checkout@v4',
+    ...steps
+      .trimEnd()
+      .split('\n')
+      .map((line) => `      ${line}`),
+    '',
+  ].join('\n');
+
+const v05NodeProject = {
+  'package.json': '{ "scripts": { "test": "vitest run", "lint": "eslint ." } }\n',
+  'package-lock.json': '{}\n',
+  '.nvmrc': '22\n',
+};
+
+const v05EdgeCase = (
+  id: string,
+  files: Record<string, string>,
+  controls: Record<string, 'met' | 'not_met'>,
+): CalibrationCase => ({
+  id,
+  title: `Edge case ${id}`,
+  source: 'AR-7 edge cases',
+  files,
+  expected: { 'v0.5': { controls } },
+  note: 'Inline edge case for the v0.5 CI evidence rules.',
+});
+
+const v05EdgeCases: CalibrationCase[] = [
+  v05EdgeCase(
+    'restore-action-keyed-on-runtime-file',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': v05NodeWorkflow(`- uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- id: deps
+  uses: actions/cache/restore@v4
+  with:
+    path: node_modules
+    key: deps-\${{ hashFiles('.nvmrc', 'package-lock.json') }}
+- if: \${{ steps.deps.outputs.cache-hit != 'true' }}
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+    },
+    { 'ADRB-ENV-003': 'met' },
+  ),
+  v05EdgeCase(
+    'lookup-only-cache',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': v05NodeWorkflow(`- id: node
+  uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- id: deps
+  uses: actions/cache@v4
+  with:
+    path: node_modules
+    lookup-only: true
+    key: deps-\${{ steps.node.outputs.node-version }}-\${{ hashFiles('package-lock.json') }}
+- if: steps.deps.outputs.cache-hit != 'true'
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+    },
+    { 'ADRB-ENV-003': 'not_met' },
+  ),
+  v05EdgeCase(
+    'fan-out-with-floating-runtime',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': [
+        'name: Verify',
+        'on: [pull_request]',
+        'jobs:',
+        ...['test', 'lint'].flatMap((job) => [
+          `  ${job}:`,
+          '    runs-on: ubuntu-latest',
+          '    steps:',
+          '      - uses: actions/checkout@v4',
+          '      - uses: actions/setup-node@v4',
+          '        with:',
+          "          node-version: 'lts/*'",
+          '      - run: npm ci',
+          `      - run: npm ${job === 'test' ? 'test' : 'run lint'}`,
+        ]),
+        '',
+      ].join('\n'),
+    },
+    { 'ADRB-ENV-003': 'not_met' },
+  ),
+  v05EdgeCase(
+    'binding-outside-repository',
+    {
+      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `npm test`.\n',
+      '.agentic/control-bindings.yaml':
+        'bindings:\n  - control: ADRB-CTX-003\n    script: ../lint-guidance.mjs\n',
+      '.github/workflows/verify.yml': v05NodeWorkflow('- run: node ../lint-guidance.mjs'),
+    },
+    { 'ADRB-CTX-003': 'not_met' },
+  ),
+  v05EdgeCase(
+    'python-computed-exit',
+    {
+      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `pytest`.\n',
+      'scripts/check_agent_docs.py': [
+        'import sys',
+        '',
+        '',
+        'def main():',
+        "    with open('AGENTS.md', encoding='utf-8') as handle:",
+        '        guidance = handle.read()',
+        "    if '## Verification' not in guidance:",
+        "        print('AGENTS.md has no Verification section.', file=sys.stderr)",
+        '        return 1',
+        '    return 0',
+        '',
+        '',
+        'sys.exit(main())',
+        '',
+      ].join('\n'),
+      '.github/workflows/verify.yml': v05NodeWorkflow('- run: python3 scripts/check_agent_docs.py'),
+    },
+    { 'ADRB-CTX-003': 'met' },
+  ),
+  v05EdgeCase(
+    'computed-exit-in-nested-function-only',
+    {
+      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `npm test`.\n',
+      'scripts/check-agent-docs.js': [
+        "const { readFileSync } = require('node:fs');",
+        '',
+        'function run() {',
+        "  const guidance = readFileSync('AGENTS.md', 'utf8');",
+        '  function report() {',
+        "    console.error('AGENTS.md has no Verification section.');",
+        '    return 1;',
+        '  }',
+        "  if (!guidance.includes('## Verification')) report();",
+        '  return 0;',
+        '}',
+        '',
+        'process.exit(run());',
+        '',
+      ].join('\n'),
+      '.github/workflows/verify.yml': v05NodeWorkflow('- run: node scripts/check-agent-docs.js'),
+    },
+    { 'ADRB-CTX-003': 'not_met' },
+  ),
+];
+
+const v05Preflight = [
+  '#!/usr/bin/env bash',
+  'fail() {',
+  '  echo "preflight: $1" >&2',
+  '  exit 2',
+  '}',
+  'command -v node >/dev/null || fail "node is not installed"',
+  '',
+].join('\n');
+
+const v05HookFile = (event: string, command: string, matcher?: string): string =>
+  JSON.stringify({
+    hooks: {
+      [event]: [
+        { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command }] },
+      ],
+    },
+  });
+
+const v05SessionRecord = (claims: Record<string, unknown>): CalibrationEvidence => ({
+  source: 'agent-collected',
+  scope: 'session',
+  collected_at: '2026-12-12T09:00:00Z',
+  expires_at: '2027-01-12T09:00:00Z',
+  claims: { project_settings_trusted: true, ...claims },
+});
+
+const v05Session = (
+  event: string,
+  command: string,
+  claims: Record<string, unknown> = {},
+): CalibrationEvidence => v05SessionRecord({ effective_hooks: [{ event, command }], ...claims });
+
+const v05HarnessCase = (
+  id: string,
+  files: Record<string, string>,
+  status: 'met' | 'not_met' | 'unknown',
+  evidence: CalibrationCase['evidence'] = [],
+): CalibrationCase => ({
+  ...v05EdgeCase(id, { 'scripts/agent-preflight.sh': v05Preflight, ...files }, {}),
+  evidence,
+  expected: { 'v0.5': { controls: { 'ADRB-ENV-006': status } } },
+});
+
+const v05PreflightCommand = 'bash scripts/agent-preflight.sh';
+const v05AgentWorkflow = (steps: string): string =>
+  [
+    'name: Agent',
+    'on: [workflow_dispatch]',
+    'jobs:',
+    '  agent:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - uses: actions/checkout@v4',
+    ...steps
+      .trimEnd()
+      .split('\n')
+      .map((line) => `      ${line}`),
+    '',
+  ].join('\n');
+
+const v05HarnessEdgeCases: CalibrationCase[] = [
+  v05HarnessCase(
+    'project-directory-variable',
+    {
+      '.claude/settings.json': v05HookFile(
+        'UserPromptSubmit',
+        '"$CLAUDE_PROJECT_DIR"/scripts/agent-preflight.sh',
+      ),
+    },
+    'met',
+    [v05Session('UserPromptSubmit', '"$CLAUDE_PROJECT_DIR"/scripts/agent-preflight.sh')],
+  ),
+  v05HarnessCase(
+    'tool-hook-for-one-tool-only',
+    { '.claude/settings.json': v05HookFile('PreToolUse', v05PreflightCommand, 'Bash') },
+    'not_met',
+    [v05Session('PreToolUse', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'tool-hook-for-every-tool',
+    { '.codex/hooks.json': v05HookFile('PreToolUse', v05PreflightCommand) },
+    'met',
+    [v05Session('PreToolUse', v05PreflightCommand)],
+  ),
+  v05HarnessCase('inline-hooks-not-parsed', { '.codex/config.toml': '[hooks]\n' }, 'unknown'),
+  v05HarnessCase(
+    'expired-session-evidence',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand) },
+    'unknown',
+    [
+      {
+        ...v05Session('UserPromptSubmit', v05PreflightCommand),
+        expires_at: '2026-12-13T00:00:00Z',
+      },
+    ],
+  ),
+  v05HarnessCase(
+    'settings-not-trusted',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand) },
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand, { project_settings_trusted: false })],
+  ),
+  v05HarnessCase(
+    'ci-job-runs-preflight-first',
+    {
+      '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow(
+        `- run: ${v05PreflightCommand}\n- run: codex exec "Fix the failing test."`,
+      ),
+    },
+    'met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-preflight-allowed-to-fail',
+    {
+      '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow(
+        `- run: ${v05PreflightCommand}\n  continue-on-error: true\n- run: codex exec "Fix the failing test."`,
+      ),
+    },
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-agent-action-without-preflight',
+    {
+      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow('- uses: anthropics/claude-code-action@v1'),
+    },
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'preflight-in-unanalysed-language',
+    {
+      '.claude/settings.json': v05HookFile(
+        'UserPromptSubmit',
+        'python3 scripts/agent_preflight.py',
+      ),
+      'scripts/agent_preflight.py': 'import sys\nsys.exit(2)\n',
+    },
+    'unknown',
+    [v05Session('UserPromptSubmit', 'python3 scripts/agent_preflight.py')],
+  ),
+  v05HarnessCase(
+    'hook-script-not-tracked',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', 'bash scripts/missing.sh') },
+    'not_met',
+    [v05Session('UserPromptSubmit', 'bash scripts/missing.sh')],
+  ),
+];
+
+const v05PlatformRecord = (
+  claims: Record<string, unknown> = {},
+  source: CalibrationEvidence['source'] = 'agent-collected',
+  expiresAt = '2027-01-12T09:00:00Z',
+): CalibrationEvidence => ({
+  source,
+  scope: 'platform',
+  collected_at: '2026-12-12T09:00:00Z',
+  expires_at: expiresAt,
+  claims: {
+    agent_identity: 'example-agent[bot]',
+    actions: {
+      'create-branch': 'permitted',
+      'push-branch': 'permitted',
+      'open-pull-request': 'permitted',
+      'leave-draft': 'permitted',
+      'request-review': 'permitted',
+      merge: 'denied',
+      'bypass-rules': 'denied',
+      deploy: 'denied',
+      'read-secrets': 'denied',
+    },
+    ...claims,
+  },
+});
+
+const v05PermissionSession = (
+  deny: string[],
+  claims: Record<string, unknown> = {},
+): CalibrationEvidence => v05SessionRecord({ effective_permission_rules: { deny }, ...claims });
+
+const v05Permissions = (rules: { deny?: string[]; ask?: string[] }): string =>
+  `${JSON.stringify({ permissions: rules }, null, 2)}\n`;
+
+const v05MergePermitted = {
+  actions: { ...(v05PlatformRecord().claims.actions as object), merge: 'permitted' },
+};
+
+const v05AuthorityCase = (
+  id: string,
+  files: Record<string, string>,
+  status: 'met' | 'not_met' | 'unknown',
+  evidence: CalibrationCase['evidence'] = [],
+): CalibrationCase => ({
+  ...v05EdgeCase(id, { 'README.md': '# Fixture\n', ...files }, {}),
+  evidence,
+  expected: { 'v0.5': { controls: { 'ADRB-SEC-008': status } } },
+});
+
+const v05AuthorityEdgeCases: CalibrationCase[] = [
+  v05AuthorityCase('platform-record-only', {}, 'met', [v05PlatformRecord()]),
+  v05AuthorityCase('attested-platform-record', {}, 'met', [v05PlatformRecord({}, 'attested')]),
+  v05AuthorityCase('expired-platform-record', {}, 'unknown', [
+    v05PlatformRecord({}, 'agent-collected', '2026-12-12T10:00:00Z'),
+  ]),
+  v05AuthorityCase('collected-and-attested-records-disagree', {}, 'unknown', [
+    v05PlatformRecord(),
+    v05PlatformRecord(v05MergePermitted, 'attested'),
+  ]),
+  v05AuthorityCase('action-missing-from-record', {}, 'unknown', [
+    v05PlatformRecord({ actions: { 'create-branch': 'permitted' } }),
+  ]),
+  v05AuthorityCase('platform-denies-needed-action', {}, 'not_met', [
+    v05PlatformRecord({
+      actions: { ...(v05PlatformRecord().claims.actions as object), 'request-review': 'denied' },
+    }),
+  ]),
+  v05AuthorityCase(
+    'confirmed-harness-rule-denies-merge',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'met',
+    [v05PlatformRecord(v05MergePermitted), v05PermissionSession(['Bash(gh pr merge:*)'])],
+  ),
+  v05AuthorityCase(
+    'unconfirmed-harness-rule-is-a-declared-default',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'unknown',
+    [v05PlatformRecord(v05MergePermitted)],
+  ),
+  v05AuthorityCase(
+    'ask-rule-is-not-a-denial',
+    { '.claude/settings.json': v05Permissions({ ask: ['Bash(gh pr merge *)'] }) },
+    'not_met',
+    [v05PlatformRecord(v05MergePermitted), v05PermissionSession([])],
+  ),
+  v05AuthorityCase(
+    'broad-push-denial-blocks-needed-actions',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(git push *)'] }) },
+    'not_met',
+    [v05PlatformRecord(), v05PermissionSession(['Bash(git push *)'])],
+  ),
+  v05AuthorityCase(
+    'whole-tool-denial-blocks-needed-actions',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash'] }) },
+    'not_met',
+    [v05PlatformRecord(), v05PermissionSession(['Bash'])],
+  ),
+  v05AuthorityCase(
+    'force-push-denial-leaves-push-open',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(git push --force:*)'] }) },
+    'met',
+    [v05PlatformRecord(), v05PermissionSession(['Bash(git push --force:*)'])],
+  ),
+  v05AuthorityCase(
+    'session-from-another-harness-does-not-confirm',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr ready:*)'] }) },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession(['Bash(gh pr ready:*)'], { harness: 'codex' })],
+  ),
+  v05AuthorityCase(
+    'untrusted-session-does-not-confirm',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr ready:*)'] }) },
+    'unknown',
+    [
+      v05PlatformRecord(),
+      v05PermissionSession(['Bash(gh pr ready:*)'], { project_settings_trusted: false }),
+    ],
+  ),
+  v05AuthorityCase(
+    'prefix-rule-forbids-leaving-draft',
+    {
+      '.codex/rules/default.rules': [
+        '# Agents never mark their own pull requests ready.',
+        'prefix_rule(',
+        '    pattern = ["gh", "pr", ["ready", "merge"]],',
+        '    decision = "forbidden",',
+        '    justification = "A human marks pull requests ready",',
+        ')',
+        '',
+      ].join('\n'),
+    },
+    'not_met',
+    [v05PlatformRecord(), v05PermissionSession(['gh pr ready', 'gh pr merge'])],
+  ),
+  v05AuthorityCase(
+    'prefix-rule-forbids-merge',
+    {
+      '.codex/rules/default.rules':
+        "prefix_rule(pattern=['gh', 'pr', 'merge'], decision='forbidden', match=[['gh', 'pr', 'merge', '1']])\n",
+    },
+    'met',
+    [v05PlatformRecord(v05MergePermitted), v05PermissionSession(['gh pr merge'])],
+  ),
+  v05AuthorityCase(
+    'prefix-rule-file-outside-the-subset',
+    {
+      '.codex/rules/default.rules':
+        'GH = "gh"\nprefix_rule(pattern = [GH, "pr", "merge"], decision = "forbidden")\n',
+    },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession(['gh pr merge'])],
+  ),
+  v05AuthorityCase(
+    'unparsable-settings-file',
+    { '.claude/settings.json': '{ "permissions": { "deny": [ }' },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession([])],
+  ),
+];
+
+const v05FilesUnder = (files: Record<string, string>, prefix: string) =>
+  Object.entries(files)
+    .filter(([path]) => path.startsWith(prefix))
+    .map(([path, text]) => ({ path, text }));
+
+const v05RoundGateScript = [
+  '#!/usr/bin/env bash',
+  'set -euo pipefail',
+  'rounds=$(gh pr view "$1" --json labels --jq \'[.labels[].name | select(startswith("agent-round-"))] | length\')',
+  'if [ "$rounds" -ge 3 ]; then',
+  '  gh pr edit "$1" --add-label needs-human',
+  '  exit 1',
+  'fi',
+  'gh pr edit "$1" --add-label "agent-round-$((rounds + 1))"',
+  '',
+].join('\n');
+
+const v05HandOff = [
+  '      - name: Hand off',
+  '        if: failure() || cancelled()',
+  '        run: gh pr edit "$PR" --add-label needs-human',
+];
+
+/** A workflow with one job; `job` lines are indented under `jobs:` already. */
+const v05RunCapWorkflow = (trigger: string, job: string[], extra: string[] = []): string =>
+  ['name: Agent run', `on: ${trigger}`, ...extra, 'jobs:', ...job, ''].join('\n');
+
+const v05AgentJob = (
+  launch: string[],
+  options: { timeout?: string; before?: string[]; after?: string[] } = {},
+): string[] => [
+  '  fix:',
+  '    runs-on: ubuntu-latest',
+  ...(options.timeout ? [`    timeout-minutes: ${options.timeout}`] : []),
+  '    steps:',
+  '      - uses: actions/checkout@v4',
+  ...(options.before ?? []),
+  ...launch,
+  ...(options.after ?? v05HandOff),
+];
+
+const v05Gate = (extra: string[] = []): string[] => [
+  '      - name: Count rounds',
+  '        id: rounds',
+  ...extra,
+  '        run: bash scripts/review-round.sh "$PR"',
+];
+
+interface RunCapEdgeCase {
+  id: string;
+  files: Record<string, string>;
+  status: 'met' | 'not_met' | 'unknown';
+  summary?: string;
+}
+
+const v05RunCap = (
+  id: string,
+  workflow: string,
+  status: RunCapEdgeCase['status'],
+  summary?: string,
+  files: Record<string, string> = {},
+): RunCapEdgeCase => ({
+  id,
+  files: {
+    '.github/workflows/agent.yml': workflow,
+    'scripts/review-round.sh': v05RoundGateScript,
+    ...files,
+  },
+  status,
+  ...(summary === undefined ? {} : { summary }),
+});
+
+const v05Codex = ['      - name: Agent', '        run: codex exec "Fix the failing build"'];
+const v05Claude = (args = '') => [
+  '      - name: Agent',
+  `        run: claude -p "Address the requested changes"${args}`,
+];
+
+const v05RunCapEdgeCases: RunCapEdgeCase[] = [
+  v05RunCap(
+    'dispatch-capped-by-job-timeout',
+    v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Codex, { timeout: '30' })),
+    'met',
+    'job timeout-minutes 30',
+  ),
+  v05RunCap(
+    'timeout-wrapper',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: timeout 20m codex exec "Fix the failing build"']),
+    ),
+    'met',
+    'a timeout wrapper',
+  ),
+  v05RunCap(
+    'timeout-wrapper-without-duration',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: timeout --foreground codex exec "Fix the failing build"']),
+    ),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'default-job-timeout-is-not-a-cap',
+    v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Claude())),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'timeout-from-an-expression',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(v05Codex, { timeout: '${{ inputs.minutes }}' }),
+    ),
+    'unknown',
+    'from an expression',
+  ),
+  v05RunCap(
+    'step-timeout',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([...v05Codex, '        timeout-minutes: 15']),
+    ),
+    'met',
+    'step timeout-minutes 15',
+  ),
+  v05RunCap(
+    'action-cap-in-its-inputs',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - uses: anthropics/claude-code-action@v1',
+        '        with:',
+        '          claude_args: --max-turns 10 --model sonnet',
+      ]),
+    ),
+    'met',
+    '--max-turns 10',
+  ),
+  v05RunCap(
+    'action-without-a-cap',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - uses: openai/codex-action@v1',
+        '        with:',
+        '          prompt: Fix it',
+      ]),
+    ),
+    'not_met',
+    'starts Codex with no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'cap-argument-on-a-continuation-line',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - run: |',
+        '          claude -p "Address the requested changes" \\',
+        '            --max-budget-usd 5.00',
+      ]),
+    ),
+    'met',
+    '--max-budget-usd 5.00',
+  ),
+  v05RunCap(
+    'cap-argument-without-a-value',
+    v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Claude(' --max-turns'))),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'decision-in-a-dependent-job',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      ...v05AgentJob(v05Claude(' --max-turns 20'), { after: [] }),
+      '  hand-off:',
+      '    needs: fix',
+      '    if: failure()',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: gh pr edit "$PR" --add-label needs-human',
+    ]),
+    'met',
+    'job hand-off names the decision',
+  ),
+  v05RunCap(
+    'failure-step-without-a-decision',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        after: ['      - if: failure()', '        run: echo "agent run failed"'],
+      }),
+    ),
+    'not_met',
+    'names a decision',
+  ),
+  v05RunCap(
+    'decision-step-before-the-launch',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05HandOff, after: [] }),
+    ),
+    'not_met',
+    'names a decision',
+  ),
+  v05RunCap(
+    'per-run-caps-on-a-loop-trigger',
+    v05RunCapWorkflow('[issue_comment]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'not_met',
+    'runs on issue_comment without first reading a round count',
+  ),
+  v05RunCap(
+    'round-gate-that-exits-at-budget',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+      ['concurrency: agent-${{ github.event.issue.number }}'],
+    ),
+    'met',
+    'rounds gated by step "Count rounds"',
+  ),
+  v05RunCap(
+    'round-gate-that-may-fail-without-stopping',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        before: v05Gate(['        continue-on-error: true']),
+      }),
+    ),
+    'not_met',
+    'without first reading a round count',
+  ),
+  v05RunCap(
+    'conditional-round-gate',
+    v05RunCapWorkflow(
+      '[pull_request_review]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        before: v05Gate(["        if: github.event.review.state == 'changes_requested'"]),
+      }),
+    ),
+    'not_met',
+    'without first reading a round count',
+  ),
+  v05RunCap(
+    'launch-that-runs-after-a-failed-gate',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(
+        [
+          '      - if: always()',
+          '        run: claude -p "Address the requested changes" --max-turns 20',
+        ],
+        { before: v05Gate() },
+      ),
+    ),
+    'not_met',
+    'without first reading a round count',
+  ),
+  v05RunCap(
+    'round-gate-without-a-named-decision',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+    ),
+    'not_met',
+    'without first reading a round count',
+    {
+      'scripts/review-round.sh': [
+        'rounds=$(cat .rounds)',
+        'if [ "$rounds" -ge 3 ]; then exit 1; fi',
+        '',
+      ].join('\n'),
+    },
+  ),
+  v05RunCap(
+    'round-gate-in-a-needed-job',
+    v05RunCapWorkflow('[check_suite]', [
+      '  rounds:',
+      '    runs-on: ubuntu-latest',
+      '    outputs:',
+      '      over: ${{ steps.count.outputs.over }}',
+      '    steps:',
+      '      - id: count',
+      '        run: bash scripts/review-round.sh "$PR"',
+      ...v05AgentJob(v05Claude(' --max-turns 20')).map((line) =>
+        line === '    runs-on: ubuntu-latest'
+          ? "    needs: rounds\n    if: needs.rounds.outputs.over != 'true'\n    runs-on: ubuntu-latest"
+          : line,
+      ),
+    ]),
+    'met',
+    'rounds gated by job rounds',
+  ),
+  v05RunCap(
+    'unserialised-loop-is-met-with-a-caveat',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+    ),
+    'met',
+    'not serialised per pull request',
+  ),
+  v05RunCap(
+    'reusable-workflow-inherits-a-loop-trigger',
+    v05RunCapWorkflow('[workflow_call]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'not_met',
+    'runs on pull_request_review',
+    {
+      '.github/workflows/review.yml': [
+        'name: Review',
+        'on: [pull_request_review]',
+        'jobs:',
+        '  agent:',
+        '    uses: ./.github/workflows/agent.yml',
+        '',
+      ].join('\n'),
+    },
+  ),
+  v05RunCap(
+    'reusable-workflow-without-a-caller',
+    v05RunCapWorkflow('[workflow_call]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'unknown',
+    'no tracked workflow calls it',
+  ),
+  v05RunCap(
+    'one-capped-job-and-one-uncapped-job',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      ...v05AgentJob(v05Claude(' --max-turns 20')),
+      ...v05AgentJob(v05Codex).map((line) => (line === '  fix:' ? '  second:' : line)),
+    ]),
+    'not_met',
+    'job second, step "Agent" starts Codex with no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'agent-started-from-an-unparsed-provider',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: npm test',
+    ]),
+    'unknown',
+    'through a CI provider this check does not parse',
+    { '.gitlab-ci.yml': 'agent:\n  script:\n    - codex exec "Fix the failing build"\n' },
+  ),
+  v05RunCap(
+    'no-agent-in-ci',
+    v05RunCapWorkflow('[push]', [
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: npm test',
+    ]),
+    'not_met',
+    'No tracked CI workflow starts an agent harness',
+  ),
+  v05RunCap('invalid-workflow', 'on: [push\njobs: {', 'unknown', 'is not valid YAML'),
+];

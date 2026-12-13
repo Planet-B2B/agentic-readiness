@@ -1,0 +1,37 @@
+id: known-github-conventions
+benchmark_version: 0.5.0
+extensions:
+  - control_id: ADRB-GOV-001
+    evidence_index: 0
+    files: [.github/pull_request_template.md, .github/PULL_REQUEST_TEMPLATE/**]
+  - control_id: ADRB-GOV-002
+    evidence_index: 0
+    patterns: [.github/CODEOWNERS, .github/OWNERS, docs/CODEOWNERS]
+  - control_id: ADRB-GOV-002
+    evidence_index: 1
+    files: [.github/pull_request_template.md]
+  - control_id: ADRB-RES-001
+    evidence_index: 0
+    files: [.github/SECURITY.md]
+  - control_id: ADRB-SEC-001
+    evidence_index: 0
+    files: [.github/SECURITY.md]
+  - control_id: ADRB-SEC-006
+    evidence_index: 0
+    files: [.github/SECURITY.md]
+  - control_id: ADRB-SPC-001
+    evidence_index: 0
+    patterns: [.github/ISSUE_TEMPLATE/**]
+  - control_id: ADRB-SPC-002
+    evidence_index: 0
+    files: [.github/ISSUE_TEMPLATE/**]
+  - control_id: ADRB-SEC-008
+    evidence_index: 1
+    action_commands:
+      create-branch: [git push -u origin agent/topic]
+      push-branch: [git push origin agent/topic]
+      open-pull-request: [gh pr create --draft]
+      leave-draft: [gh pr ready 1]
+      request-review: [gh pr edit 1 --add-reviewer maintainer]
+      merge: [gh pr merge 1]
+      bypass-rules: [gh pr merge 1 --admin, git push --force origin main]
