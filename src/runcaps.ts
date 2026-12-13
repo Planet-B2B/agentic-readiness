@@ -433,7 +433,8 @@ function termExpression(term: string): RegExp {
     .trim()
     .split(/\s+/u)
     .map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
-  return new RegExp(String.raw`\b${parts.join(String.raw`[\s_-]+`)}\b`, 'iu');
+  const separator = String.raw`[\s_-]+`;
+  return new RegExp(String.raw`\b${parts.join(separator)}\b`, 'iu');
 }
 
 function stepLaunch(

@@ -2701,7 +2701,8 @@ function mentions(text, terms) {
 }
 function termExpression(term) {
   const parts = term.trim().split(/\s+/u).map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
-  return new RegExp(String.raw`\b${parts.join(String.raw`[\s_-]+`)}\b`, "iu");
+  const separator = String.raw`[\s_-]+`;
+  return new RegExp(String.raw`\b${parts.join(separator)}\b`, "iu");
 }
 function stepLaunch(step, harnesses) {
   const action = actionLaunch(step, harnesses);
