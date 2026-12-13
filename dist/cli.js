@@ -174,6 +174,53 @@ var CiCommandSchema = z.object({
   }),
   max_files_per_pattern: z.number().int().positive().max(250).optional()
 });
+var HarnessHookFileSchema = z.object({
+  path: z.string().min(1),
+  format: z.literal("hooks-json")
+}).strict();
+var HarnessUnsupportedHookFileSchema = z.object({
+  path: z.string().min(1),
+  pattern: SourcePatternSchema,
+  reason: z.string().min(1)
+}).strict();
+var HarnessJsonDecisionSchema = z.object({
+  field: z.string().regex(/^[A-Za-z]+$/),
+  value: z.string().regex(/^[a-z]+$/)
+}).strict();
+var HarnessBlockingEventSchema = z.object({
+  event: z.string().regex(/^[A-Za-z]+$/),
+  before: z.enum(["every-prompt", "every-tool-call"]),
+  matcher_must_cover_all: z.boolean().default(false),
+  json_decisions: z.array(HarnessJsonDecisionSchema).default([])
+}).strict();
+var HarnessLauncherSchema = z.object({
+  executables: z.array(z.string().regex(/^[^\s/]+$/)).default([]),
+  arguments: z.array(z.string().min(1)).default([]),
+  actions: z.array(z.string().regex(/^[^@\s]+$/)).default([])
+}).strict().refine(
+  ({ executables, actions }) => executables.length > 0 || actions.length > 0,
+  "A harness launcher must name executables or actions"
+);
+var HarnessSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  contract_source: z.string().url(),
+  contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  hook_files: z.array(HarnessHookFileSchema).min(1),
+  unsupported_hook_files: z.array(HarnessUnsupportedHookFileSchema).default([]),
+  project_dir_variables: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]*$/)).default([]),
+  blocking_events: z.array(HarnessBlockingEventSchema).min(1),
+  blocking_exit_code: z.number().int().min(1).max(255),
+  exit_requires_stderr_reason: z.boolean(),
+  launchers: z.array(HarnessLauncherSchema).default([])
+}).strict();
+var HarnessConfigSchema = z.object({
+  type: z.literal("harness_config"),
+  scope: z.literal("repository").default("repository"),
+  facet: z.literal("blocking-preflight"),
+  harnesses: z.array(HarnessSchema).default([]),
+  providers: z.array(CiProviderSchema).default([])
+});
 var MaxBytesSchema = z.object({
   type: z.literal("max_bytes"),
   scope: z.literal("repository").default("repository"),
@@ -194,6 +241,7 @@ var EvidenceCheckSchema = z.discriminatedUnion("type", [
   ContentTermsSchema,
   ContentGroupsSchema,
   CiCommandSchema,
+  HarnessConfigSchema,
   MaxBytesSchema,
   ManualSchema
 ]);
@@ -233,7 +281,8 @@ var DetectorAdapterExtensionSchema = z.object({
   ci_providers: z.array(CiProviderSchema).min(1).optional(),
   ci_tools: z.array(CiToolSchema).min(1).optional(),
   ci_runtime_setups: z.array(CiRuntimeSetupSchema).min(1).optional(),
-  ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional()
+  ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
+  harnesses: z.array(HarnessSchema).min(1).optional()
 }).strict().superRefine((extension, context) => {
   const extensionKinds = [
     extension.patterns,
@@ -243,12 +292,13 @@ var DetectorAdapterExtensionSchema = z.object({
     extension.ci_providers,
     extension.ci_tools,
     extension.ci_runtime_setups,
-    extension.ci_cache_guards
+    extension.ci_cache_guards,
+    extension.harnesses
   ].filter(Boolean).length;
   if (extensionKinds !== 1) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, or ci_cache_guards"
+      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, or harnesses"
     });
   }
 });
@@ -399,7 +449,22 @@ function modernAgentEvidenceFileSchema(version) {
 }
 var AgentEvidenceFileV03Schema = modernAgentEvidenceFileSchema("0.3.0");
 var AgentEvidenceFileV04Schema = modernAgentEvidenceFileSchema("0.4.0");
-var AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema("0.5.0");
+var HarnessSessionSchema = z.object({
+  harness: z.string().regex(/^[a-z0-9-]+$/).optional(),
+  entry_path: z.string().min(1).default("interactive"),
+  collected_at: z.string().datetime(),
+  expires_at: z.string().datetime(),
+  project_settings_trusted: z.boolean(),
+  effective_hooks: z.array(z.object({ event: z.string().min(1), command: z.string().min(1) }).strict()).default([]),
+  effective_permission_rules: z.object({
+    allow: z.array(z.string().min(1)).default([]),
+    ask: z.array(z.string().min(1)).default([]),
+    deny: z.array(z.string().min(1)).default([])
+  }).strict().optional()
+}).strict();
+var AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema("0.5.0").extend({
+  sessions: z.array(HarnessSessionSchema).default([])
+});
 
 // src/load.ts
 var packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -501,7 +566,7 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
       ];
     }
     if (extension.ci_providers) {
-      if (check.type !== "ci_command") {
+      if (check.type !== "ci_command" && check.type !== "harness_config") {
         throw new Error(
           `Detector adapter ${adapter.id} cannot add CI providers to ${control.id} evidence ${extension.evidence_index}`
         );
@@ -580,7 +645,26 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
       }
       check.cache_guards = uniqueByJson([...check.cache_guards, ...extension.ci_cache_guards]);
     }
+    if (extension.harnesses) {
+      if (check.type !== "harness_config") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add harnesses to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.harnesses = mergeHarnesses(adapter.id, check.harnesses, extension.harnesses);
+    }
   }
+}
+function mergeHarnesses(adapterId, current, added) {
+  const harnesses = new Map(current.map((harness) => [harness.id, harness]));
+  for (const harness of added) {
+    const existing = harnesses.get(harness.id);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(harness)) {
+      throw new Error(`Detector adapter ${adapterId} redefines harness ${harness.id}`);
+    }
+    harnesses.set(harness.id, harness);
+  }
+  return [...harnesses.values()];
 }
 function uniqueByJson(values) {
   return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()];
@@ -700,6 +784,16 @@ function validateCiCommandExtensions(benchmark, controlId, check) {
     throw new Error(`${controlId} requires a pinned runtime without a runtime setup adapter`);
   }
 }
+function validateHarnessConfig(benchmark, controlId, check) {
+  if (!ciCommandV05Versions.has(benchmark.version)) {
+    throw new Error(
+      `${controlId} uses the harness_config evidence type introduced in v0.5, which would change benchmark ${benchmark.version}`
+    );
+  }
+  if (check.harnesses.length === 0) {
+    throw new Error(`${controlId} defines a harness_config collector without a harness adapter`);
+  }
+}
 function validateCatalog(benchmark, controls) {
   const ids = /* @__PURE__ */ new Set();
   for (const control of controls) {
@@ -741,6 +835,7 @@ function validateCatalog(benchmark, controls) {
         throw new Error(`${control.id} requires more CI tools than it defines`);
       }
       if (check.type === "ci_command") validateCiCommandExtensions(benchmark, control.id, check);
+      if (check.type === "harness_config") validateHarnessConfig(benchmark, control.id, check);
       if (check.type === "content_groups") {
         const groupIds = check.groups.map(({ id }) => id);
         if (new Set(groupIds).size !== groupIds.length) {
@@ -792,10 +887,17 @@ function sentence(value) {
 function references(values) {
   return values.map((value) => `\`${value.replaceAll("`", "'").replace(/\s+/g, " ")}\``).join(", ");
 }
+function evidenceLabel(evidence) {
+  if (!evidence.enforcement) return "";
+  if (evidence.confirmed_by) {
+    return ` (${evidence.enforcement}, confirmed by ${evidence.confirmed_by} session evidence)`;
+  }
+  return evidence.status === "unknown" ? ` (${evidence.enforcement}, declared default)` : ` (${evidence.enforcement})`;
+}
 function evidenceLines(control) {
   const lines = control.evidence.flatMap((evidence) => {
     const evidenceReferences = evidence.references.length > 0 ? ` References: ${references(evidence.references)}.` : "";
-    return `- **${evidence.scope}/${evidence.type}:** ${evidence.status} \u2014 ${sentence(evidence.summary)}${evidenceReferences}`;
+    return `- **${evidence.scope}/${evidence.type}:** ${evidence.status}${evidenceLabel(evidence)} \u2014 ${sentence(evidence.summary)}${evidenceReferences}`;
   });
   if (control.agent_evidence) {
     lines.push(
@@ -1083,8 +1185,460 @@ import { join as join2 } from "path";
 import { lstat, readFile as readFile2, realpath as realpath2, stat } from "fs/promises";
 import { basename, resolve as resolve3, sep as sep2 } from "path";
 import fg2 from "fast-glob";
-import { parse as parse2 } from "yaml";
+import { parse as parse3 } from "yaml";
 import { z as z2 } from "zod";
+
+// src/harness.ts
+import { parse as parse2 } from "yaml";
+var noteLimit = 4;
+function parseHarnessHooks(harnesses, hookFiles) {
+  const hooks = [];
+  const problems = [];
+  for (const harness of harnesses) {
+    const paths = new Set(harness.hook_files.map(({ path }) => path));
+    for (const file of hookFiles.filter(({ path }) => paths.has(path))) {
+      const parsed = parseHooksJson(harness, file);
+      hooks.push(...parsed.hooks);
+      if (parsed.problem) problems.push(parsed.problem);
+    }
+  }
+  return { hooks, problems };
+}
+function parseHooksJson(harness, file) {
+  const unsupported = (detail) => ({
+    hooks: [],
+    problem: `${file.path} has ${detail}, so its ${harness.name} hooks were not read`
+  });
+  let document;
+  try {
+    document = JSON.parse(file.text);
+  } catch {
+    return unsupported("invalid JSON");
+  }
+  const root = asRecord(document);
+  if (!root) return unsupported("a top level that is not an object");
+  if (root.hooks === void 0) return { hooks: [], problem: null };
+  const events = asRecord(root.hooks);
+  if (!events) return unsupported("a hooks value that is not an object");
+  const hooks = [];
+  for (const [event, groups] of Object.entries(events)) {
+    const parsed = parseEventGroups(harness, file.path, event, groups);
+    if (parsed === null) return unsupported(`an unsupported ${event} hook shape`);
+    hooks.push(...parsed);
+  }
+  return { hooks, problem: null };
+}
+function parseEventGroups(harness, file, event, groups) {
+  if (!Array.isArray(groups)) return null;
+  const hooks = [];
+  for (const groupValue of groups) {
+    const group = asRecord(groupValue);
+    if (!group || !Array.isArray(group.hooks)) return null;
+    if (group.matcher !== void 0 && typeof group.matcher !== "string") return null;
+    const commands = handlerCommands(group.hooks);
+    if (commands === null) return null;
+    const matcher = typeof group.matcher === "string" ? group.matcher : null;
+    hooks.push(...commands.map((command) => ({ harness, file, event, matcher, command })));
+  }
+  return hooks;
+}
+function handlerCommands(handlers) {
+  const commands = [];
+  for (const handlerValue of handlers) {
+    const handler = asRecord(handlerValue);
+    if (!handler || typeof handler.type !== "string") return null;
+    if (handler.type !== "command") continue;
+    if (typeof handler.command !== "string") return null;
+    commands.push(handler.command);
+  }
+  return commands;
+}
+function unsupportedHookSyntax(harnesses, files) {
+  return harnesses.flatMap(
+    (harness) => harness.unsupported_hook_files.flatMap(({ path, pattern, reason }) => {
+      const file = files.find((candidate) => candidate.path === path);
+      if (!file || !new RegExp(pattern, "mu").test(file.text)) return [];
+      return [`${path}: ${reason}`];
+    })
+  );
+}
+function hookCommandScript(harness, command) {
+  const trimmed = command.trim();
+  if (/\|\||&&|[;|&\n`<>]|\$\(/.test(trimmed)) {
+    return {
+      reason: /\|\|/.test(trimmed) ? "replaces or discards the script exit status" : "is compound or redirects output, so the script exit status may not reach the harness"
+    };
+  }
+  const tokens = shellWords(stripProjectDirPrefix(trimmed, harness.project_dir_variables));
+  if (!tokens) return { reason: "has quoting the scanner does not parse" };
+  if (tokens.some((token) => token.includes("$"))) {
+    return { reason: "uses a variable the scanner cannot resolve" };
+  }
+  const interpreter = /^(?:\/(?:usr\/)?bin\/)?(?:ba)?sh$/.test(tokens[0] ?? "");
+  const otherInterpreter = /^(?:python3?|node|tsx|ruby|perl|pwsh|deno|bun)$/.test(tokens[0] ?? "");
+  if (otherInterpreter) {
+    const script2 = (tokens[1] ?? "").replace(/^\.\//, "");
+    return isRepositoryRelativePath(script2) && !script2.startsWith("-") ? { script: script2, shell: false } : { reason: "does not name a script file" };
+  }
+  const path = interpreter ? tokens[1] : tokens[0];
+  if (!path || path.startsWith("-")) return { reason: "does not name a script file" };
+  const script = path.replace(/^\.\//, "");
+  if (!isRepositoryRelativePath(script) || !interpreter && !path.includes("/")) {
+    return { reason: "does not run a repository-relative script" };
+  }
+  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script) };
+}
+function stripProjectDirPrefix(command, variables) {
+  let result2 = command;
+  for (const variable of variables) {
+    const prefix = new RegExp(String.raw`^"?\$(?:\{${variable}\}|${variable}\b)"?/`, "u");
+    result2 = result2.split(/\s+/).map((token) => token.replace(/^"(.*)"$/u, "$1").replace(prefix, "")).join(" ");
+  }
+  return result2;
+}
+function shellWords(command) {
+  const words = [];
+  for (const raw of command.split(/\s+/).filter(Boolean)) {
+    const quoted = /^(['"])(.*)\1$/u.exec(raw);
+    const word = quoted ? quoted[2] ?? "" : raw;
+    if (/['"]/.test(word)) return null;
+    words.push(word);
+  }
+  return words;
+}
+function isRepositoryRelativePath(path) {
+  if (path.length === 0 || path.startsWith("/") || path.startsWith("~")) return false;
+  return !path.split(/[\\/]+/).some((segment) => segment === ".." || segment === "");
+}
+function eventContract(hook) {
+  const contract = hook.harness.blocking_events.find(({ event }) => event === hook.event);
+  if (!contract) return null;
+  if (contract.matcher_must_cover_all && !matcherCoversAll(hook.matcher)) return null;
+  return contract;
+}
+function matcherCoversAll(matcher) {
+  return matcher === null || ["", "*", ".*"].includes(matcher.trim());
+}
+function shellScriptBlocking(harness, contract, text) {
+  const lines = executableShellLines(text);
+  const exits = shellExits(lines);
+  const code = harness.blocking_exit_code;
+  if (exits.some(({ code: exitCode }) => exitCode === null)) {
+    return { reason: "exits with a computed status the scanner cannot read" };
+  }
+  const nonBlocking = exits.find(({ code: exitCode }) => exitCode !== 0 && exitCode !== code);
+  if (nonBlocking) {
+    return {
+      reason: `exits ${nonBlocking.code}, which ${harness.name} treats as a non-blocking error on ${contract.event}`
+    };
+  }
+  const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
+  const decision = contract.json_decisions.find(
+    ({ field, value }) => new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, "u").test(text)
+  );
+  if (blockingExits.length === 0) {
+    if (decision) return { method: `a structured "${decision.field}": "${decision.value}" output` };
+    const alternatives = contract.json_decisions.length > 0 ? " or a structured decision" : "";
+    return {
+      reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`
+    };
+  }
+  if (harness.exit_requires_stderr_reason) {
+    const blocks = shellFunctionBlocks(lines);
+    const silent = blockingExits.find((exit) => !stderrReasonBefore(lines, blocks, exit.line));
+    if (silent) {
+      return {
+        reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`
+      };
+    }
+  }
+  return { method: `exit ${code}${harness.exit_requires_stderr_reason ? " with a reason" : ""}` };
+}
+function executableShellLines(text) {
+  return text.split(/\r?\n/).map((line) => {
+    if (/^\s*#/.test(line)) return "";
+    const comment = /\s#.*$/.exec(line);
+    if (comment && !/['"]/.test(line.slice(0, comment.index))) return line.slice(0, comment.index);
+    return line;
+  });
+}
+function shellExits(lines) {
+  const exits = [];
+  lines.forEach((line, index) => {
+    for (const match of line.matchAll(
+      /(?:^|[\s;&|{(])exit(?:\s+([^\s;&|)}]+))?(?=$|[\s;&|)}])/gu
+    )) {
+      const value = match[1];
+      if (value === void 0) {
+        exits.push({ line: index, code: null });
+      } else {
+        exits.push({ line: index, code: /^\d+$/.test(value) ? Number(value) : null });
+      }
+    }
+  });
+  return exits;
+}
+function shellFunctionBlocks(lines) {
+  const blocks = [];
+  lines.forEach((line, start) => {
+    if (!/^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*(?:\(\s*\)\s*)?\{/.test(line)) return;
+    if (!/\(\s*\)|^\s*function\s/.test(line)) return;
+    let depth = 0;
+    for (let end = start; end < lines.length; end += 1) {
+      depth += unquotedBraceDelta(lines[end] ?? "");
+      if (depth <= 0) {
+        blocks.push({ start, end });
+        return;
+      }
+    }
+  });
+  return blocks;
+}
+function unquotedBraceDelta(line) {
+  const unquoted = line.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "");
+  return (unquoted.match(/\{/g)?.length ?? 0) - (unquoted.match(/\}/g)?.length ?? 0);
+}
+var stderrWrite = /(?:^|[^0-9&])>&2(?!\d)|\b1>&2|>\s*\/dev\/stderr\b/u;
+function stderrReasonBefore(lines, blocks, exitLine) {
+  const line = lines[exitLine] ?? "";
+  const exitIndex = line.search(/(?:^|[\s;&|{(])exit\b/u);
+  if (stderrWrite.test(line.slice(0, Math.max(exitIndex, 0)))) return true;
+  const block = blocks.find(({ start, end }) => start <= exitLine && exitLine <= end);
+  if (!block) return false;
+  return lines.slice(block.start, exitLine).some((candidate) => stderrWrite.test(candidate));
+}
+function entryPathGaps(providers, harnesses, preflightScripts) {
+  const gaps = [];
+  const problems = [];
+  for (const provider of providers) {
+    for (const file of provider.files) {
+      if (provider.id === "github-actions") {
+        const result2 = githubEntryPathGaps(file, harnesses, preflightScripts);
+        gaps.push(...result2.gaps);
+        if (result2.problem) problems.push(result2.problem);
+      } else if (file.text.split(/\r?\n/).some((line) => launchedHarness(line, harnesses))) {
+        problems.push(
+          `${file.path} starts an agent through a CI provider this check does not parse`
+        );
+      }
+    }
+  }
+  return { gaps, problems };
+}
+function githubEntryPathGaps(file, harnesses, preflightScripts) {
+  let document;
+  try {
+    document = parse2(file.text, { maxAliasCount: 50 });
+  } catch {
+    return { gaps: [], problem: `${file.path} is not valid YAML` };
+  }
+  const jobs = asRecord(asRecord(document)?.jobs);
+  if (!jobs) return { gaps: [], problem: null };
+  const gaps = Object.entries(jobs).flatMap(
+    ([jobId, job]) => githubJobGaps(`${file.path} job ${jobId}`, job, harnesses, preflightScripts)
+  );
+  return { gaps, problem: null };
+}
+function githubJobGaps(location, jobValue, harnesses, preflightScripts) {
+  const steps = Array.isArray(asRecord(jobValue)?.steps) ? asRecord(jobValue)?.steps : [];
+  let preflightRan = false;
+  const gaps = [];
+  steps.forEach((stepValue, index) => {
+    const step = asRecord(stepValue);
+    if (!step) return;
+    const label = typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
+    const launched = githubStepLaunch(step, harnesses);
+    if (launched && !preflightRan) {
+      gaps.push(
+        `${location}, ${label} starts ${launched.name} without running the preflight first`
+      );
+    }
+    if (githubStepRunsPreflight(step, harnesses, preflightScripts)) preflightRan = true;
+  });
+  return gaps;
+}
+function githubStepLaunch(step, harnesses) {
+  if (typeof step.uses === "string") {
+    const identity = step.uses.split("@")[0]?.toLowerCase() ?? "";
+    const harness = harnesses.find(
+      ({ launchers }) => launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity))
+    );
+    if (harness) return harness;
+  }
+  if (typeof step.run !== "string") return null;
+  for (const line of step.run.split(/\r?\n/)) {
+    const harness = launchedHarness(line, harnesses);
+    if (harness) return harness;
+  }
+  return null;
+}
+function launchedHarness(line, harnesses) {
+  const tokens = line.trim().split(/\s+/).map((token) => token.replace(/^['"]|['"]$/g, ""));
+  return harnesses.find(
+    ({ launchers }) => launchers.some(
+      ({ executables, arguments: launchArguments }) => tokens.some((token, index) => {
+        const executable = token.split("/").pop() ?? token;
+        if (!executables.includes(executable)) return false;
+        if (launchArguments.length === 0) return true;
+        return tokens.slice(index + 1).some((argument) => launchArguments.includes(argument));
+      })
+    )
+  ) ?? null;
+}
+function githubStepRunsPreflight(step, harnesses, preflightScripts) {
+  if (typeof step.run !== "string" || step.if !== void 0) return false;
+  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return false;
+  return step.run.split(/\r?\n/).some(
+    (line) => harnesses.some((harness) => {
+      const resolution = hookCommandScript(harness, line);
+      return "script" in resolution && preflightScripts.has(resolution.script);
+    })
+  );
+}
+function sessionDisposition(wired, sessions, now) {
+  const active = sessions.filter(({ expires_at: expiresAt }) => new Date(expiresAt) >= now);
+  if (active.length === 0) return { disposition: "none", session: null };
+  for (const session of active) {
+    if (!session.project_settings_trusted) continue;
+    const confirmed = wired.some(
+      ({ hook }) => (session.harness === void 0 || session.harness === hook.harness.id) && session.effective_hooks.some(
+        ({ event, command }) => event === hook.event && normalizedCommand(command) === normalizedCommand(hook.command)
+      )
+    );
+    if (confirmed) return { disposition: "confirmed", session };
+  }
+  return { disposition: "not-observed", session: active[0] ?? null };
+}
+function normalizedCommand(command) {
+  return command.trim().replace(/\s+/g, " ");
+}
+function wirePreflights(hooks, scripts) {
+  const wired = [];
+  const notes = [];
+  const unsupported = [];
+  for (const hook of hooks) {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    if (!("script" in resolution)) continue;
+    const where = `${hook.event} hook in ${hook.file} runs ${resolution.script}`;
+    const contract = eventContract(hook);
+    if (!contract) {
+      notes.push(`${where}, but ${hook.harness.name} cannot block work on that hook`);
+      continue;
+    }
+    const text = scripts.get(resolution.script);
+    if (text === void 0) {
+      notes.push(`${where}, which is not a tracked file`);
+      continue;
+    }
+    if (!resolution.shell) {
+      unsupported.push(`${where}, a script language this check does not analyse`);
+      continue;
+    }
+    const blocking = shellScriptBlocking(hook.harness, contract, text);
+    if ("reason" in blocking) {
+      notes.push(`${where}, which ${blocking.reason}`);
+      continue;
+    }
+    wired.push({ hook, script: resolution.script, method: blocking.method });
+  }
+  return { wired, notes, unsupported };
+}
+function neutralisedHookNotes(hooks) {
+  return hooks.flatMap((hook) => {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    if ("script" in resolution || !/\.(?:ba)?sh\b|scripts?\//u.test(hook.command)) return [];
+    return [`${hook.event} hook in ${hook.file} ${resolution.reason}`];
+  });
+}
+function evaluateHarnessPreflight(input) {
+  const parsed = parseHarnessHooks(input.harnesses, input.hookFiles);
+  const problems = [
+    ...parsed.problems,
+    ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles)
+  ];
+  const { wired, notes, unsupported } = wirePreflights(parsed.hooks, input.scripts);
+  const references2 = [
+    .../* @__PURE__ */ new Set([...input.hookFiles.map(({ path }) => path), ...wired.map(({ script }) => script)])
+  ];
+  const explanation = [
+    ...problems,
+    ...unsupported,
+    ...neutralisedHookNotes(parsed.hooks),
+    ...notes
+  ];
+  if (wired.length === 0) {
+    return {
+      status: problems.length > 0 || unsupported.length > 0 ? "unknown" : "not_met",
+      summary: withNotes(
+        "No agent-harness hook runs a tracked preflight that can block work before it starts",
+        explanation
+      ),
+      references: references2
+    };
+  }
+  const wiredSummary = describeWired(wired);
+  const entry = entryPathGaps(
+    input.providers,
+    input.harnesses,
+    new Set(wired.map(({ script }) => script))
+  );
+  if (entry.gaps.length > 0 || entry.problems.length > 0) {
+    return {
+      status: entry.gaps.length > 0 ? "not_met" : "unknown",
+      summary: withNotes(`${wiredSummary}, but not every entry path runs it`, [
+        ...entry.gaps,
+        ...entry.problems
+      ]),
+      references: [...references2, ...entry.gaps.map((gap) => gap.split(" job ")[0] ?? gap)],
+      enforcement: "harness-enforced"
+    };
+  }
+  return sessionResult(wired, wiredSummary, references2, input);
+}
+function sessionResult(wired, wiredSummary, references2, input) {
+  const { disposition, session } = sessionDisposition(wired, input.sessions, input.now);
+  const boundary = "Harness-enforced: counts for session-level outcomes only, never as merge-gate or platform enforcement";
+  if (disposition === "confirmed" && session) {
+    return {
+      status: "met",
+      summary: `${wiredSummary}; agent-collected session evidence (${session.entry_path}, expires ${session.expires_at}) confirms the hook was trusted and ran. ${boundary}`,
+      references: references2,
+      enforcement: "harness-enforced",
+      confirmed_by: "agent-collected"
+    };
+  }
+  if (disposition === "not-observed") {
+    return {
+      status: "not_met",
+      summary: `${wiredSummary}, but the agent-collected session evidence shows it was not trusted or did not run`,
+      references: references2,
+      enforcement: "harness-enforced"
+    };
+  }
+  return {
+    status: "unknown",
+    summary: `${wiredSummary}. This is a declared default: committed project hooks take effect only after a local trust step, so it does not score until unexpired agent-collected session evidence confirms the effective hooks`,
+    references: references2,
+    enforcement: "harness-enforced"
+  };
+}
+function describeWired(wired) {
+  const shown = wired.slice(0, noteLimit).map(
+    ({ hook, script, method }) => `${hook.harness.name} runs ${script} on ${hook.event} (${hook.file}) and blocks on ${method}`
+  );
+  return shown.join("; ");
+}
+function withNotes(lead, notes) {
+  if (notes.length === 0) return lead;
+  const shown = notes.slice(0, noteLimit);
+  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : "";
+  return `${lead}: ${shown.join("; ")}${more}`;
+}
+function asRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+// src/evidence.ts
 var maxContentFileBytes = 512e3;
 var maxContentFiles = 250;
 var maxContentTotalBytes = 5e6;
@@ -1840,7 +2394,7 @@ async function declaredControlScripts(context, check, controlId) {
 function fileControlBindings(path, text, controlId) {
   let parsed;
   try {
-    parsed = ControlBindingFileSchema.parse(parse2(text, { maxAliasCount: 50 }) ?? {});
+    parsed = ControlBindingFileSchema.parse(parse3(text, { maxAliasCount: 50 }) ?? {});
   } catch {
     return { scripts: [], rejected: [`${path} is not a valid control-binding file`] };
   }
@@ -2016,7 +2570,7 @@ function recordCiExclusion(sink, reason, location, invocations) {
   sink.exclusions.push({ reason, location: `${sink.path}: ${location}`, invocations });
 }
 function githubPotentialStepInvocations(stepValue, executionGroup) {
-  const step = asRecord(stepValue);
+  const step = asRecord2(stepValue);
   if (!step || githubCheckoutDisposition(step)) return [];
   const invocations = [];
   if (typeof step.uses === "string") {
@@ -2028,7 +2582,7 @@ function githubPotentialStepInvocations(stepValue, executionGroup) {
   return invocations;
 }
 function githubPotentialJobInvocations(jobValue, executionGroup) {
-  const job = asRecord(jobValue);
+  const job = asRecord2(jobValue);
   if (!job) return [];
   return asArray(job.steps).flatMap((step) => githubPotentialStepInvocations(step, executionGroup));
 }
@@ -2060,8 +2614,8 @@ async function repositoryCommandBindings(context, tools) {
   );
   if (!packageFile) return { availableCommandPaths, commandSources, packageScripts: /* @__PURE__ */ new Map() };
   try {
-    const document = asRecord(JSON.parse(packageFile.text));
-    const scripts = asRecord(document?.scripts);
+    const document = asRecord2(JSON.parse(packageFile.text));
+    const scripts = asRecord2(document?.scripts);
     return {
       availableCommandPaths,
       commandSources,
@@ -2081,7 +2635,7 @@ function normalizeCommandPath(value) {
 }
 function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGithubCiOptions) {
   try {
-    const document = asRecord(parse2(text, { maxAliasCount: 50 }));
+    const document = asRecord2(parse3(text, { maxAliasCount: 50 }));
     if (!document) return [];
     if (provider === "github-actions") {
       return githubIntegrationInvocations(document, sink, githubOptions);
@@ -2093,7 +2647,7 @@ function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGit
   }
 }
 function githubIntegrationInvocations(document, sink, options = emptyGithubCiOptions) {
-  const jobs = asRecord(document.jobs);
+  const jobs = asRecord2(document.jobs);
   const potentialWorkflowInvocations = () => Object.entries(jobs ?? {}).flatMap(
     ([name, job]) => githubPotentialJobInvocations(job, `github:${name}`)
   );
@@ -2113,7 +2667,7 @@ function githubIntegrationInvocations(document, sink, options = emptyGithubCiOpt
   );
 }
 function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup, sink, jobName = executionGroup, options = emptyGithubCiOptions) {
-  const job = asRecord(value);
+  const job = asRecord2(value);
   if (!job) return [];
   const jobLocation = `job ${jobName}`;
   const excludeJob = (reason) => {
@@ -2137,7 +2691,7 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
   const checkoutEvents = /* @__PURE__ */ new Set();
   const priorSteps = /* @__PURE__ */ new Map();
   return steps.flatMap((stepValue, stepIndex) => {
-    const step = asRecord(stepValue);
+    const step = asRecord2(stepValue);
     if (!step) return [];
     const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
     const condition = cacheGuard === "qualified" ? { certain: true, events: new Set(events) } : githubConditionEvents(step.if, events);
@@ -2204,7 +2758,7 @@ function githubCheckoutDisposition(step) {
   if (!/^actions\/checkout@[^@\s]+$/i.test(step.uses.trim())) return null;
   if (step.run !== void 0) return "replace";
   if (step.with === void 0) return "target";
-  const inputs = asRecord(step.with);
+  const inputs = asRecord2(step.with);
   if (!inputs) return "replace";
   if (Object.hasOwn(inputs, "path")) {
     return githubCheckoutPathIsSeparate(inputs.path) ? "preserve" : "replace";
@@ -2223,12 +2777,12 @@ function githubCheckoutPathIsSeparate(value) {
 }
 function githubRunDefaults(value) {
   if (value === void 0) return { shell: void 0, valid: true, workingDirectory: void 0 };
-  const defaults = asRecord(value);
+  const defaults = asRecord2(value);
   if (!defaults) return { shell: void 0, valid: false, workingDirectory: void 0 };
   if (defaults.run === void 0) {
     return { shell: void 0, valid: true, workingDirectory: void 0 };
   }
-  const run = asRecord(defaults.run);
+  const run = asRecord2(defaults.run);
   return run ? { shell: run.shell, valid: true, workingDirectory: run["working-directory"] } : { shell: void 0, valid: false, workingDirectory: void 0 };
 }
 function mergeGithubRunDefaults(workflow, job) {
@@ -2239,11 +2793,11 @@ function mergeGithubRunDefaults(workflow, job) {
   };
 }
 function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, runner, executionGroup, events, excludeCommand) {
-  const step = asRecord(value);
+  const step = asRecord2(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== void 0 && step.run !== void 0) return [];
   const baseAction = invocationFromField(step, "uses", "action", executionGroup);
-  const actionInputs = asRecord(step.with);
+  const actionInputs = asRecord2(step.with);
   const action = baseAction && actionInputs ? { ...baseAction, inputs: actionInputs } : baseAction;
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
   const atRoot = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory);
@@ -2307,7 +2861,7 @@ function gitlabIntegrationInvocations(document) {
   if (document.include !== void 0) return [];
   if (document.before_script !== void 0) return [];
   if (!validGitlabWorkflowShape(document.workflow)) return [];
-  const workflow = asRecord(document.workflow);
+  const workflow = asRecord2(document.workflow);
   const hasWorkflowRules = asArray(workflow?.rules).length > 0;
   const workflowAllowsMergeRequests = hasGitlabMergeRequestRule(workflow?.rules);
   if (hasWorkflowRules && !workflowAllowsMergeRequests) return [];
@@ -2318,12 +2872,12 @@ function gitlabIntegrationInvocations(document) {
 }
 function validGitlabWorkflowShape(value) {
   if (value === void 0) return true;
-  const workflow = asRecord(value);
+  const workflow = asRecord2(value);
   return workflow !== null && (workflow.rules === void 0 || Array.isArray(workflow.rules));
 }
 function gitlabJobInvocations(name, value, workflowAllowsMergeRequests, globalVariables) {
   if (name.startsWith(".") || gitlabReservedKeys.has(name)) return [];
-  const job = asRecord(value);
+  const job = asRecord2(value);
   if (!job || isDisabledCiNode(job)) return [];
   if (job.rules !== void 0 && !Array.isArray(job.rules)) return [];
   if (job.before_script !== void 0 || job.extends !== void 0 || job.inherit !== void 0 || job.except !== void 0) {
@@ -2344,8 +2898,8 @@ function isSupportedBlockingGitlabWhen(value) {
   return value === void 0 || typeof value === "string" && ["always", "on_success"].includes(value.toLowerCase());
 }
 function gitlabRepositoryAvailable(globalValue, jobValue) {
-  const globalVariables = asRecord(globalValue);
-  const jobVariables = asRecord(jobValue);
+  const globalVariables = asRecord2(globalValue);
+  const jobVariables = asRecord2(jobValue);
   const strategy = effectiveCiVariable(jobVariables, globalVariables, "GIT_STRATEGY");
   const checkout = effectiveCiVariable(jobVariables, globalVariables, "GIT_CHECKOUT");
   if (checkout === false || typeof checkout === "string" && checkout.toLowerCase() === "false") {
@@ -2365,7 +2919,7 @@ function effectiveCiVariable(primary, fallback, name) {
 }
 function hasRiskyGitlabDefaults(value) {
   if (value === void 0) return false;
-  const defaults = asRecord(value);
+  const defaults = asRecord2(value);
   if (!defaults) return true;
   if (Object.hasOwn(defaults, "allow_failure") && defaults.allow_failure !== false) return true;
   return ["before_script", "except", "only", "rules", "script", "when"].some(
@@ -2393,7 +2947,7 @@ function collectAzureInvocations(node, kind, executionGroup) {
 }
 function azureChildInvocations(value, kind, parentGroup) {
   return asArray(value).flatMap((childValue, index) => {
-    const child = asRecord(childValue);
+    const child = asRecord2(childValue);
     return child ? collectAzureInvocations(child, kind, `${parentGroup}:${kind}-${index}`) : [];
   });
 }
@@ -2435,11 +2989,11 @@ function azureWorkingDirectoryIsRoot(value) {
 function azureStepsInvocations(value, executionGroup) {
   const steps = asArray(value);
   let repositoryAvailable = !steps.some((stepValue) => {
-    const step = asRecord(stepValue);
+    const step = asRecord2(stepValue);
     return step !== null && Object.hasOwn(step, "checkout");
   });
   return steps.flatMap((stepValue) => {
-    const step = asRecord(stepValue);
+    const step = asRecord2(stepValue);
     if (!step) return [];
     const condition = azurePullRequestCondition(step.condition);
     if (Object.hasOwn(step, "checkout")) {
@@ -2458,14 +3012,14 @@ function hasNamedTrigger(value, names) {
   if (Array.isArray(value)) {
     return value.some((entry) => typeof entry === "string" && names.includes(entry.toLowerCase()));
   }
-  const record = asRecord(value);
+  const record = asRecord2(value);
   if (!record) return false;
   if (names.some((name) => Object.hasOwn(record, name))) return true;
   return Object.hasOwn(record, "refs") && hasNamedTrigger(record.refs, names);
 }
 function hasUnconditionallyNamedTrigger(value, names) {
   if (typeof value === "string" || Array.isArray(value)) return hasNamedTrigger(value, names);
-  const record = asRecord(value);
+  const record = asRecord2(value);
   if (!record || Object.keys(record).some((key) => key !== "refs")) return false;
   return hasNamedTrigger(record.refs, names);
 }
@@ -2476,11 +3030,11 @@ function githubIntegrationTriggers(value) {
 }
 function githubTriggerAllowsIntegration(value, name) {
   if (typeof value === "string" || Array.isArray(value)) return hasNamedTrigger(value, [name]);
-  const triggers = asRecord(value);
+  const triggers = asRecord2(value);
   if (!triggers || !Object.hasOwn(triggers, name)) return false;
   const configuration = triggers[name];
   if (configuration === null || configuration === void 0) return true;
-  const trigger = asRecord(configuration);
+  const trigger = asRecord2(configuration);
   if (!trigger) return false;
   if (["paths", "paths-ignore"].some((key) => Object.hasOwn(trigger, key))) return false;
   if (trigger.types === void 0) return true;
@@ -2500,7 +3054,7 @@ function githubCacheMissGuard(value, priorSteps, options, events) {
   const prior = priorSteps.get(stepId);
   if (!prior?.unconditional || typeof prior.step.uses !== "string") return "unqualified";
   const identity = actionIdentity(prior.step.uses);
-  const inputs = asRecord(prior.step.with);
+  const inputs = asRecord2(prior.step.with);
   if (!inputs) return "unqualified";
   const qualifies = options.cacheGuards.filter(
     ({ action, hit_output: hitOutput }) => action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase()
@@ -2598,7 +3152,7 @@ function hasGitlabMergeRequestRule(value) {
   return false;
 }
 function gitlabMergeRequestRuleDisposition(value) {
-  const rule = asRecord(value);
+  const rule = asRecord2(value);
   if (!rule || Object.keys(rule).some((key) => !supportedGitlabRuleKeys.has(key))) {
     return "unsupported";
   }
@@ -2625,10 +3179,10 @@ function hasAzurePullRequestTrigger(value) {
   if (value === false || value === null || value === void 0) return false;
   if (typeof value === "string") return !["none", "false"].includes(value.toLowerCase());
   if (Array.isArray(value)) return value.length > 0;
-  const trigger = asRecord(value);
+  const trigger = asRecord2(value);
   if (!trigger) return false;
   if (Object.hasOwn(trigger, "paths")) return false;
-  const branches = asRecord(trigger.branches);
+  const branches = asRecord2(trigger.branches);
   if (!branches) return true;
   const include = stringValues(branches.include).map((branch) => branch.toLowerCase());
   const exclude = stringValues(branches.exclude).map((branch) => branch.toLowerCase());
@@ -3009,13 +3563,13 @@ function braceDelimitedFunctionBlocks(lines, javascript) {
   for (let start = 0; start < lines.length; start += 1) {
     const name = sourceFunctionName(lines[start] ?? "", javascript);
     if (!name) continue;
-    let depth = unquotedBraceDelta(lines[start] ?? "");
+    let depth = unquotedBraceDelta2(lines[start] ?? "");
     if (depth <= 0) {
       blocks.push({ end: start, name, start });
       continue;
     }
     for (let end = start + 1; end < lines.length; end += 1) {
-      depth += unquotedBraceDelta(lines[end] ?? "");
+      depth += unquotedBraceDelta2(lines[end] ?? "");
       if (depth > 0) continue;
       blocks.push({ end, name, start });
       break;
@@ -3042,7 +3596,7 @@ function shellFunctionName(line) {
   const name = declaration.slice(0, parentheses).trim();
   return /^[a-z_][a-z0-9_]*$/i.test(name) ? name : null;
 }
-function unquotedBraceDelta(line) {
+function unquotedBraceDelta2(line) {
   const quoted = sourceQuotedIndices(line);
   let delta = 0;
   for (let index = 0; index < line.length; index += 1) {
@@ -3336,7 +3890,7 @@ function stringValues(value) {
   if (typeof value === "string") return [value];
   return asArray(value).filter((entry) => typeof entry === "string");
 }
-function asRecord(value) {
+function asRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function asArray(value) {
@@ -3508,7 +4062,48 @@ async function evaluateMaxBytes(context, check) {
 function result(type, scope, status, summary, references2) {
   return { type, scope, status, summary, references: references2 };
 }
-async function evaluateCheck(context, check, controlId) {
+async function evaluateHarnessConfig(context, check, supplement) {
+  const read = async (paths) => paths.length === 0 ? [] : readSearchableFiles(
+    context,
+    paths.map((path) => fg2.escapePath(path)),
+    void 0,
+    true
+  );
+  const hookFiles = await read(
+    check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path))
+  );
+  const unsupportedFiles = await read(
+    check.harnesses.flatMap(({ unsupported_hook_files: files }) => files.map(({ path }) => path))
+  );
+  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles).hooks.flatMap((hook) => {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    return "script" in resolution ? [resolution.script] : [];
+  });
+  const scripts = new Map(
+    (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text])
+  );
+  const providers = await Promise.all(
+    check.providers.map(async ({ id, files }) => ({
+      id,
+      files: await readSearchableFiles(context, files, void 0, true)
+    }))
+  );
+  const outcome = evaluateHarnessPreflight({
+    harnesses: check.harnesses,
+    hookFiles,
+    unsupportedFiles,
+    scripts,
+    providers,
+    sessions: supplement.sessions,
+    now: supplement.now
+  });
+  return {
+    ...result("harness_config", check.scope, outcome.status, outcome.summary, outcome.references),
+    ...outcome.enforcement ? { enforcement: outcome.enforcement } : {},
+    ...outcome.confirmed_by ? { confirmed_by: outcome.confirmed_by } : {}
+  };
+}
+async function evaluateCheck(context, check, controlId, supplement) {
   switch (check.type) {
     case "path_any":
       return evaluatePathAny(context, check);
@@ -3525,6 +4120,8 @@ async function evaluateCheck(context, check, controlId) {
       return evaluateContentGroups(context, check);
     case "ci_command":
       return evaluateCiCommand(context, check, controlId);
+    case "harness_config":
+      return evaluateHarnessConfig(context, check, supplement);
     case "max_bytes":
       return evaluateMaxBytes(context, check);
     case "manual":
@@ -3549,10 +4146,17 @@ function evidenceChecksPass(control, evidence) {
 }
 function repositoryEvidencePasses(control, evidence, checksPassed) {
   const hasRepositoryMatch = evidence.some(
-    ({ scope, status }) => scope === "repository" && status === "met"
+    ({ confirmed_by: confirmedBy, scope, status }) => scope === "repository" && status === "met" && confirmedBy === void 0
   );
   const hasManualCheck = control.evidence.some(({ type }) => type === "manual");
   return checksPassed && hasRepositoryMatch && (!hasManualCheck || control.evidence_mode === "any");
+}
+function sessionConfirmedEvidencePasses(control, evidence, checksPassed) {
+  if (!checksPassed || control.evidence_mode === "any") return false;
+  if (control.evidence.some(({ type }) => type === "manual")) return false;
+  return evidence.some(
+    ({ confirmed_by: confirmedBy, status }) => status === "met" && confirmedBy === "agent-collected"
+  );
 }
 function externalEvidenceConflicts(attestation, agentEvidence) {
   const attestationStatus = attestation?.status === "unknown" ? null : attestation?.status ?? null;
@@ -3649,6 +4253,9 @@ function resolveControl(control, evidence, attestation, agentEvidence) {
   if (repositoryEvidencePasses(control, evidence, checksPassed)) {
     return { confidence: "repository-detected", status: "met" };
   }
+  if (sessionConfirmedEvidencePasses(control, evidence, checksPassed)) {
+    return { confidence: "agent-collected", status: "met" };
+  }
   if (control.evidence_mode === "any") {
     return alternativeSupplementalResolution(evidence, attestation, agentEvidence);
   }
@@ -3658,9 +4265,11 @@ function resolveControl(control, evidence, attestation, agentEvidence) {
   if (hasUnknownCheck) return { confidence: "none", status: "unknown" };
   return { confidence: "none", status: checksPassed ? "met" : "not_met" };
 }
-async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date()) {
+async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date(), sessions = []) {
   const evidence = await Promise.all(
-    control.evidence.map(async (check) => evaluateCheck(context, check, control.id))
+    control.evidence.map(
+      async (check) => evaluateCheck(context, check, control.id, { sessions, now })
+    )
   );
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);
@@ -3808,7 +4417,8 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         control,
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
-        now
+        now,
+        harnessSessions(options.agentEvidence ?? null)
       )
     )
   );
@@ -3932,6 +4542,9 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
     }
   }
 }
+function harnessSessions(evidence) {
+  return evidence && "sessions" in evidence ? evidence.sessions : [];
+}
 async function validateAgentEvidence(benchmark, catalog, context, evidence, now) {
   if (!evidence) return;
   if (evidence.benchmark_version !== benchmark.version) {
@@ -3954,8 +4567,10 @@ async function validateAgentEvidence(benchmark, catalog, context, evidence, now)
     );
   }
   const controls = new Map(catalog.map((control) => [control.id, control]));
-  if (Object.keys(evidence.claims).length > 0 && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
-    throw new Error("Agent evidence with claims must identify the collector name and version");
+  if ((Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
+    throw new Error(
+      "Agent evidence with claims or sessions must identify the collector name and version"
+    );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {
     const control = controls.get(controlId);

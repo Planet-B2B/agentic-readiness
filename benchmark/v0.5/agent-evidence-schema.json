@@ -69,6 +69,43 @@
           }
         ]
       }
+    },
+    "sessions": {
+      "description": "Records of what an assessed agent session ran with. Committed harness settings count only when an unexpired record shows they were trusted and the hook ran.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["collected_at", "expires_at", "project_settings_trusted"],
+        "properties": {
+          "harness": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "entry_path": { "type": "string", "minLength": 1, "default": "interactive" },
+          "collected_at": { "type": "string", "format": "date-time" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "project_settings_trusted": { "type": "boolean" },
+          "effective_hooks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["event", "command"],
+              "properties": {
+                "event": { "type": "string", "minLength": 1 },
+                "command": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "effective_permission_rules": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "allow": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+              "ask": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+              "deny": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+            }
+          }
+        }
+      }
     }
   }
 }

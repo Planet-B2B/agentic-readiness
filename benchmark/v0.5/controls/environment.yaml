@@ -93,3 +93,101 @@ controls:
         scope: outcome
         prompt: Provide environment reliability trends and a recent setup or CI improvement driven by them.
     remediation: Track clean-setup and CI-environment outcomes, then prioritize the largest sources of drift.
+  - id: ADRB-ENV-005
+    level: 2
+    title: Agent execution environments are declared
+    outcome: Guidance lists each environment agents run in and, for every required gate, credential and tool, how it is satisfied there or the hand-off when it cannot be.
+    risk: An agent in an environment that cannot run a required gate or reach a credential skips or improvises around it instead of handing off.
+    allow_agent_evidence: true
+    agent_evidence_scopes: [repository]
+    evidence:
+      - type: content_groups
+        scope: repository
+        files:
+          [
+            README.md,
+            CONTRIBUTING.md,
+            AGENTS.md,
+            Agents.md,
+            agents.md,
+            .ai/AGENTS.md,
+            .ai/Agents.md,
+            .ai/constitution.md,
+            .ai/instructions/**/*.md,
+            .ai/rules/**/*.md,
+            .ai/skills/**/*.md,
+            .agents/**/*.md,
+            docs/agentic/**,
+            docs/setup/**,
+            docs/development/**,
+          ]
+        groups:
+          - id: execution-environment
+            terms:
+              [
+                agent environment,
+                agent environments,
+                execution environment,
+                execution environments,
+                local checkout,
+                local clone,
+                developer machine,
+                hosted sandbox,
+                cloud sandbox,
+                remote sandbox,
+                sandboxed environment,
+                ci runner,
+                hosted runner,
+                self-hosted runner,
+                dev container,
+                devcontainer,
+              ]
+          - id: required-gate
+            terms:
+              [
+                required gate,
+                required gates,
+                required check,
+                required checks,
+                required tool,
+                required tools,
+                required credential,
+                required credentials,
+                credential,
+                credentials,
+              ]
+          - id: satisfaction-or-handoff
+            terms:
+              [
+                how it is satisfied,
+                how each is satisfied,
+                is satisfied,
+                are satisfied,
+                satisfied by,
+                hand off,
+                hand-off,
+                handoff,
+                hands off,
+                not available,
+                not provisioned,
+                not needed,
+                provided by,
+                provisioned by,
+                installed by,
+              ]
+        min_groups: 3
+        max_span_lines: 60
+        max_files_per_pattern: 50
+    remediation: List each environment agents run in and, for every required gate, credential and tool, how it is satisfied there or whom to hand off to when it cannot be.
+  - id: ADRB-ENV-006
+    level: 3
+    title: Agent sessions start with a mechanical preflight
+    outcome: A tracked preflight checks prerequisites before the first work-bearing action on every entry path agents use, and a failed prerequisite stops work until it is resolved.
+    risk: Agents start work without a required tool, credential, clone depth or guidance version, then fail late or improvise around the gap.
+    allow_agent_evidence: true
+    agent_evidence_scopes: [repository]
+    evidence:
+      - type: harness_config
+        scope: repository
+        facet: blocking-preflight
+    remediation: Add a tracked preflight that fails with the harness's blocking result on every missing prerequisite, run it from a hook the harness can block on and before the agent in every automated job that starts one, and collect session evidence that the hook is trusted and runs.

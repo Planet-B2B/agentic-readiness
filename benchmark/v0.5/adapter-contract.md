@@ -34,6 +34,44 @@ These additions exist only in v0.5 and later catalogs; the loader rejects them i
   runtime pin file or references a version output of an earlier runtime setup step. Any other
   cache-miss guard excludes the step, with its own reason in the report.
 
+### Harness configuration evidence in v0.5
+
+`harness_config` is a v0.5 evidence type; the loader rejects it in v0.1 to v0.4. It reads tracked
+agent-harness settings structurally and executes nothing. Its first facet, `blocking-preflight`,
+serves `ADRB-ENV-006`. A `harnesses` extension declares, for one harness:
+
+- `hook_files`: tracked settings files in the `hooks-json` shape (event, matcher groups, handlers
+  of `type: command`). Invalid JSON or an unexpected shape fails closed and is reported.
+- `unsupported_hook_files`: files that can also declare hooks in a syntax this version does not
+  parse, with a pattern that detects it. A match fails closed as `unknown`.
+- `project_dir_variables`: variables the harness sets to the project root, so a hook command such
+  as `"$VAR"/scripts/preflight.sh` resolves to the tracked script.
+- `blocking_events`: the hook events that run before every prompt or every tool call and can stop
+  work, with `matcher_must_cover_all` where a matcher could narrow the event, and the structured
+  `json_decisions` that block on that event.
+- `blocking_exit_code` and `exit_requires_stderr_reason`: the exit status that blocks, and whether
+  the harness blocks on it only when the hook writes a reason to stderr.
+- `launchers`: executables with the arguments that start a non-interactive run, and CI action
+  identities that start the agent, so the collector can find unattended entry paths.
+- `contract_source` and `contract_reviewed`: where the blocking contract was read and when.
+  Re-review the contract when the harness changes its hook semantics.
+
+A hook counts only when its command runs one repository-relative, tracked script with no compound
+operators, redirection or unresolved variables. A shell script blocks when every non-zero `exit`
+uses the blocking code (with a stderr write before it in the same line or function when the harness
+requires a reason) or when it emits a structured blocking decision the event accepts. Computed exit
+statuses and other script languages fail closed as `unknown`. Each CI job that starts an agent
+through a `launchers` entry must run the same preflight in an earlier step without a condition or
+`continue-on-error`; providers other than GitHub Actions are not parsed, so a launcher there fails
+closed. `ci_providers` extensions add the files searched for entry paths.
+
+A match is labelled `harness-enforced`. Committed settings take effect only after a local trust step
+and can be overridden on the machine, so a match is a declared default (`unknown`) until an
+unexpired `sessions` record in the agent evidence bundle shows the settings were trusted and the
+same event and command ran. A confirmed match scores as `agent-collected`, never as
+repository-detected, and counts for session-level outcomes only, never as merge-gate or platform
+enforcement.
+
 The portable side of these rules lives in the control: `tool_match_mode: same-workflow` with
 `job_required_tools` and `job_requires_pinned_runtime`, `binding_declarations` for tracked
 control-binding files, and `resolve_computed_exit_codes`. A binding file
@@ -150,6 +188,13 @@ authority, or the set of controls being assessed.
 Repository-scoped claims require tracked files to match HEAD and
 `repo:<tracked-path>[#Lx-Ly]` references. They may satisfy only explicitly eligible controls, remain `agent-collected`, and never increase the
 repository-detected score. External claims require durable references appropriate to their source.
+
+A v0.5 bundle may also carry `sessions`: records of what an assessed agent session actually ran
+with. Each record names the optional harness ID and the entry path (default `interactive`), its
+collection and expiry timestamps, whether the committed project settings were trusted, the
+effective hooks as event and command, and optionally the effective permission rules (allow, ask,
+deny) for the harness side of authority controls. A record never carries credential values, prompt
+text or transcript content.
 
 Agent-collected claims remain visibly distinct from deterministic repository evidence and human
 attestations. A future conformant-adapter class may add signed identity and independent conformance

@@ -64,16 +64,7 @@ required argument-group signatures and prohibited non-blocking modes, executable
 auto-loaded provider entry points, supported complete conditions and inheritance, no unparsed path
 or exclusion gates, and blocking foreground exit-status
 propagation, bounded line windows, and per-pattern candidate limits. Partial evidence remains
-visible but does not pass a control.
-
-v0.5 adds three CI evidence rules (RFC 004). The `same-workflow` mode accepts command classes in
-one job, or combined across jobs of one workflow file and trigger event when each contributing job
-proves a checkout, a pinned runtime and the required locked install; separate workflow files never
-combine. A step skipped on a cache hit keeps its place only behind a recognized cache that restores
-the installed dependency tree under a key bound to both a lockfile and the runtime. A tracked
-control-binding file may name a validator outside the filename lists, and a computed exit such as
-`process.exit(run())` counts as a blocking failure when `run` has a non-zero integer return outside
-its nested functions; neither removes the source-structure or CI execution checks. An ownership artifact, explicit accountable-human approval
+visible but does not pass a control. An ownership artifact, explicit accountable-human approval
 authority, and explicit accountable-human merge authority are independently required for
 `ADRB-GOV-002`; a generic owner/reviewer mention or declared agent authority cannot establish either
 human authority. Directly negated authority statements do not count as positive evidence whether
@@ -114,6 +105,23 @@ semantics, only the final effective foreground command may establish execution.
 Catalog pattern order is significant when a candidate limit is present: authoritative entry points
 precede large run, skill, or documentation corpora. External platform, organization, and outcome
 controls cannot be inferred from repository keywords.
+
+v0.5 adds three CI evidence rules (RFC 004). The `same-workflow` mode accepts command classes in
+one job, or combined across jobs of one workflow file and trigger event when each contributing job
+proves a checkout, a pinned runtime and the required locked install; separate workflow files never
+combine. A step skipped on a cache hit keeps its place only behind a recognized cache that restores
+the installed dependency tree under a key bound to both a lockfile and the runtime. A tracked
+control-binding file may name a validator outside the filename lists, and a computed exit such as
+`process.exit(run())` counts as a blocking failure when `run` has a non-zero integer return outside
+its nested functions; neither removes the source-structure or CI execution checks.
+
+v0.5 also adds `harness_config` evidence for session-level outcomes. A blocking preflight wired
+through committed harness settings is reported as `harness-enforced` and stays `unknown` as a
+declared default until unexpired agent-collected session evidence confirms the settings were trusted
+and the hook ran; a confirmed match scores with `agent-collected` confidence and never raises the
+repository-detected score. A preflight that cannot block, a hook that discards its exit status, a
+session record showing the hook did not run, or an automated job that starts an agent without the
+preflight leaves `ADRB-ENV-006` unmet.
 
 Human attestations and agent evidence may satisfy only controls explicitly eligible for those
 classes. A v0.4 control may permit an `agent-collected` repository claim when a legitimate tracked

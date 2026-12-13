@@ -19,6 +19,7 @@ import {
   LegacyControlFileSchema,
   dimensionIds,
   type AgentEvidenceFile,
+  type Harness,
   type AttestationFile,
   type Benchmark,
   type Control,
@@ -145,7 +146,7 @@ function applyDetectorAdapter(
       ];
     }
     if (extension.ci_providers) {
-      if (check.type !== 'ci_command') {
+      if (check.type !== 'ci_command' && check.type !== 'harness_config') {
         throw new Error(
           `Detector adapter ${adapter.id} cannot add CI providers to ${control.id} evidence ${extension.evidence_index}`,
         );
@@ -225,7 +226,27 @@ function applyDetectorAdapter(
       }
       check.cache_guards = uniqueByJson([...check.cache_guards, ...extension.ci_cache_guards]);
     }
+    if (extension.harnesses) {
+      if (check.type !== 'harness_config') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add harnesses to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.harnesses = mergeHarnesses(adapter.id, check.harnesses, extension.harnesses);
+    }
   }
+}
+
+function mergeHarnesses(adapterId: string, current: Harness[], added: Harness[]): Harness[] {
+  const harnesses = new Map(current.map((harness) => [harness.id, harness]));
+  for (const harness of added) {
+    const existing = harnesses.get(harness.id);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(harness)) {
+      throw new Error(`Detector adapter ${adapterId} redefines harness ${harness.id}`);
+    }
+    harnesses.set(harness.id, harness);
+  }
+  return [...harnesses.values()];
 }
 
 function uniqueByJson<Value>(values: Value[]): Value[] {
@@ -388,6 +409,21 @@ function validateCiCommandExtensions(
   }
 }
 
+function validateHarnessConfig(
+  benchmark: Benchmark,
+  controlId: string,
+  check: Extract<Control['evidence'][number], { type: 'harness_config' }>,
+): void {
+  if (!ciCommandV05Versions.has(benchmark.version)) {
+    throw new Error(
+      `${controlId} uses the harness_config evidence type introduced in v0.5, which would change benchmark ${benchmark.version}`,
+    );
+  }
+  if (check.harnesses.length === 0) {
+    throw new Error(`${controlId} defines a harness_config collector without a harness adapter`);
+  }
+}
+
 export function validateCatalog(benchmark: Benchmark, controls: Control[]): void {
   const ids = new Set<string>();
   for (const control of controls) {
@@ -442,6 +478,7 @@ export function validateCatalog(benchmark: Benchmark, controls: Control[]): void
         throw new Error(`${control.id} requires more CI tools than it defines`);
       }
       if (check.type === 'ci_command') validateCiCommandExtensions(benchmark, control.id, check);
+      if (check.type === 'harness_config') validateHarnessConfig(benchmark, control.id, check);
       if (check.type === 'content_groups') {
         const groupIds = check.groups.map(({ id }) => id);
         if (new Set(groupIds).size !== groupIds.length) {

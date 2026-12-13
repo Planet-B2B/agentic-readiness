@@ -4,6 +4,7 @@ import fg from 'fast-glob';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
+import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
 import { generatedEvidenceIgnores, type RepositoryContext } from './repository.js';
 import type {
   AgentEvidenceClaim,
@@ -14,6 +15,7 @@ import type {
   EvidenceCheck,
   EvidenceResult,
   EvidenceScope,
+  HarnessSession,
 } from './schema.js';
 
 const maxContentFileBytes = 512_000;
@@ -3399,10 +3401,66 @@ function result(
   return { type, scope, status, summary, references };
 }
 
+/** Evidence a check may need beyond the repository: active session records and the clock. */
+interface CheckSupplement {
+  sessions: HarnessSession[];
+  now: Date;
+}
+
+async function evaluateHarnessConfig(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'harness_config' }>,
+  supplement: CheckSupplement,
+): Promise<EvidenceResult> {
+  const read = async (paths: string[]) =>
+    paths.length === 0
+      ? []
+      : readSearchableFiles(
+          context,
+          paths.map((path) => fg.escapePath(path)),
+          undefined,
+          true,
+        );
+  const hookFiles = await read(
+    check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path)),
+  );
+  const unsupportedFiles = await read(
+    check.harnesses.flatMap(({ unsupported_hook_files: files }) => files.map(({ path }) => path)),
+  );
+  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles).hooks.flatMap((hook) => {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    return 'script' in resolution ? [resolution.script] : [];
+  });
+  const scripts = new Map(
+    (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text]),
+  );
+  const providers = await Promise.all(
+    check.providers.map(async ({ id, files }) => ({
+      id,
+      files: await readSearchableFiles(context, files, undefined, true),
+    })),
+  );
+  const outcome = evaluateHarnessPreflight({
+    harnesses: check.harnesses,
+    hookFiles,
+    unsupportedFiles,
+    scripts,
+    providers,
+    sessions: supplement.sessions,
+    now: supplement.now,
+  });
+  return {
+    ...result('harness_config', check.scope, outcome.status, outcome.summary, outcome.references),
+    ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
+    ...(outcome.confirmed_by ? { confirmed_by: outcome.confirmed_by } : {}),
+  };
+}
+
 async function evaluateCheck(
   context: RepositoryContext,
   check: EvidenceCheck,
   controlId: string,
+  supplement: CheckSupplement,
 ): Promise<EvidenceResult> {
   switch (check.type) {
     case 'path_any':
@@ -3420,6 +3478,8 @@ async function evaluateCheck(
       return evaluateContentGroups(context, check);
     case 'ci_command':
       return evaluateCiCommand(context, check, controlId);
+    case 'harness_config':
+      return evaluateHarnessConfig(context, check, supplement);
     case 'max_bytes':
       return evaluateMaxBytes(context, check);
     case 'manual':
@@ -3467,10 +3527,28 @@ function repositoryEvidencePasses(
   checksPassed: boolean,
 ): boolean {
   const hasRepositoryMatch = evidence.some(
-    ({ scope, status }) => scope === 'repository' && status === 'met',
+    ({ confirmed_by: confirmedBy, scope, status }) =>
+      scope === 'repository' && status === 'met' && confirmedBy === undefined,
   );
   const hasManualCheck = control.evidence.some(({ type }) => type === 'manual');
   return checksPassed && hasRepositoryMatch && (!hasManualCheck || control.evidence_mode === 'any');
+}
+
+/**
+ * A harness_config match that agent-collected session evidence confirms is not repository-detected:
+ * it scores as agent-collected, and only when every check passes.
+ */
+function sessionConfirmedEvidencePasses(
+  control: Control,
+  evidence: EvidenceResult[],
+  checksPassed: boolean,
+): boolean {
+  if (!checksPassed || control.evidence_mode === 'any') return false;
+  if (control.evidence.some(({ type }) => type === 'manual')) return false;
+  return evidence.some(
+    ({ confirmed_by: confirmedBy, status }) =>
+      status === 'met' && confirmedBy === 'agent-collected',
+  );
 }
 
 function externalEvidenceConflicts(
@@ -3619,6 +3697,9 @@ function resolveControl(
   if (repositoryEvidencePasses(control, evidence, checksPassed)) {
     return { confidence: 'repository-detected', status: 'met' };
   }
+  if (sessionConfirmedEvidencePasses(control, evidence, checksPassed)) {
+    return { confidence: 'agent-collected', status: 'met' };
+  }
   if (control.evidence_mode === 'any') {
     return alternativeSupplementalResolution(evidence, attestation, agentEvidence);
   }
@@ -3635,9 +3716,12 @@ export async function evaluateControl(
   attestations: AttestationFile | null,
   agentClaim: AgentEvidenceClaim | null,
   now = new Date(),
+  sessions: HarnessSession[] = [],
 ): Promise<ControlResult> {
   const evidence = await Promise.all(
-    control.evidence.map(async (check) => evaluateCheck(context, check, control.id)),
+    control.evidence.map(async (check) =>
+      evaluateCheck(context, check, control.id, { sessions, now }),
+    ),
   );
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);

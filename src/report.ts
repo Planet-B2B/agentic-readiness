@@ -30,11 +30,21 @@ function references(values: string[]): string {
   return values.map((value) => `\`${value.replaceAll('`', "'").replace(/\s+/g, ' ')}\``).join(', ');
 }
 
+function evidenceLabel(evidence: ControlResult['evidence'][number]): string {
+  if (!evidence.enforcement) return '';
+  if (evidence.confirmed_by) {
+    return ` (${evidence.enforcement}, confirmed by ${evidence.confirmed_by} session evidence)`;
+  }
+  return evidence.status === 'unknown'
+    ? ` (${evidence.enforcement}, declared default)`
+    : ` (${evidence.enforcement})`;
+}
+
 function evidenceLines(control: ControlResult): string[] {
   const lines = control.evidence.flatMap((evidence) => {
     const evidenceReferences =
       evidence.references.length > 0 ? ` References: ${references(evidence.references)}.` : '';
-    return `- **${evidence.scope}/${evidence.type}:** ${evidence.status} — ${sentence(evidence.summary)}${evidenceReferences}`;
+    return `- **${evidence.scope}/${evidence.type}:** ${evidence.status}${evidenceLabel(evidence)} — ${sentence(evidence.summary)}${evidenceReferences}`;
   });
   if (control.agent_evidence) {
     lines.push(

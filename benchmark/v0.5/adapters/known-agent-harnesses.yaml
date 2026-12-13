@@ -264,3 +264,55 @@ extensions:
         .cursor/skills/**/*.md,
         .opencode/**/*.md,
       ]
+  - control_id: ADRB-ENV-006
+    evidence_index: 0
+    harnesses:
+      - id: claude-code
+        name: Claude Code
+        contract_source: https://code.claude.com/docs/en/hooks
+        contract_reviewed: '2026-12-13'
+        hook_files:
+          - path: .claude/settings.json
+            format: hooks-json
+        project_dir_variables: [CLAUDE_PROJECT_DIR]
+        blocking_events:
+          - event: UserPromptSubmit
+            before: every-prompt
+            json_decisions: [{ field: decision, value: block }]
+          - event: PreToolUse
+            before: every-tool-call
+            matcher_must_cover_all: true
+            json_decisions: [{ field: permissionDecision, value: deny }]
+        blocking_exit_code: 2
+        exit_requires_stderr_reason: false
+        launchers:
+          - executables: [claude]
+            arguments: [-p, --print]
+          - actions: [anthropics/claude-code-action]
+      - id: codex
+        name: Codex
+        contract_source: https://developers.openai.com/codex/hooks
+        contract_reviewed: '2026-12-13'
+        hook_files:
+          - path: .codex/hooks.json
+            format: hooks-json
+        unsupported_hook_files:
+          - path: .codex/config.toml
+            pattern: '^\s*\[\[?hooks\b'
+            reason: inline hooks in config.toml are not parsed in this version, so the check fails closed
+        blocking_events:
+          - event: UserPromptSubmit
+            before: every-prompt
+            json_decisions: [{ field: decision, value: block }]
+          - event: PreToolUse
+            before: every-tool-call
+            matcher_must_cover_all: true
+            json_decisions:
+              - { field: permissionDecision, value: deny }
+              - { field: decision, value: block }
+        blocking_exit_code: 2
+        exit_requires_stderr_reason: true
+        launchers:
+          - executables: [codex]
+            arguments: [exec]
+          - actions: [openai/codex-action]

@@ -10,7 +10,11 @@ import { z } from 'zod';
 import { loadAttestations, loadBenchmark, validateCatalog } from '../src/load.js';
 import { toMarkdown } from '../src/report.js';
 import { assess } from '../src/score.js';
-import type { AgentEvidenceFile, AttestationFile } from '../src/schema.js';
+import {
+  AgentEvidenceFileV05Schema,
+  type AgentEvidenceFile,
+  type AttestationFile,
+} from '../src/schema.js';
 
 const v04Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.4');
 const v05Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.5');
@@ -3529,6 +3533,8 @@ const v05VocabularyControls = ['ADRB-TST-003'];
 const v05ImplementedControls = [
   'ADRB-CTX-003',
   'ADRB-ENV-003',
+  'ADRB-ENV-005',
+  'ADRB-ENV-006',
   'ADRB-LRN-003',
   'ADRB-SPC-003',
   'ADRB-TST-003',
@@ -3777,12 +3783,16 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
       .filter((calibration) =>
         Object.keys(calibration.expected['v0.5'].controls ?? {}).some((id) => implemented.has(id)),
       );
-    expect(cases).toHaveLength(17);
+    expect(cases.length).toBeGreaterThan(17);
     expect(await v05ControlMismatches(cases, implemented)).toEqual([]);
   }, 120_000);
 
   it('keeps the v0.5 CI evidence rules narrow at their edges', async () => {
     expect(await v05ControlMismatches(v05EdgeCases, new Set(v05ImplementedControls))).toEqual([]);
+  }, 60_000);
+
+  it('judges a harness preflight by its blocking effect, entry paths and session evidence', async () => {
+    expect(await v05ControlMismatches(v05HarnessEdgeCases, new Set(['ADRB-ENV-006']))).toEqual([]);
   }, 60_000);
 
   it('refuses v0.5 CI evidence rules in a historical benchmark version', async () => {
@@ -3794,6 +3804,18 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(() => {
       validateCatalog(benchmark, controls);
     }).toThrow(/introduced in v0\.5/);
+  });
+
+  it('refuses the harness_config evidence type in a historical benchmark version', async () => {
+    const v05 = await loadBenchmark(v05Root);
+    const harnessCheck = v05.controls.find(({ id }) => id === 'ADRB-ENV-006')?.evidence[0];
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const environment = controls.find(({ id }) => id === 'ADRB-ENV-003');
+    if (!harnessCheck || !environment) throw new Error('missing harness or environment control');
+    environment.evidence = [harnessCheck];
+    expect(() => {
+      validateCatalog(benchmark, controls);
+    }).toThrow(/harness_config evidence type introduced in v0\.5/);
   });
 });
 
@@ -3811,7 +3833,10 @@ async function v05ControlMismatches(
         benchmark,
         controls,
         calibration.profile ?? 'pr-creation',
-        { now: new Date(calibration.assessed_at ?? v05DefaultAssessedAt) },
+        {
+          now: new Date(calibration.assessed_at ?? v05DefaultAssessedAt),
+          agentEvidence: v05SessionEvidence(calibration, repository),
+        },
       );
       for (const [id, status] of Object.entries(calibration.expected['v0.5'].controls ?? {})) {
         if (!implemented.has(id)) continue;
@@ -3828,6 +3853,32 @@ async function v05ControlMismatches(
     }
   }
   return mismatches;
+}
+
+/** Turns a case's session records into the v0.5 agent-evidence sessions the scanner reads. */
+function v05SessionEvidence(
+  calibration: CalibrationCase,
+  repository: string,
+): AgentEvidenceFile | null {
+  const sessions = (calibration.evidence ?? []).filter(
+    ({ scope, claims }) => scope === 'session' && 'project_settings_trusted' in claims,
+  );
+  if (sessions.length === 0) return null;
+  const gitHead = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+  }).trim();
+  return AgentEvidenceFileV05Schema.parse({
+    schema_version: '0.5.0',
+    benchmark_version: '0.5.0',
+    target: { repository: 'https://example.invalid/acme/repository.git', git_head: gitHead },
+    collector: { name: 'calibration-corpus', version: '1.0.0' },
+    claims: {},
+    sessions: sessions.map(({ collected_at: collectedAt, expires_at: expiresAt, claims }) => ({
+      collected_at: collectedAt,
+      expires_at: expiresAt,
+      ...claims,
+    })),
+  });
 }
 
 const v05NodeWorkflow = (steps: string): string =>
@@ -3987,5 +4038,157 @@ const v05EdgeCases: CalibrationCase[] = [
       '.github/workflows/verify.yml': v05NodeWorkflow('- run: node scripts/check-agent-docs.js'),
     },
     { 'ADRB-CTX-003': 'not_met' },
+  ),
+];
+
+const v05Preflight = [
+  '#!/usr/bin/env bash',
+  'fail() {',
+  '  echo "preflight: $1" >&2',
+  '  exit 2',
+  '}',
+  'command -v node >/dev/null || fail "node is not installed"',
+  '',
+].join('\n');
+
+const v05HookFile = (event: string, command: string, matcher?: string): string =>
+  JSON.stringify({
+    hooks: {
+      [event]: [
+        { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command }] },
+      ],
+    },
+  });
+
+const v05Session = (
+  event: string,
+  command: string,
+  claims: Record<string, unknown> = {},
+): NonNullable<CalibrationCase['evidence']>[number] => ({
+  source: 'agent-collected',
+  scope: 'session',
+  collected_at: '2026-12-12T09:00:00Z',
+  expires_at: '2027-01-12T09:00:00Z',
+  claims: { project_settings_trusted: true, effective_hooks: [{ event, command }], ...claims },
+});
+
+const v05HarnessCase = (
+  id: string,
+  files: Record<string, string>,
+  status: 'met' | 'not_met' | 'unknown',
+  evidence: CalibrationCase['evidence'] = [],
+): CalibrationCase => ({
+  ...v05EdgeCase(id, { 'scripts/agent-preflight.sh': v05Preflight, ...files }, {}),
+  evidence,
+  expected: { 'v0.5': { controls: { 'ADRB-ENV-006': status } } },
+});
+
+const v05PreflightCommand = 'bash scripts/agent-preflight.sh';
+const v05AgentWorkflow = (steps: string): string =>
+  [
+    'name: Agent',
+    'on: [workflow_dispatch]',
+    'jobs:',
+    '  agent:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - uses: actions/checkout@v4',
+    ...steps
+      .trimEnd()
+      .split('\n')
+      .map((line) => `      ${line}`),
+    '',
+  ].join('\n');
+
+const v05HarnessEdgeCases: CalibrationCase[] = [
+  v05HarnessCase(
+    'project-directory-variable',
+    {
+      '.claude/settings.json': v05HookFile(
+        'UserPromptSubmit',
+        '"$CLAUDE_PROJECT_DIR"/scripts/agent-preflight.sh',
+      ),
+    },
+    'met',
+    [v05Session('UserPromptSubmit', '"$CLAUDE_PROJECT_DIR"/scripts/agent-preflight.sh')],
+  ),
+  v05HarnessCase(
+    'tool-hook-for-one-tool-only',
+    { '.claude/settings.json': v05HookFile('PreToolUse', v05PreflightCommand, 'Bash') },
+    'not_met',
+    [v05Session('PreToolUse', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'tool-hook-for-every-tool',
+    { '.codex/hooks.json': v05HookFile('PreToolUse', v05PreflightCommand) },
+    'met',
+    [v05Session('PreToolUse', v05PreflightCommand)],
+  ),
+  v05HarnessCase('inline-hooks-not-parsed', { '.codex/config.toml': '[hooks]\n' }, 'unknown'),
+  v05HarnessCase(
+    'expired-session-evidence',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand) },
+    'unknown',
+    [
+      {
+        ...v05Session('UserPromptSubmit', v05PreflightCommand),
+        expires_at: '2026-12-13T00:00:00Z',
+      },
+    ],
+  ),
+  v05HarnessCase(
+    'settings-not-trusted',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand) },
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand, { project_settings_trusted: false })],
+  ),
+  v05HarnessCase(
+    'ci-job-runs-preflight-first',
+    {
+      '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow(
+        `- run: ${v05PreflightCommand}\n- run: codex exec "Fix the failing test."`,
+      ),
+    },
+    'met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-preflight-allowed-to-fail',
+    {
+      '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow(
+        `- run: ${v05PreflightCommand}\n  continue-on-error: true\n- run: codex exec "Fix the failing test."`,
+      ),
+    },
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-agent-action-without-preflight',
+    {
+      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow('- uses: anthropics/claude-code-action@v1'),
+    },
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'preflight-in-unanalysed-language',
+    {
+      '.claude/settings.json': v05HookFile(
+        'UserPromptSubmit',
+        'python3 scripts/agent_preflight.py',
+      ),
+      'scripts/agent_preflight.py': 'import sys\nsys.exit(2)\n',
+    },
+    'unknown',
+    [v05Session('UserPromptSubmit', 'python3 scripts/agent_preflight.py')],
+  ),
+  v05HarnessCase(
+    'hook-script-not-tracked',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', 'bash scripts/missing.sh') },
+    'not_met',
+    [v05Session('UserPromptSubmit', 'bash scripts/missing.sh')],
   ),
 ];

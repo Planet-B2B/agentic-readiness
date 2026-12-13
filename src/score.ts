@@ -10,6 +10,7 @@ import type {
   Control,
   ControlResult,
   DimensionId,
+  HarnessSession,
   DimensionResult,
   Level,
   ProfileResult,
@@ -192,6 +193,7 @@ export async function assess(
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
         now,
+        harnessSessions(options.agentEvidence ?? null),
       ),
     ),
   );
@@ -338,6 +340,10 @@ function validateAttestations(
   }
 }
 
+function harnessSessions(evidence: AgentEvidenceFile | null): HarnessSession[] {
+  return evidence && 'sessions' in evidence ? evidence.sessions : [];
+}
+
 async function validateAgentEvidence(
   benchmark: Benchmark,
   catalog: Control[],
@@ -368,10 +374,12 @@ async function validateAgentEvidence(
 
   const controls = new Map(catalog.map((control) => [control.id, control]));
   if (
-    Object.keys(evidence.claims).length > 0 &&
+    (Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0) &&
     (evidence.collector.name.startsWith('TODO') || evidence.collector.version.startsWith('TODO'))
   ) {
-    throw new Error('Agent evidence with claims must identify the collector name and version');
+    throw new Error(
+      'Agent evidence with claims or sessions must identify the collector name and version',
+    );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {
     const control = controls.get(controlId);

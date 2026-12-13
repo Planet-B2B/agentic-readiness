@@ -202,6 +202,75 @@ const CiCommandSchema = z.object({
   max_files_per_pattern: z.number().int().positive().max(250).optional(),
 });
 
+const HarnessHookFileSchema = z
+  .object({
+    path: z.string().min(1),
+    format: z.literal('hooks-json'),
+  })
+  .strict();
+
+const HarnessUnsupportedHookFileSchema = z
+  .object({
+    path: z.string().min(1),
+    pattern: SourcePatternSchema,
+    reason: z.string().min(1),
+  })
+  .strict();
+
+const HarnessJsonDecisionSchema = z
+  .object({
+    field: z.string().regex(/^[A-Za-z]+$/),
+    value: z.string().regex(/^[a-z]+$/),
+  })
+  .strict();
+
+const HarnessBlockingEventSchema = z
+  .object({
+    event: z.string().regex(/^[A-Za-z]+$/),
+    before: z.enum(['every-prompt', 'every-tool-call']),
+    matcher_must_cover_all: z.boolean().default(false),
+    json_decisions: z.array(HarnessJsonDecisionSchema).default([]),
+  })
+  .strict();
+
+const HarnessLauncherSchema = z
+  .object({
+    executables: z.array(z.string().regex(/^[^\s/]+$/)).default([]),
+    arguments: z.array(z.string().min(1)).default([]),
+    actions: z.array(z.string().regex(/^[^@\s]+$/)).default([]),
+  })
+  .strict()
+  .refine(
+    ({ executables, actions }) => executables.length > 0 || actions.length > 0,
+    'A harness launcher must name executables or actions',
+  );
+
+export const HarnessSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    hook_files: z.array(HarnessHookFileSchema).min(1),
+    unsupported_hook_files: z.array(HarnessUnsupportedHookFileSchema).default([]),
+    project_dir_variables: z.array(z.string().regex(/^[A-Z_][A-Z0-9_]*$/)).default([]),
+    blocking_events: z.array(HarnessBlockingEventSchema).min(1),
+    blocking_exit_code: z.number().int().min(1).max(255),
+    exit_requires_stderr_reason: z.boolean(),
+    launchers: z.array(HarnessLauncherSchema).default([]),
+  })
+  .strict();
+export type Harness = z.infer<typeof HarnessSchema>;
+export type HarnessBlockingEvent = z.infer<typeof HarnessBlockingEventSchema>;
+
+const HarnessConfigSchema = z.object({
+  type: z.literal('harness_config'),
+  scope: z.literal('repository').default('repository'),
+  facet: z.literal('blocking-preflight'),
+  harnesses: z.array(HarnessSchema).default([]),
+  providers: z.array(CiProviderSchema).default([]),
+});
+
 const MaxBytesSchema = z.object({
   type: z.literal('max_bytes'),
   scope: z.literal('repository').default('repository'),
@@ -224,6 +293,7 @@ export const EvidenceCheckSchema = z.discriminatedUnion('type', [
   ContentTermsSchema,
   ContentGroupsSchema,
   CiCommandSchema,
+  HarnessConfigSchema,
   MaxBytesSchema,
   ManualSchema,
 ]);
@@ -273,6 +343,7 @@ const DetectorAdapterExtensionSchema = z
     ci_tools: z.array(CiToolSchema).min(1).optional(),
     ci_runtime_setups: z.array(CiRuntimeSetupSchema).min(1).optional(),
     ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
+    harnesses: z.array(HarnessSchema).min(1).optional(),
   })
   .strict()
   .superRefine((extension, context) => {
@@ -285,12 +356,13 @@ const DetectorAdapterExtensionSchema = z
       extension.ci_tools,
       extension.ci_runtime_setups,
       extension.ci_cache_guards,
+      extension.harnesses,
     ].filter(Boolean).length;
     if (extensionKinds !== 1) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, or ci_cache_guards',
+          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, or harnesses',
       });
     }
   });
@@ -511,7 +583,40 @@ export const AgentEvidenceFileV03Schema = modernAgentEvidenceFileSchema('0.3.0')
 
 export const AgentEvidenceFileV04Schema = modernAgentEvidenceFileSchema('0.4.0');
 
-export const AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema('0.5.0');
+/**
+ * What an assessed agent session actually ran with. Committed harness settings take effect only
+ * after a local trust step, so harness_config matches score only when an unexpired session record
+ * shows the settings were trusted and the hook ran. Permission rules are recorded for the harness
+ * side of authority checks.
+ */
+export const HarnessSessionSchema = z
+  .object({
+    harness: z
+      .string()
+      .regex(/^[a-z0-9-]+$/)
+      .optional(),
+    entry_path: z.string().min(1).default('interactive'),
+    collected_at: z.string().datetime(),
+    expires_at: z.string().datetime(),
+    project_settings_trusted: z.boolean(),
+    effective_hooks: z
+      .array(z.object({ event: z.string().min(1), command: z.string().min(1) }).strict())
+      .default([]),
+    effective_permission_rules: z
+      .object({
+        allow: z.array(z.string().min(1)).default([]),
+        ask: z.array(z.string().min(1)).default([]),
+        deny: z.array(z.string().min(1)).default([]),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type HarnessSession = z.infer<typeof HarnessSessionSchema>;
+
+export const AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema('0.5.0').extend({
+  sessions: z.array(HarnessSessionSchema).default([]),
+});
 
 export type AgentEvidenceClaim =
   z.infer<typeof AgentEvidenceClaimSchema> | z.infer<typeof AgentEvidenceClaimV03Schema>;
@@ -531,6 +636,10 @@ export interface EvidenceResult {
   status: CheckStatus;
   summary: string;
   references: string[];
+  /** Set when the match relies on committed agent-harness settings rather than a merge gate. */
+  enforcement?: 'harness-enforced';
+  /** Set when a met result depends on agent-collected session evidence. */
+  confirmed_by?: 'agent-collected';
 }
 
 export interface ControlResult {
