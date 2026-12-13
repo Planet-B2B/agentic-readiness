@@ -225,16 +225,29 @@ var PermissionHarnessSchema = z.object({
   contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   rule_files: z.array(PermissionRuleFileSchema).min(1)
 }).strict();
+var RunCapHarnessSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  contract_source: z.string().url(),
+  contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  launchers: z.array(HarnessLauncherSchema).min(1),
+  cap_arguments: z.array(z.string().regex(/^--?[a-z][a-z0-9-]*$/)).default([])
+}).strict();
 var AuthorityActionIdSchema = z.string().regex(/^[a-z]+(?:-[a-z]+)*$/);
 var HarnessConfigSchema = z.object({
   type: z.literal("harness_config"),
   scope: z.literal("repository").default("repository"),
-  facet: z.enum(["blocking-preflight", "permission-rules"]),
+  facet: z.enum(["blocking-preflight", "permission-rules", "run-caps"]),
   harnesses: z.array(HarnessSchema).default([]),
   providers: z.array(CiProviderSchema).default([]),
   permission_harnesses: z.array(PermissionHarnessSchema).default([]),
   /** Canonical commands that perform each authority action, from platform adapters. */
-  action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).default({})
+  action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).default({}),
+  run_cap_harnesses: z.array(RunCapHarnessSchema).default([]),
+  /** Words that show a step counts review or repair rounds. */
+  round_terms: z.array(z.string().min(1)).default([]),
+  /** Words that show a step names the decision taken at a cap or budget. */
+  decision_terms: z.array(z.string().min(1)).default([])
 });
 var AuthorityMatrixSchema = z.object({
   type: z.literal("authority_matrix"),
@@ -305,6 +318,7 @@ var DetectorAdapterExtensionSchema = z.object({
   ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
   harnesses: z.array(HarnessSchema).min(1).optional(),
   permission_harnesses: z.array(PermissionHarnessSchema).min(1).optional(),
+  run_cap_harnesses: z.array(RunCapHarnessSchema).min(1).optional(),
   action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).refine((commands) => Object.keys(commands).length > 0, "Declare at least one action").optional()
 }).strict().superRefine((extension, context) => {
   const extensionKinds = [
@@ -318,12 +332,13 @@ var DetectorAdapterExtensionSchema = z.object({
     extension.ci_cache_guards,
     extension.harnesses,
     extension.permission_harnesses,
+    extension.run_cap_harnesses,
     extension.action_commands
   ].filter(Boolean).length;
   if (extensionKinds !== 1) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, or action_commands"
+      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, or action_commands"
     });
   }
 });
@@ -721,6 +736,18 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
         extension.permission_harnesses
       );
     }
+    if (extension.run_cap_harnesses) {
+      if (check.type !== "harness_config") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add run-cap harnesses to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.run_cap_harnesses = mergeHarnesses(
+        adapter.id,
+        check.run_cap_harnesses,
+        extension.run_cap_harnesses
+      );
+    }
     if (extension.action_commands) {
       if (check.type !== "harness_config") {
         throw new Error(
@@ -873,6 +900,7 @@ function validateHarnessConfig(benchmark, controlId, check) {
   if (check.facet === "blocking-preflight" && check.harnesses.length === 0) {
     throw new Error(`${controlId} defines a harness_config collector without a harness adapter`);
   }
+  if (check.facet === "run-caps") validateRunCaps(controlId, check);
   if (check.facet === "permission-rules") {
     if (check.permission_harnesses.length === 0) {
       throw new Error(
@@ -886,6 +914,18 @@ function validateHarnessConfig(benchmark, controlId, check) {
         `${controlId} maps commands for an undefined authority action: ${unknownAction}`
       );
     }
+  }
+}
+function validateRunCaps(controlId, check) {
+  if (check.run_cap_harnesses.length === 0 || check.providers.length === 0) {
+    throw new Error(
+      `${controlId} defines a harness run-caps collector without harness and CI provider adapters`
+    );
+  }
+  if (check.round_terms.length === 0 || check.decision_terms.length === 0) {
+    throw new Error(
+      `${controlId} defines a harness run-caps collector without round and decision terms`
+    );
   }
 }
 function validateAuthorityMatrix(benchmark, control) {
@@ -1924,7 +1964,7 @@ function asRecord(value) {
 import { lstat, readFile as readFile2, realpath as realpath2, stat } from "fs/promises";
 import { basename, resolve as resolve3, sep as sep2 } from "path";
 import fg2 from "fast-glob";
-import { parse as parse3 } from "yaml";
+import { parse as parse4 } from "yaml";
 import { z as z2 } from "zod";
 
 // src/harness.ts
@@ -2154,7 +2194,7 @@ function entryPathGaps(providers, harnesses, preflightScripts) {
         const result2 = githubEntryPathGaps(file, harnesses, preflightScripts);
         gaps.push(...result2.gaps);
         if (result2.problem) problems.push(result2.problem);
-      } else if (file.text.split(/\r?\n/).some((line) => launchedHarness(line, harnesses))) {
+      } else if (file.text.split(/\r?\n/).some((line) => launchMatch(line, harnesses))) {
         problems.push(
           `${file.path} starts an agent through a CI provider this check does not parse`
         );
@@ -2196,32 +2236,36 @@ function githubJobGaps(location, jobValue, harnesses, preflightScripts) {
   return gaps;
 }
 function githubStepLaunch(step, harnesses) {
-  if (typeof step.uses === "string") {
-    const identity = step.uses.split("@")[0]?.toLowerCase() ?? "";
-    const harness = harnesses.find(
-      ({ launchers }) => launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity))
-    );
-    if (harness) return harness;
-  }
+  const action = actionLaunch(step, harnesses);
+  if (action) return action;
   if (typeof step.run !== "string") return null;
   for (const line of step.run.split(/\r?\n/)) {
-    const harness = launchedHarness(line, harnesses);
-    if (harness) return harness;
+    const match = launchMatch(line, harnesses);
+    if (match) return match.harness;
   }
   return null;
 }
-function launchedHarness(line, harnesses) {
-  const tokens = line.trim().split(/\s+/).map((token) => token.replace(/^['"]|['"]$/g, ""));
+function actionLaunch(step, harnesses) {
+  if (typeof step.uses !== "string") return null;
+  const identity = step.uses.split("@")[0]?.toLowerCase() ?? "";
   return harnesses.find(
-    ({ launchers }) => launchers.some(
-      ({ executables, arguments: launchArguments }) => tokens.some((token, index) => {
+    ({ launchers }) => launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity))
+  ) ?? null;
+}
+function launchMatch(line, harnesses) {
+  const tokens = line.trim().split(/\s+/).map((token) => token.replace(/^['"]|['"]$/g, ""));
+  for (const harness of harnesses) {
+    for (const { executables, arguments: launchArguments } of harness.launchers) {
+      const index = tokens.findIndex((token, position) => {
         const executable = token.split("/").pop() ?? token;
         if (!executables.includes(executable)) return false;
         if (launchArguments.length === 0) return true;
-        return tokens.slice(index + 1).some((argument) => launchArguments.includes(argument));
-      })
-    )
-  ) ?? null;
+        return tokens.slice(position + 1).some((argument) => launchArguments.includes(argument));
+      });
+      if (index >= 0) return { harness, tokens, index };
+    }
+  }
+  return null;
 }
 function githubStepRunsPreflight(step, harnesses, preflightScripts) {
   if (typeof step.run !== "string" || step.if !== void 0) return false;
@@ -2374,6 +2418,388 @@ function withNotes2(lead, notes) {
 }
 function asRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+// src/runcaps.ts
+import { parse as parse3 } from "yaml";
+var loopEvents = /* @__PURE__ */ new Set([
+  "check_run",
+  "check_suite",
+  "issue_comment",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "workflow_run"
+]);
+var conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
+var nonZeroExit = /\bexit\s*\(?\s*[1-9]/u;
+var durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
+var scriptToken = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)?([\w.-]+(?:\/[\w.-]+)*\.(?:sh|bash|mjs|cjs|js|mts|ts|py))$/u;
+function runCapScriptPaths(providers, harnesses) {
+  const paths = /* @__PURE__ */ new Set();
+  for (const workflow of githubWorkflows(providers).workflows) {
+    for (const [, job] of workflow.jobs) {
+      const steps = jobSteps(job);
+      if (!steps.some((step) => stepLaunch(step, harnesses))) continue;
+      for (const step of [...steps, ...neededSteps(workflow, job)]) {
+        stepScripts(step).forEach((path) => paths.add(path));
+      }
+    }
+  }
+  return [...paths];
+}
+function evaluateRunCaps(input) {
+  const parsed = githubWorkflows(input.providers);
+  const findings = {
+    met: [],
+    gaps: [],
+    problems: [...parsed.problems, ...unparsedProviderLaunches(input)],
+    references: /* @__PURE__ */ new Set(),
+    unserialised: []
+  };
+  const triggers = effectiveTriggers(parsed.workflows);
+  let launches = 0;
+  for (const workflow of parsed.workflows) {
+    const resolved = triggers.get(workflow.path) ?? { events: /* @__PURE__ */ new Set(), unresolved: true };
+    for (const [jobId, job] of workflow.jobs) {
+      const steps = jobSteps(job);
+      const jobLaunches = steps.flatMap((step, index) => {
+        const harness = stepLaunch(step, input.harnesses);
+        return harness ? [{ harness, label: stepLabel(step, index), index, step }] : [];
+      });
+      if (jobLaunches.length === 0) continue;
+      launches += jobLaunches.length;
+      findings.references.add(workflow.path);
+      if (resolved.unresolved) {
+        findings.problems.push(
+          `${workflow.path} is a reusable workflow that starts an agent, and no tracked workflow calls it, so the events that start it are unknown`
+        );
+        continue;
+      }
+      const context = {
+        workflow,
+        jobId,
+        job,
+        steps,
+        loop: [...resolved.events].filter((event) => loopEvents.has(event)).sort((left, right) => left.localeCompare(right))
+      };
+      for (const launch of jobLaunches) judgeLaunch(context, launch, input, findings);
+    }
+  }
+  return runCapOutcome(launches, findings);
+}
+function runCapOutcome(launches, findings) {
+  const references2 = [...findings.references];
+  if (launches === 0 && findings.problems.length > 0) {
+    return {
+      status: "unknown",
+      summary: withNotes2(
+        "No agent harness launch was found in the CI configuration this check could read",
+        findings.problems
+      ),
+      references: references2
+    };
+  }
+  if (launches === 0) {
+    return {
+      status: "not_met",
+      summary: "No tracked CI workflow starts an agent harness, so the repository shows no run caps; platform evidence can show caps on agent runs started elsewhere",
+      references: references2
+    };
+  }
+  if (findings.gaps.length > 0 || findings.problems.length > 0) {
+    return {
+      status: findings.gaps.length > 0 ? "not_met" : "unknown",
+      summary: withNotes2("Not every CI agent run is capped, decided at its cap and round-gated", [
+        ...findings.gaps,
+        ...findings.problems
+      ]),
+      references: references2,
+      enforcement: "harness-enforced"
+    };
+  }
+  const caveat = findings.unserialised.length > 0 ? `. Runs are not serialised per pull request in ${findings.unserialised.join(", ")}, so two rounds can read the same count` : "";
+  return {
+    status: "met",
+    summary: `${withNotes2("Every CI agent run is capped and ends in a named decision", findings.met)}${caveat}`,
+    references: references2,
+    enforcement: "harness-enforced"
+  };
+}
+function judgeLaunch(context, launch, input, findings) {
+  const where = `${context.workflow.path} job ${context.jobId}, ${launch.label}`;
+  const caps = runCaps(context.job, launch);
+  if (caps.expression) {
+    findings.problems.push(
+      `${where} sets timeout-minutes from an expression this check does not evaluate`
+    );
+  }
+  if (caps.found.length === 0 && !caps.expression) {
+    findings.gaps.push(`${where} starts ${launch.harness.name} with no turn, time or spend cap`);
+  }
+  const decision = decisionAtCap(context, launch.index, input.decisionTerms);
+  if (!decision) {
+    findings.gaps.push(
+      `${where} has no later step that runs when the agent fails or is cancelled and names a decision`
+    );
+  }
+  const gate = context.loop.length > 0 ? judgeRoundGate(context, launch, input, findings) : null;
+  if (caps.found.length > 0 && decision && (context.loop.length === 0 || gate)) {
+    const rounds = gate ? `, rounds gated by ${gate}` : "";
+    findings.met.push(
+      `${where} caps ${launch.harness.name} by ${caps.found.join(" and ")}${rounds}, and ${decision} names the decision at the cap`
+    );
+  }
+}
+function judgeRoundGate(context, launch, input, findings) {
+  const found = roundGate(context, launch, input);
+  if (!found) {
+    findings.gaps.push(
+      `${context.workflow.path} job ${context.jobId}, ${launch.label} runs on ${context.loop.join(", ")} without first reading a round count that stops it at a budget with a named decision`
+    );
+    return null;
+  }
+  for (const path of stepScripts(found.step)) {
+    if (input.scripts.has(path)) findings.references.add(path);
+  }
+  if (!context.workflow.serialised && !("concurrency" in context.job)) {
+    findings.unserialised.push(context.workflow.path);
+  }
+  return found.label;
+}
+function runCaps(job, launch) {
+  const found = [];
+  let expression = false;
+  for (const [owner, value] of [
+    ["job", job["timeout-minutes"]],
+    ["step", launch.step["timeout-minutes"]]
+  ]) {
+    if (typeof value === "number" && value > 0) found.push(`${owner} timeout-minutes ${value}`);
+    if (typeof value === "string" && value.includes("${{")) expression = true;
+  }
+  found.push(...commandCaps(launch));
+  return { found, expression };
+}
+function commandCaps(launch) {
+  const caps = [];
+  const capArguments = launch.harness.cap_arguments;
+  if (actionLaunch(launch.step, [launch.harness])) {
+    const inputs = asRecord2(launch.step.with) ?? {};
+    for (const value of Object.values(inputs)) {
+      if (typeof value !== "string") continue;
+      caps.push(...argumentCaps(value.trim().split(/\s+/u), 0, capArguments));
+    }
+    return [...new Set(caps)];
+  }
+  if (typeof launch.step.run !== "string") return caps;
+  for (const line of joinedLines(launch.step.run)) {
+    const match = launchMatch(line, [launch.harness]);
+    if (!match) continue;
+    const wrapper = match.tokens.slice(0, match.index).findIndex((token) => (token.split("/").pop() ?? token) === "timeout");
+    if (wrapper >= 0 && match.tokens.slice(wrapper + 1, match.index).some((token) => durationToken.test(token))) {
+      caps.push("a timeout wrapper");
+    }
+    caps.push(...argumentCaps(match.tokens, match.index + 1, capArguments));
+  }
+  return [...new Set(caps)];
+}
+function argumentCaps(tokens, from, capArguments) {
+  const caps = [];
+  tokens.slice(from).forEach((token, offset) => {
+    for (const argument of capArguments) {
+      const next = tokens[from + offset + 1];
+      if (token.startsWith(`${argument}=`) && token.length > argument.length + 1) {
+        caps.push(token.replace("=", " "));
+      } else if (token === argument && next !== void 0 && !next.startsWith("-")) {
+        caps.push(`${argument} ${next}`);
+      }
+    }
+  });
+  return caps;
+}
+function decisionAtCap(context, launchIndex, terms) {
+  const step = context.steps.slice(launchIndex + 1).find((candidate) => runsOnFailure(candidate.if) && mentions(stepText(candidate), terms));
+  if (step) return stepLabel(step, context.steps.indexOf(step));
+  for (const [jobId, job] of context.workflow.jobs) {
+    if (!jobNeeds(job).includes(context.jobId) || !runsOnFailure(job.if)) continue;
+    if (jobSteps(job).some((candidate) => mentions(stepText(candidate), terms))) {
+      return `job ${jobId}`;
+    }
+  }
+  return null;
+}
+function runsOnFailure(condition) {
+  return typeof condition === "string" && conditionalRun.test(condition);
+}
+function roundGate(context, launch, input) {
+  const launchCondition = typeof launch.step.if === "string" ? launch.step.if : "";
+  const sameJob = context.steps.slice(0, launch.index).find(
+    (step) => isRoundGate(step, input) && stopsLaunch(
+      step,
+      launchCondition,
+      typeof step.id === "string" ? `steps.${step.id}.` : null,
+      input
+    )
+  );
+  if (sameJob) return { label: stepLabel(sameJob, context.steps.indexOf(sameJob)), step: sameJob };
+  const jobCondition = typeof context.job.if === "string" ? context.job.if : "";
+  for (const needed of jobNeeds(context.job)) {
+    const gate = jobSteps(context.workflow.jobs.get(needed) ?? {}).find(
+      (step) => isRoundGate(step, input)
+    );
+    if (gate && stopsLaunch(gate, jobCondition, `needs.${needed}.`, input)) {
+      return { label: `job ${needed}`, step: gate };
+    }
+  }
+  return null;
+}
+function isRoundGate(step, input) {
+  if (step.if !== void 0) return false;
+  const continueOnError = step["continue-on-error"];
+  if (continueOnError !== void 0 && continueOnError !== false) return false;
+  const text = gateText(step, input.scripts);
+  return mentions(text, input.roundTerms) && mentions(text, input.decisionTerms);
+}
+function stopsLaunch(gate, condition, reference, input) {
+  if (reference !== null && condition.includes(reference)) return true;
+  return exitsNonZero(gate, input.scripts) && !conditionalRun.test(condition);
+}
+function exitsNonZero(step, scripts) {
+  return nonZeroExit.test(gateText(step, scripts));
+}
+function gateText(step, scripts) {
+  const own = stepText(step);
+  const called = stepScripts(step).flatMap((path) => {
+    const text = scripts.get(path);
+    return text === void 0 ? [] : [text];
+  });
+  return [own, ...called].join("\n");
+}
+function stepText(step) {
+  const inputs = Object.values(asRecord2(step.with) ?? {}).filter(
+    (value) => typeof value === "string"
+  );
+  return [typeof step.run === "string" ? step.run : "", ...inputs].join("\n");
+}
+function stepScripts(step) {
+  if (typeof step.run !== "string") return [];
+  const paths = step.run.split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/g, "")).flatMap((token) => {
+    const match = scriptToken.exec(token);
+    const path = match?.[1];
+    return path && !path.split("/").includes("..") ? [path] : [];
+  });
+  return [...new Set(paths)];
+}
+function mentions(text, terms) {
+  return terms.some((term) => termExpression(term).test(text));
+}
+function termExpression(term) {
+  const parts = term.trim().split(/\s+/u).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`\\b${parts.join("[\\s_-]+")}\\b`, "iu");
+}
+function stepLaunch(step, harnesses) {
+  const action = actionLaunch(step, harnesses);
+  if (action) return action;
+  if (typeof step.run !== "string") return null;
+  for (const line of joinedLines(step.run)) {
+    const match = launchMatch(line, harnesses);
+    if (match) return match.harness;
+  }
+  return null;
+}
+function joinedLines(run) {
+  return run.replace(/\\\r?\n/gu, " ").split(/\r?\n/u);
+}
+function stepLabel(step, index) {
+  return typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
+}
+function jobSteps(job) {
+  if (!Array.isArray(job.steps)) return [];
+  return job.steps.flatMap((step) => {
+    const record2 = asRecord2(step);
+    return record2 ? [record2] : [];
+  });
+}
+function jobNeeds(job) {
+  if (typeof job.needs === "string") return [job.needs];
+  if (Array.isArray(job.needs)) {
+    return job.needs.filter((need) => typeof need === "string");
+  }
+  return [];
+}
+function neededSteps(workflow, job) {
+  return jobNeeds(job).flatMap((needed) => {
+    const neededJob = workflow.jobs.get(needed);
+    return neededJob ? jobSteps(neededJob) : [];
+  });
+}
+function githubWorkflows(providers) {
+  const workflows = [];
+  const problems = [];
+  for (const file of providers.find(({ id }) => id === "github-actions")?.files ?? []) {
+    const parsed = parseWorkflow(file);
+    if ("problem" in parsed) problems.push(parsed.problem);
+    else workflows.push(parsed.workflow);
+  }
+  return { workflows, problems };
+}
+function parseWorkflow(file) {
+  let document;
+  try {
+    document = parse3(file.text, { maxAliasCount: 50 });
+  } catch {
+    return { problem: `${file.path} is not valid YAML` };
+  }
+  const root = asRecord2(document) ?? {};
+  const jobs = /* @__PURE__ */ new Map();
+  for (const [jobId, job] of Object.entries(asRecord2(root.jobs) ?? {})) {
+    const record2 = asRecord2(job);
+    if (record2) jobs.set(jobId, record2);
+  }
+  return {
+    workflow: {
+      path: file.path,
+      triggers: workflowTriggers(root.on),
+      jobs,
+      serialised: root.concurrency !== void 0
+    }
+  };
+}
+function workflowTriggers(value) {
+  if (typeof value === "string") return /* @__PURE__ */ new Set([value]);
+  if (Array.isArray(value)) {
+    return new Set(value.filter((event) => typeof event === "string"));
+  }
+  return new Set(Object.keys(asRecord2(value) ?? {}));
+}
+function effectiveTriggers(workflows) {
+  const resolved = /* @__PURE__ */ new Map();
+  const resolve5 = (workflow, visiting) => {
+    const known = resolved.get(workflow.path);
+    if (known) return known;
+    const events = new Set([...workflow.triggers].filter((event) => event !== "workflow_call"));
+    let unresolved = false;
+    if (workflow.triggers.has("workflow_call")) {
+      const callers = workflows.filter(
+        (caller) => caller.path !== workflow.path && !visiting.has(caller.path) && [...caller.jobs.values()].some(
+          ({ uses }) => typeof uses === "string" && uses.replace(/^\.\//u, "").split("@")[0] === workflow.path
+        )
+      );
+      if (callers.length === 0 && events.size === 0) unresolved = true;
+      for (const caller of callers) {
+        const inherited = resolve5(caller, /* @__PURE__ */ new Set([...visiting, workflow.path]));
+        inherited.events.forEach((event) => events.add(event));
+        unresolved ||= inherited.unresolved;
+      }
+    }
+    const entry = { events, unresolved };
+    resolved.set(workflow.path, entry);
+    return entry;
+  };
+  workflows.forEach((workflow) => resolve5(workflow, /* @__PURE__ */ new Set([workflow.path])));
+  return resolved;
+}
+function unparsedProviderLaunches(input) {
+  return input.providers.filter(({ id }) => id !== "github-actions").flatMap(({ files }) => files).filter(({ text }) => joinedLines(text).some((line) => launchMatch(line, input.harnesses))).map(({ path }) => `${path} starts an agent through a CI provider this check does not parse`);
 }
 
 // src/evidence.ts
@@ -3132,7 +3558,7 @@ async function declaredControlScripts(context, check, controlId) {
 function fileControlBindings(path, text, controlId) {
   let parsed;
   try {
-    parsed = ControlBindingFileSchema.parse(parse3(text, { maxAliasCount: 50 }) ?? {});
+    parsed = ControlBindingFileSchema.parse(parse4(text, { maxAliasCount: 50 }) ?? {});
   } catch {
     return { scripts: [], rejected: [`${path} is not a valid control-binding file`] };
   }
@@ -3373,7 +3799,7 @@ function normalizeCommandPath(value) {
 }
 function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGithubCiOptions) {
   try {
-    const document = asRecord3(parse3(text, { maxAliasCount: 50 }));
+    const document = asRecord3(parse4(text, { maxAliasCount: 50 }));
     if (!document) return [];
     if (provider === "github-actions") {
       return githubIntegrationInvocations(document, sink, githubOptions);
@@ -4816,6 +5242,26 @@ async function evaluateHarnessConfig(context, check, supplement) {
     void 0,
     true
   );
+  const providers = await Promise.all(
+    check.providers.map(async ({ id, files }) => ({
+      id,
+      files: await readSearchableFiles(context, files, void 0, true)
+    }))
+  );
+  if (check.facet === "run-caps") {
+    const scriptPaths2 = runCapScriptPaths(providers, check.run_cap_harnesses);
+    const outcome2 = evaluateRunCaps({
+      harnesses: check.run_cap_harnesses,
+      providers,
+      scripts: new Map((await read(scriptPaths2)).map(({ path, text }) => [path, text])),
+      roundTerms: check.round_terms,
+      decisionTerms: check.decision_terms
+    });
+    return {
+      ...result("harness_config", check.scope, outcome2.status, outcome2.summary, outcome2.references),
+      ...outcome2.enforcement ? { enforcement: outcome2.enforcement } : {}
+    };
+  }
   const hookFiles = await read(
     check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path))
   );
@@ -4828,12 +5274,6 @@ async function evaluateHarnessConfig(context, check, supplement) {
   });
   const scripts = new Map(
     (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text])
-  );
-  const providers = await Promise.all(
-    check.providers.map(async ({ id, files }) => ({
-      id,
-      files: await readSearchableFiles(context, files, void 0, true)
-    }))
   );
   const outcome = evaluateHarnessPreflight({
     harnesses: check.harnesses,

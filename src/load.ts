@@ -21,6 +21,7 @@ import {
   type AgentEvidenceFile,
   type Harness,
   type PermissionHarness,
+  type RunCapHarness,
   type AttestationFile,
   type Benchmark,
   type Control,
@@ -247,6 +248,18 @@ function applyDetectorAdapter(
         extension.permission_harnesses,
       );
     }
+    if (extension.run_cap_harnesses) {
+      if (check.type !== 'harness_config') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add run-cap harnesses to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.run_cap_harnesses = mergeHarnesses(
+        adapter.id,
+        check.run_cap_harnesses,
+        extension.run_cap_harnesses,
+      );
+    }
     if (extension.action_commands) {
       if (check.type !== 'harness_config') {
         throw new Error(
@@ -262,7 +275,7 @@ function applyDetectorAdapter(
   }
 }
 
-function mergeHarnesses<Entry extends Harness | PermissionHarness>(
+function mergeHarnesses<Entry extends Harness | PermissionHarness | RunCapHarness>(
   adapterId: string,
   current: Entry[],
   added: Entry[],
@@ -451,6 +464,7 @@ function validateHarnessConfig(
   if (check.facet === 'blocking-preflight' && check.harnesses.length === 0) {
     throw new Error(`${controlId} defines a harness_config collector without a harness adapter`);
   }
+  if (check.facet === 'run-caps') validateRunCaps(controlId, check);
   if (check.facet === 'permission-rules') {
     if (check.permission_harnesses.length === 0) {
       throw new Error(
@@ -464,6 +478,22 @@ function validateHarnessConfig(
         `${controlId} maps commands for an undefined authority action: ${unknownAction}`,
       );
     }
+  }
+}
+
+function validateRunCaps(
+  controlId: string,
+  check: Extract<Control['evidence'][number], { type: 'harness_config' }>,
+): void {
+  if (check.run_cap_harnesses.length === 0 || check.providers.length === 0) {
+    throw new Error(
+      `${controlId} defines a harness run-caps collector without harness and CI provider adapters`,
+    );
+  }
+  if (check.round_terms.length === 0 || check.decision_terms.length === 0) {
+    throw new Error(
+      `${controlId} defines a harness run-caps collector without round and decision terms`,
+    );
   }
 }
 

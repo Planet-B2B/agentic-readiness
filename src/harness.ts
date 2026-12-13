@@ -340,7 +340,7 @@ export function entryPathGaps(
         const result = githubEntryPathGaps(file, harnesses, preflightScripts);
         gaps.push(...result.gaps);
         if (result.problem) problems.push(result.problem);
-      } else if (file.text.split(/\r?\n/).some((line) => launchedHarness(line, harnesses))) {
+      } else if (file.text.split(/\r?\n/).some((line) => launchMatch(line, harnesses))) {
         problems.push(
           `${file.path} starts an agent through a CI provider this check does not parse`,
         );
@@ -396,39 +396,67 @@ function githubJobGaps(
   return gaps;
 }
 
-function githubStepLaunch(step: Record<string, unknown>, harnesses: Harness[]): Harness | null {
-  if (typeof step.uses === 'string') {
-    const identity = step.uses.split('@')[0]?.toLowerCase() ?? '';
-    const harness = harnesses.find(({ launchers }) =>
-      launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity)),
-    );
-    if (harness) return harness;
-  }
+/** Anything a CI step can start: a harness adapter entry with its launchers. */
+export interface Launchable {
+  name: string;
+  launchers: Harness['launchers'];
+}
+
+/** A command line that starts a harness, with the line's tokens and the executable's position. */
+export interface LaunchMatch<Entry extends Launchable> {
+  harness: Entry;
+  tokens: string[];
+  index: number;
+}
+
+export function githubStepLaunch<Entry extends Launchable>(
+  step: Record<string, unknown>,
+  harnesses: Entry[],
+): Entry | null {
+  const action = actionLaunch(step, harnesses);
+  if (action) return action;
   if (typeof step.run !== 'string') return null;
   for (const line of step.run.split(/\r?\n/)) {
-    const harness = launchedHarness(line, harnesses);
-    if (harness) return harness;
+    const match = launchMatch(line, harnesses);
+    if (match) return match.harness;
   }
   return null;
 }
 
-function launchedHarness(line: string, harnesses: Harness[]): Harness | null {
+/** The harness a step's `uses` action starts, if an adapter names that action. */
+export function actionLaunch<Entry extends Launchable>(
+  step: Record<string, unknown>,
+  harnesses: Entry[],
+): Entry | null {
+  if (typeof step.uses !== 'string') return null;
+  const identity = step.uses.split('@')[0]?.toLowerCase() ?? '';
+  return (
+    harnesses.find(({ launchers }) =>
+      launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity)),
+    ) ?? null
+  );
+}
+
+export function launchMatch<Entry extends Launchable>(
+  line: string,
+  harnesses: Entry[],
+): LaunchMatch<Entry> | null {
   const tokens = line
     .trim()
     .split(/\s+/)
     .map((token) => token.replace(/^['"]|['"]$/g, ''));
-  return (
-    harnesses.find(({ launchers }) =>
-      launchers.some(({ executables, arguments: launchArguments }) =>
-        tokens.some((token, index) => {
-          const executable = token.split('/').pop() ?? token;
-          if (!executables.includes(executable)) return false;
-          if (launchArguments.length === 0) return true;
-          return tokens.slice(index + 1).some((argument) => launchArguments.includes(argument));
-        }),
-      ),
-    ) ?? null
-  );
+  for (const harness of harnesses) {
+    for (const { executables, arguments: launchArguments } of harness.launchers) {
+      const index = tokens.findIndex((token, position) => {
+        const executable = token.split('/').pop() ?? token;
+        if (!executables.includes(executable)) return false;
+        if (launchArguments.length === 0) return true;
+        return tokens.slice(position + 1).some((argument) => launchArguments.includes(argument));
+      });
+      if (index >= 0) return { harness, tokens, index };
+    }
+  }
+  return null;
 }
 
 function githubStepRunsPreflight(
@@ -608,14 +636,14 @@ function describeWired(wired: WiredPreflight[]): string {
   return shown.join('; ');
 }
 
-function withNotes(lead: string, notes: string[]): string {
+export function withNotes(lead: string, notes: string[]): string {
   if (notes.length === 0) return lead;
   const shown = notes.slice(0, noteLimit);
   const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : '';
   return `${lead}: ${shown.join('; ')}${more}`;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
+export function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;

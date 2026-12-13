@@ -286,17 +286,39 @@ export const PermissionHarnessSchema = z
   .strict();
 export type PermissionHarness = z.infer<typeof PermissionHarnessSchema>;
 
+/**
+ * A harness that CI or a scheduler can start without a person watching. Adapters declare how a CI
+ * step starts it and which command-line arguments cap a run's turns or spend; a time cap comes from
+ * the CI job or a `timeout` wrapper instead.
+ */
+export const RunCapHarnessSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    launchers: z.array(HarnessLauncherSchema).min(1),
+    cap_arguments: z.array(z.string().regex(/^--?[a-z][a-z0-9-]*$/)).default([]),
+  })
+  .strict();
+export type RunCapHarness = z.infer<typeof RunCapHarnessSchema>;
+
 export const AuthorityActionIdSchema = z.string().regex(/^[a-z]+(?:-[a-z]+)*$/);
 
 const HarnessConfigSchema = z.object({
   type: z.literal('harness_config'),
   scope: z.literal('repository').default('repository'),
-  facet: z.enum(['blocking-preflight', 'permission-rules']),
+  facet: z.enum(['blocking-preflight', 'permission-rules', 'run-caps']),
   harnesses: z.array(HarnessSchema).default([]),
   providers: z.array(CiProviderSchema).default([]),
   permission_harnesses: z.array(PermissionHarnessSchema).default([]),
   /** Canonical commands that perform each authority action, from platform adapters. */
   action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).default({}),
+  run_cap_harnesses: z.array(RunCapHarnessSchema).default([]),
+  /** Words that show a step counts review or repair rounds. */
+  round_terms: z.array(z.string().min(1)).default([]),
+  /** Words that show a step names the decision taken at a cap or budget. */
+  decision_terms: z.array(z.string().min(1)).default([]),
 });
 
 /**
@@ -385,6 +407,7 @@ const DetectorAdapterExtensionSchema = z
     ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
     harnesses: z.array(HarnessSchema).min(1).optional(),
     permission_harnesses: z.array(PermissionHarnessSchema).min(1).optional(),
+    run_cap_harnesses: z.array(RunCapHarnessSchema).min(1).optional(),
     action_commands: z
       .record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1))
       .refine((commands) => Object.keys(commands).length > 0, 'Declare at least one action')
@@ -403,13 +426,14 @@ const DetectorAdapterExtensionSchema = z
       extension.ci_cache_guards,
       extension.harnesses,
       extension.permission_harnesses,
+      extension.run_cap_harnesses,
       extension.action_commands,
     ].filter(Boolean).length;
     if (extensionKinds !== 1) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, or action_commands',
+          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, or action_commands',
       });
     }
   });

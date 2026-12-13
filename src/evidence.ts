@@ -6,6 +6,7 @@ import { z } from 'zod';
 
 import { evaluateAuthority, type AuthorityInput, type PermissionRuleFile } from './authority.js';
 import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
+import { evaluateRunCaps, runCapScriptPaths } from './runcaps.js';
 import { generatedEvidenceIgnores, type RepositoryContext } from './repository.js';
 import type {
   AgentEvidenceClaim,
@@ -3431,6 +3432,26 @@ async function evaluateHarnessConfig(
           undefined,
           true,
         );
+  const providers = await Promise.all(
+    check.providers.map(async ({ id, files }) => ({
+      id,
+      files: await readSearchableFiles(context, files, undefined, true),
+    })),
+  );
+  if (check.facet === 'run-caps') {
+    const scriptPaths = runCapScriptPaths(providers, check.run_cap_harnesses);
+    const outcome = evaluateRunCaps({
+      harnesses: check.run_cap_harnesses,
+      providers,
+      scripts: new Map((await read(scriptPaths)).map(({ path, text }) => [path, text])),
+      roundTerms: check.round_terms,
+      decisionTerms: check.decision_terms,
+    });
+    return {
+      ...result('harness_config', check.scope, outcome.status, outcome.summary, outcome.references),
+      ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
+    };
+  }
   const hookFiles = await read(
     check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path)),
   );
@@ -3443,12 +3464,6 @@ async function evaluateHarnessConfig(
   });
   const scripts = new Map(
     (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text]),
-  );
-  const providers = await Promise.all(
-    check.providers.map(async ({ id, files }) => ({
-      id,
-      files: await readSearchableFiles(context, files, undefined, true),
-    })),
   );
   const outcome = evaluateHarnessPreflight({
     harnesses: check.harnesses,

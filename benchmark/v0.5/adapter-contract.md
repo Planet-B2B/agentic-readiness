@@ -37,8 +37,8 @@ These additions exist only in v0.5 and later catalogs; the loader rejects them i
 ### Harness configuration evidence in v0.5
 
 `harness_config` is a v0.5 evidence type; the loader rejects it in v0.1 to v0.4. It reads tracked
-agent-harness settings structurally and executes nothing. Its first facet, `blocking-preflight`,
-serves `ADRB-ENV-006`. A `harnesses` extension declares, for one harness:
+agent-harness settings and CI workflows structurally and executes nothing. Its first facet,
+`blocking-preflight`, serves `ADRB-ENV-006`. A `harnesses` extension declares, for one harness:
 
 - `hook_files`: tracked settings files in the `hooks-json` shape (event, matcher groups, handlers
   of `type: command`). Invalid JSON or an unexpected shape fails closed and is reported.
@@ -98,6 +98,41 @@ unexpired, trusted `sessions` record for the same harness (or with no harness na
 its effective rules of the same decision; only then does it decide an action, and the result is
 labelled `harness-enforced`. A harness rule covers the command forms it names, not the platform
 permission behind it, which is why the platform side of the matrix is required.
+
+### Run caps on unattended agent runs in v0.5
+
+The `run-caps` facet of `harness_config` serves `ADRB-RES-005`. The control supplies two portable
+term lists, `round_terms` and `decision_terms`; two extension kinds supply the rest:
+
+- `run_cap_harnesses`: for one harness, the `launchers` that start a non-interactive run (as for
+  `blocking-preflight`) and the `cap_arguments` that cap a run's turns or spend, with
+  `contract_source` and `contract_reviewed`. A cap argument counts on the launch command line, after
+  the executable and with a value, or in any string input of a launching action.
+- `ci_providers`: the CI files searched for agent runs. Only GitHub Actions workflows are parsed; an
+  agent launcher in another provider's file fails closed as `unknown`.
+
+Each step that starts an agent through a launcher needs three things:
+
+1. A cap: a numeric `timeout-minutes` on the job or the step, a `timeout <duration>` wrapper in
+   front of the launcher, or a cap argument. The CI platform's default job timeout is not a declared
+   cap, and a `timeout-minutes` expression fails closed as `unknown`.
+2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose `if` runs it
+   on `failure()`, `cancelled()` or `always()`, and whose command or inputs contain a decision term.
+3. A round gate, when an event that review or check activity raises can start the workflow
+   (`check_run`, `check_suite`, `issue_comment`, `pull_request_review`,
+   `pull_request_review_comment`, `workflow_run`): an earlier step without a condition or
+   `continue-on-error`, in the same job or a job it `needs`, whose command or the tracked script it
+   runs contains a round term and a decision term, and which stops the launch. It stops the launch
+   when the launch's `if` reads that step's or job's outputs, or when the gate exits non-zero and
+   the launch has no condition that runs it after a failure. Per-run caps alone never satisfy this,
+   because every round starts a fresh run.
+
+A reusable workflow inherits the events of the tracked workflows that call it; one that no tracked
+workflow calls fails closed as `unknown`. A met result notes a loop workflow whose runs are not
+serialised (no `concurrency` on the workflow or job), because two rounds can then read the same
+count. A repository with no CI agent run does not meet the facet; managed caps and round records on
+the platform are the control's alternative, through agent-collected or attested evidence. Results
+are labelled `harness-enforced` and count for session-level outcomes only.
 
 The portable side of these rules lives in the control: `tool_match_mode: same-workflow` with
 `job_required_tools` and `job_requires_pinned_runtime`, `binding_declarations` for tracked

@@ -316,6 +316,26 @@ extensions:
           - executables: [codex]
             arguments: [exec]
           - actions: [openai/codex-action]
+  - control_id: ADRB-RES-005
+    evidence_index: 0
+    run_cap_harnesses:
+      - id: claude-code
+        name: Claude Code
+        contract_source: https://code.claude.com/docs/en/cli-reference
+        contract_reviewed: '2026-12-13'
+        launchers:
+          - executables: [claude]
+            arguments: [-p, --print]
+          - actions: [anthropics/claude-code-action]
+        cap_arguments: [--max-turns, --max-budget-usd]
+      - id: codex
+        name: Codex
+        contract_source: https://developers.openai.com/codex/noninteractive
+        contract_reviewed: '2026-12-13'
+        launchers:
+          - executables: [codex]
+            arguments: [exec]
+          - actions: [openai/codex-action]
   - control_id: ADRB-SEC-008
     evidence_index: 1
     permission_harnesses:

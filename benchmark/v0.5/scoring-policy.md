@@ -75,7 +75,10 @@ Typed ownership-table scope columns may use substantive component names, while c
 plain-text former-owner sections remain inactive. Restrictive phrases such as `must not exceed`
 establish an upper bound and are not treated as absence of the control.
 `ADRB-RES-002` requires resource budgets and retry bounds as independent co-located components;
-neither substitutes for the other.
+neither substitutes for the other. In v0.5 it also requires review-round bounds and a named
+decision at the round budget (narrow the claim, change the mechanism, or hand the pull request to a
+human), so v0.4 containment guidance that bounds attempts within a task but not review rounds no
+longer meets it.
 Mechanical Level 3 context, environment, specification, testing, and learning controls require
 structurally recognized CI commands; comments, documentation, and command-name keywords do not
 establish execution. `ADRB-ENV-003` requires a locked installation plus independent test and
@@ -140,6 +143,15 @@ profile's result, and the report shows a per-action table for the target.
 `ADRB-GOV-006` stays a platform control resolved by agent-collected or attested evidence: it is met
 only when agents act under an identity distinct from their operator and that identity's approval
 never satisfies a required human review.
+
+`ADRB-RES-005` is met by either alternative. On the repository side, every CI step that starts an
+agent harness must carry a declared turn, time or spend cap, be followed by a step that names the
+decision when the run fails or is cancelled, and, when review or check activity can start the
+workflow, run after an unconditional gate that reads a round count and stops the run at a budget
+with a named decision. Per-run caps alone never meet it, a repository with no CI agent run does not
+meet it, and agent launches in CI files the scanner cannot parse leave it `unknown`. On the platform
+side, agent-collected or attested evidence must show managed caps on unattended runs and a round
+record read across runs.
 
 Human attestations and agent evidence may satisfy only controls explicitly eligible for those
 classes. A v0.4 control may permit an `agent-collected` repository claim when a legitimate tracked

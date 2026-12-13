@@ -9,6 +9,7 @@ import { z } from 'zod';
 
 import { loadAttestations, loadBenchmark, validateCatalog } from '../src/load.js';
 import { toMarkdown } from '../src/report.js';
+import { evaluateRunCaps } from '../src/runcaps.js';
 import { assess } from '../src/score.js';
 import {
   AgentEvidenceFileV05Schema,
@@ -3538,6 +3539,8 @@ const v05ImplementedControls = [
   'ADRB-ENV-006',
   'ADRB-GOV-006',
   'ADRB-LRN-003',
+  'ADRB-RES-002',
+  'ADRB-RES-005',
   'ADRB-SEC-008',
   'ADRB-SPC-003',
   'ADRB-TST-003',
@@ -3798,6 +3801,29 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(await v05ControlMismatches(v05HarnessEdgeCases, new Set(['ADRB-ENV-006']))).toEqual([]);
   }, 60_000);
 
+  it('judges CI agent run caps, the decision at a cap and round gates on loop triggers', async () => {
+    const { controls } = await loadBenchmark(v05Root);
+    const check = controls.find(({ id }) => id === 'ADRB-RES-005')?.evidence[0];
+    if (check?.type !== 'harness_config') throw new Error('RES-005 lost its run-caps check');
+    const mismatches = v05RunCapEdgeCases.flatMap(({ id, files, status, summary }) => {
+      const outcome = evaluateRunCaps({
+        harnesses: check.run_cap_harnesses,
+        providers: [
+          { id: 'github-actions', files: v05FilesUnder(files, '.github/workflows/') },
+          { id: 'gitlab-ci', files: v05FilesUnder(files, '.gitlab-ci.yml') },
+        ],
+        scripts: new Map(Object.entries(files)),
+        roundTerms: check.round_terms,
+        decisionTerms: check.decision_terms,
+      });
+      const summaryMatches = summary === undefined || outcome.summary.includes(summary);
+      return outcome.status === status && summaryMatches
+        ? []
+        : [`${id}: expected ${status}, got ${outcome.status}: ${outcome.summary}`];
+    });
+    expect(mismatches).toEqual([]);
+  });
+
   it('judges agent authority per action from platform records and confirmed harness rules', async () => {
     expect(await v05ControlMismatches(v05AuthorityEdgeCases, new Set(['ADRB-SEC-008']))).toEqual(
       [],
@@ -3975,7 +4001,8 @@ const v05CorpusReference = 'https://example.invalid/acme/repository/settings';
 
 /**
  * Turns a case's agent-collected records into the v0.5 agent evidence the scanner reads: session
- * records, the platform authority matrix, and a GOV-006 claim derived from the identity facts.
+ * records, the platform authority matrix, and GOV-006 and RES-005 claims derived from the
+ * identity and run-cap facts.
  */
 function v05AgentEvidence(
   calibration: CalibrationCase,
@@ -3990,7 +4017,8 @@ function v05AgentEvidence(
   const platform = collected.filter(({ scope }) => scope === 'platform');
   const authority = platform.find(({ claims }) => 'actions' in claims);
   const identity = platform.find(({ claims }) => 'agent_identity_distinct_from_operator' in claims);
-  if (sessions.length === 0 && !authority && !identity) return null;
+  const runCaps = platform.find(({ claims }) => 'managed_run_caps' in claims);
+  if (sessions.length === 0 && !authority && !identity && !runCaps) return null;
   const gitHead = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
@@ -3999,7 +4027,10 @@ function v05AgentEvidence(
     benchmark_version: '0.5.0',
     target: { repository: 'https://example.invalid/acme/repository.git', git_head: gitHead },
     collector: { name: 'calibration-corpus', version: '1.0.0' },
-    claims: identity ? { 'ADRB-GOV-006': v05IdentityClaim(identity) } : {},
+    claims: {
+      ...(identity ? { 'ADRB-GOV-006': v05IdentityClaim(identity) } : {}),
+      ...(runCaps ? { 'ADRB-RES-005': v05RunCapClaim(runCaps) } : {}),
+    },
     sessions: sessions.map(({ collected_at: collectedAt, expires_at: expiresAt, claims }) => ({
       collected_at: collectedAt,
       expires_at: expiresAt,
@@ -4032,6 +4063,24 @@ function v05IdentityClaim({
     scope: 'platform',
     summary: `Agents act as ${String(claims.agent_identity)}; distinct from the operator: ${String(distinct)}; agent approval satisfies the required review: ${String(countsAsReview)}`,
     references: [`${v05CorpusReference}/rules`],
+    collected_at: collectedAt,
+    expires_at: expiresAt,
+  };
+}
+
+/** RES-005 is met on the platform only when runs are capped and rounds are recorded there. */
+function v05RunCapClaim({
+  claims,
+  collected_at: collectedAt,
+  expires_at: expiresAt,
+}: CalibrationEvidence) {
+  const caps = String(claims.managed_run_caps);
+  const rounds = String(claims.review_round_record);
+  return {
+    status: caps !== 'none' && rounds !== 'none' ? 'met' : 'not_met',
+    scope: 'platform',
+    summary: `Managed run caps: ${caps}; review round record: ${rounds}`,
+    references: [`${v05CorpusReference}/runs`],
     collected_at: collectedAt,
     expires_at: expiresAt,
   };
@@ -4530,4 +4579,364 @@ const v05AuthorityEdgeCases: CalibrationCase[] = [
     'unknown',
     [v05PlatformRecord(), v05PermissionSession([])],
   ),
+];
+
+const v05FilesUnder = (files: Record<string, string>, prefix: string) =>
+  Object.entries(files)
+    .filter(([path]) => path.startsWith(prefix))
+    .map(([path, text]) => ({ path, text }));
+
+const v05RoundGateScript = [
+  '#!/usr/bin/env bash',
+  'set -euo pipefail',
+  'rounds=$(gh pr view "$1" --json labels --jq \'[.labels[].name | select(startswith("agent-round-"))] | length\')',
+  'if [ "$rounds" -ge 3 ]; then',
+  '  gh pr edit "$1" --add-label needs-human',
+  '  exit 1',
+  'fi',
+  'gh pr edit "$1" --add-label "agent-round-$((rounds + 1))"',
+  '',
+].join('\n');
+
+const v05HandOff = [
+  '      - name: Hand off',
+  '        if: failure() || cancelled()',
+  '        run: gh pr edit "$PR" --add-label needs-human',
+];
+
+/** A workflow with one job; `job` lines are indented under `jobs:` already. */
+const v05RunCapWorkflow = (trigger: string, job: string[], extra: string[] = []): string =>
+  ['name: Agent run', `on: ${trigger}`, ...extra, 'jobs:', ...job, ''].join('\n');
+
+const v05AgentJob = (
+  launch: string[],
+  options: { timeout?: string; before?: string[]; after?: string[] } = {},
+): string[] => [
+  '  fix:',
+  '    runs-on: ubuntu-latest',
+  ...(options.timeout ? [`    timeout-minutes: ${options.timeout}`] : []),
+  '    steps:',
+  '      - uses: actions/checkout@v4',
+  ...(options.before ?? []),
+  ...launch,
+  ...(options.after ?? v05HandOff),
+];
+
+const v05Gate = (extra: string[] = []): string[] => [
+  '      - name: Count rounds',
+  '        id: rounds',
+  ...extra,
+  '        run: bash scripts/review-round.sh "$PR"',
+];
+
+interface RunCapEdgeCase {
+  id: string;
+  files: Record<string, string>;
+  status: 'met' | 'not_met' | 'unknown';
+  summary?: string;
+}
+
+const v05RunCap = (
+  id: string,
+  workflow: string,
+  status: RunCapEdgeCase['status'],
+  summary?: string,
+  files: Record<string, string> = {},
+): RunCapEdgeCase => ({
+  id,
+  files: {
+    '.github/workflows/agent.yml': workflow,
+    'scripts/review-round.sh': v05RoundGateScript,
+    ...files,
+  },
+  status,
+  ...(summary === undefined ? {} : { summary }),
+});
+
+const v05Codex = ['      - name: Agent', '        run: codex exec "Fix the failing build"'];
+const v05Claude = (args = '') => [
+  '      - name: Agent',
+  `        run: claude -p "Address the requested changes"${args}`,
+];
+
+const v05RunCapEdgeCases: RunCapEdgeCase[] = [
+  v05RunCap(
+    'dispatch-capped-by-job-timeout',
+    v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Codex, { timeout: '30' })),
+    'met',
+    'job timeout-minutes 30',
+  ),
+  v05RunCap(
+    'timeout-wrapper',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: timeout 20m codex exec "Fix the failing build"']),
+    ),
+    'met',
+    'a timeout wrapper',
+  ),
+  v05RunCap(
+    'timeout-wrapper-without-duration',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: timeout --foreground codex exec "Fix the failing build"']),
+    ),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'default-job-timeout-is-not-a-cap',
+    v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Claude())),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'timeout-from-an-expression',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(v05Codex, { timeout: '${{ inputs.minutes }}' }),
+    ),
+    'unknown',
+    'from an expression',
+  ),
+  v05RunCap(
+    'step-timeout',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([...v05Codex, '        timeout-minutes: 15']),
+    ),
+    'met',
+    'step timeout-minutes 15',
+  ),
+  v05RunCap(
+    'action-cap-in-its-inputs',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - uses: anthropics/claude-code-action@v1',
+        '        with:',
+        '          claude_args: --max-turns 10 --model sonnet',
+      ]),
+    ),
+    'met',
+    '--max-turns 10',
+  ),
+  v05RunCap(
+    'action-without-a-cap',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - uses: openai/codex-action@v1',
+        '        with:',
+        '          prompt: Fix it',
+      ]),
+    ),
+    'not_met',
+    'starts Codex with no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'cap-argument-on-a-continuation-line',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - run: |',
+        '          claude -p "Address the requested changes" \\',
+        '            --max-budget-usd 5.00',
+      ]),
+    ),
+    'met',
+    '--max-budget-usd 5.00',
+  ),
+  v05RunCap(
+    'cap-argument-without-a-value',
+    v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Claude(' --max-turns'))),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'decision-in-a-dependent-job',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      ...v05AgentJob(v05Claude(' --max-turns 20'), { after: [] }),
+      '  hand-off:',
+      '    needs: fix',
+      '    if: failure()',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: gh pr edit "$PR" --add-label needs-human',
+    ]),
+    'met',
+    'job hand-off names the decision',
+  ),
+  v05RunCap(
+    'failure-step-without-a-decision',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        after: ['      - if: failure()', '        run: echo "agent run failed"'],
+      }),
+    ),
+    'not_met',
+    'names a decision',
+  ),
+  v05RunCap(
+    'decision-step-before-the-launch',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05HandOff, after: [] }),
+    ),
+    'not_met',
+    'names a decision',
+  ),
+  v05RunCap(
+    'per-run-caps-on-a-loop-trigger',
+    v05RunCapWorkflow('[issue_comment]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'not_met',
+    'runs on issue_comment without first reading a round count',
+  ),
+  v05RunCap(
+    'round-gate-that-exits-at-budget',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+      ['concurrency: agent-${{ github.event.issue.number }}'],
+    ),
+    'met',
+    'rounds gated by step "Count rounds"',
+  ),
+  v05RunCap(
+    'round-gate-that-may-fail-without-stopping',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        before: v05Gate(['        continue-on-error: true']),
+      }),
+    ),
+    'not_met',
+    'without first reading a round count',
+  ),
+  v05RunCap(
+    'conditional-round-gate',
+    v05RunCapWorkflow(
+      '[pull_request_review]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        before: v05Gate(["        if: github.event.review.state == 'changes_requested'"]),
+      }),
+    ),
+    'not_met',
+    'without first reading a round count',
+  ),
+  v05RunCap(
+    'launch-that-runs-after-a-failed-gate',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(
+        [
+          '      - if: always()',
+          '        run: claude -p "Address the requested changes" --max-turns 20',
+        ],
+        { before: v05Gate() },
+      ),
+    ),
+    'not_met',
+    'without first reading a round count',
+  ),
+  v05RunCap(
+    'round-gate-without-a-named-decision',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+    ),
+    'not_met',
+    'without first reading a round count',
+    {
+      'scripts/review-round.sh': [
+        'rounds=$(cat .rounds)',
+        'if [ "$rounds" -ge 3 ]; then exit 1; fi',
+        '',
+      ].join('\n'),
+    },
+  ),
+  v05RunCap(
+    'round-gate-in-a-needed-job',
+    v05RunCapWorkflow('[check_suite]', [
+      '  rounds:',
+      '    runs-on: ubuntu-latest',
+      '    outputs:',
+      '      over: ${{ steps.count.outputs.over }}',
+      '    steps:',
+      '      - id: count',
+      '        run: bash scripts/review-round.sh "$PR"',
+      ...v05AgentJob(v05Claude(' --max-turns 20')).map((line) =>
+        line === '    runs-on: ubuntu-latest'
+          ? "    needs: rounds\n    if: needs.rounds.outputs.over != 'true'\n    runs-on: ubuntu-latest"
+          : line,
+      ),
+    ]),
+    'met',
+    'rounds gated by job rounds',
+  ),
+  v05RunCap(
+    'unserialised-loop-is-met-with-a-caveat',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+    ),
+    'met',
+    'not serialised per pull request',
+  ),
+  v05RunCap(
+    'reusable-workflow-inherits-a-loop-trigger',
+    v05RunCapWorkflow('[workflow_call]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'not_met',
+    'runs on pull_request_review',
+    {
+      '.github/workflows/review.yml': [
+        'name: Review',
+        'on: [pull_request_review]',
+        'jobs:',
+        '  agent:',
+        '    uses: ./.github/workflows/agent.yml',
+        '',
+      ].join('\n'),
+    },
+  ),
+  v05RunCap(
+    'reusable-workflow-without-a-caller',
+    v05RunCapWorkflow('[workflow_call]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'unknown',
+    'no tracked workflow calls it',
+  ),
+  v05RunCap(
+    'one-capped-job-and-one-uncapped-job',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      ...v05AgentJob(v05Claude(' --max-turns 20')),
+      ...v05AgentJob(v05Codex).map((line) => (line === '  fix:' ? '  second:' : line)),
+    ]),
+    'not_met',
+    'job second, step "Agent" starts Codex with no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'agent-started-from-an-unparsed-provider',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: npm test',
+    ]),
+    'unknown',
+    'through a CI provider this check does not parse',
+    { '.gitlab-ci.yml': 'agent:\n  script:\n    - codex exec "Fix the failing build"\n' },
+  ),
+  v05RunCap(
+    'no-agent-in-ci',
+    v05RunCapWorkflow('[push]', [
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: npm test',
+    ]),
+    'not_met',
+    'No tracked CI workflow starts an agent harness',
+  ),
+  v05RunCap('invalid-workflow', 'on: [push\njobs: {', 'unknown', 'is not valid YAML'),
 ];
