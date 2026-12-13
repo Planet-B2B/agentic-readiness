@@ -565,15 +565,12 @@ async function readSearchableFilesUncached(
     : (await matches(context, patterns)).slice(0, maxContentFiles);
   const files: Array<{ path: string; text: string }> = [];
   const seenCanonicalPaths = new Set<string>();
+  const readCandidate = (path: string, remainingBytes: number) =>
+    readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
   for (const path of paths) {
-    const candidate = await readSearchableFile(
-      root,
-      path,
-      preserveCase,
-      seenCanonicalPaths,
-      maxContentTotalBytes - totalBytes,
-    );
+    // Sequential on purpose: the shared byte budget and duplicate-path set depend on earlier reads.
+    const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes); // NOSONAR
     if (!candidate) continue;
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
@@ -2907,14 +2904,15 @@ async function evaluateMaxBytes(
   check: Extract<EvidenceCheck, { type: 'max_bytes' }>,
 ) {
   const paths = await matches(context, check.patterns);
+  const sizes = await Promise.all(paths.map((path) => safeFileSize(context.metadata.root, path)));
   let total = 0;
   const inspected: string[] = [];
-  for (const path of paths) {
-    const size = await safeFileSize(context.metadata.root, path);
-    if (size === null) continue;
+  paths.forEach((path, index) => {
+    const size = sizes[index];
+    if (size === null || size === undefined) return;
     total += size;
     inspected.push(path);
-  }
+  });
   const passed = inspected.length > 0 && total <= check.max_bytes;
   return result(
     check.type,

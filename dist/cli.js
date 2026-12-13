@@ -1406,15 +1406,10 @@ async function readSearchableFilesUncached(context, patterns, maxFilesPerPattern
   const paths = maxFilesPerPattern ? await prioritizedMatches(context, patterns, maxFilesPerPattern) : (await matches(context, patterns)).slice(0, maxContentFiles);
   const files = [];
   const seenCanonicalPaths = /* @__PURE__ */ new Set();
+  const readCandidate = (path, remainingBytes) => readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
   for (const path of paths) {
-    const candidate = await readSearchableFile(
-      root,
-      path,
-      preserveCase,
-      seenCanonicalPaths,
-      maxContentTotalBytes - totalBytes
-    );
+    const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes);
     if (!candidate) continue;
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
@@ -3085,14 +3080,15 @@ function termPattern(term) {
 }
 async function evaluateMaxBytes(context, check) {
   const paths = await matches(context, check.patterns);
+  const sizes = await Promise.all(paths.map((path) => safeFileSize(context.metadata.root, path)));
   let total = 0;
   const inspected = [];
-  for (const path of paths) {
-    const size = await safeFileSize(context.metadata.root, path);
-    if (size === null) continue;
+  paths.forEach((path, index) => {
+    const size = sizes[index];
+    if (size === null || size === void 0) return;
     total += size;
     inspected.push(path);
-  }
+  });
   const passed = inspected.length > 0 && total <= check.max_bytes;
   return result(
     check.type,
@@ -3624,6 +3620,15 @@ function countLines(contents) {
 
 // src/cli.ts
 var program = new Command();
+async function assertFileAbsent(candidate) {
+  try {
+    await readFile4(candidate, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  throw new Error(`${candidate} already exists; use --force to replace it`);
+}
 program.name("agentic-scorecard").description("Evidence-backed readiness assessment for agentic software development harnesses").version("0.4.1");
 program.command("validate").description("Validate the bundled benchmark catalog").action(async () => {
   const { benchmark, controls } = await loadBenchmark();
@@ -3708,14 +3713,9 @@ program.command("init-evidence").argument("[repository]", "repository to prepare
       throw new Error("Agent evidence bundle and request paths must be different");
     }
     if (!options.force) {
-      for (const candidate of [path, requestPath]) {
-        try {
-          await readFile4(candidate, "utf8");
-          throw new Error(`${candidate} already exists; use --force to replace it`);
-        } catch (error) {
-          if (error.code !== "ENOENT") throw error;
-        }
-      }
+      const checks = await Promise.allSettled([path, requestPath].map(assertFileAbsent));
+      const failure = checks.find((check) => check.status === "rejected");
+      if (failure) throw failure.reason;
     }
     const { benchmark, controls } = await loadBenchmark();
     const context = await createRepositoryContext(repo, "tracked").catch((error) => {
