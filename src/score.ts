@@ -26,8 +26,12 @@ function controlPasses(control: ControlResult): boolean {
   return control.status === 'met' || control.status === 'not_applicable';
 }
 
-function usesModernEvidence(version: string): version is '0.3.0' | '0.4.0' {
-  return version === '0.3.0' || version === '0.4.0';
+function usesModernEvidence(version: string): version is '0.3.0' | '0.4.0' | '0.5.0' {
+  return version === '0.3.0' || version === '0.4.0' || version === '0.5.0';
+}
+
+function usesTargetedAttestations(version: string): boolean {
+  return version === '0.4.0' || version === '0.5.0';
 }
 
 function reportSchemaVersion(version: string): AssessmentReport['schema_version'] {
@@ -299,7 +303,7 @@ function validateAttestations(
   attestations: AttestationFile | null,
   now: Date,
 ): void {
-  if (!attestations || benchmark.version !== '0.4.0') return;
+  if (!attestations || !usesTargetedAttestations(benchmark.version)) return;
   if (attestations.benchmark_version !== benchmark.version) {
     throw new Error(
       `Attestation benchmark ${attestations.benchmark_version} does not match ${benchmark.version}`,
@@ -309,7 +313,7 @@ function validateAttestations(
     repositoryEvidenceTarget(context.metadata).repository,
   );
   if (!attestations.target) {
-    throw new Error('ADRB v0.4 attestations require a repository target');
+    throw new Error(`ADRB v${benchmark.version} attestations require a repository target`);
   }
   if (normalizeRepositoryTarget(attestations.target.repository) !== expectedTarget) {
     throw new Error('Attestation target does not match the assessed repository');

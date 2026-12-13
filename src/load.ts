@@ -8,8 +8,10 @@ import {
   AgentEvidenceFileSchema,
   AgentEvidenceFileV03Schema,
   AgentEvidenceFileV04Schema,
+  AgentEvidenceFileV05Schema,
   AttestationFileSchema,
   AttestationFileV04Schema,
+  AttestationFileV05Schema,
   BenchmarkSchema,
   ControlFileSchema,
   DetectorAdapterSchema,
@@ -204,7 +206,30 @@ function applyDetectorAdapter(
       }
       check.tools = [...tools.values()];
     }
+    if (extension.ci_runtime_setups) {
+      if (check.type !== 'ci_command') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add CI runtime setups to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.runtime_setups = uniqueByJson([
+        ...check.runtime_setups,
+        ...extension.ci_runtime_setups,
+      ]);
+    }
+    if (extension.ci_cache_guards) {
+      if (check.type !== 'ci_command') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add CI cache guards to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.cache_guards = uniqueByJson([...check.cache_guards, ...extension.ci_cache_guards]);
+    }
   }
+}
+
+function uniqueByJson<Value>(values: Value[]): Value[] {
+  return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()];
 }
 
 export async function loadAttestations(
@@ -233,7 +258,9 @@ export async function loadAttestations(
         ? LegacyAttestationFileSchema.parse(rawFile)
         : benchmarkVersion === '0.4.0'
           ? AttestationFileV04Schema.parse(rawFile)
-          : AttestationFileSchema.parse(rawFile);
+          : benchmarkVersion === '0.5.0'
+            ? AttestationFileV05Schema.parse(rawFile)
+            : AttestationFileSchema.parse(rawFile);
     if (file.benchmark_version !== benchmarkVersion) {
       throw new Error(
         `Attestation benchmark version ${file.benchmark_version} does not match ${benchmarkVersion}`,
@@ -275,6 +302,7 @@ export async function loadAgentEvidence(
       if (benchmarkVersion === '0.2.0') return AgentEvidenceFileSchema.parse(rawFile);
       if (benchmarkVersion === '0.3.0') return AgentEvidenceFileV03Schema.parse(rawFile);
       if (benchmarkVersion === '0.4.0') return AgentEvidenceFileV04Schema.parse(rawFile);
+      if (benchmarkVersion === '0.5.0') return AgentEvidenceFileV05Schema.parse(rawFile);
       throw new Error(`Agent evidence bundles are unsupported for benchmark ${benchmarkVersion}`);
     })();
     if (file.benchmark_version !== benchmarkVersion) {
@@ -316,13 +344,51 @@ function handleVersionMismatch(
   return true;
 }
 
+const ciCommandV05Versions = new Set(['0.5.0']);
+
+function validateCiCommandExtensions(
+  benchmark: Benchmark,
+  controlId: string,
+  check: Extract<Control['evidence'][number], { type: 'ci_command' }>,
+): void {
+  const usesV05Semantics =
+    check.tools.some(({ commands }) =>
+      commands.some(({ resolve_computed_exit_codes: resolves }) => resolves),
+    ) ||
+    check.tool_match_mode === 'same-workflow' ||
+    check.job_required_tools.length > 0 ||
+    check.job_requires_pinned_runtime ||
+    check.runtime_setups.length > 0 ||
+    check.cache_guards.length > 0 ||
+    check.binding_declarations.length > 0 ||
+    check.resolve_computed_exit_codes;
+  if (usesV05Semantics && !ciCommandV05Versions.has(benchmark.version)) {
+    throw new Error(
+      `${controlId} uses CI evidence rules introduced in v0.5, which would change benchmark ${benchmark.version}`,
+    );
+  }
+  const toolIds = new Set(check.tools.map(({ id }) => id));
+  const unknownTool = check.job_required_tools.find((id) => !toolIds.has(id));
+  if (unknownTool) {
+    throw new Error(`${controlId} requires an undefined CI tool in every job: ${unknownTool}`);
+  }
+  const usesJobRequirements =
+    check.job_required_tools.length > 0 || check.job_requires_pinned_runtime;
+  if (usesJobRequirements && check.tool_match_mode !== 'same-workflow') {
+    throw new Error(`${controlId} sets job requirements outside the same-workflow match mode`);
+  }
+  if (check.job_requires_pinned_runtime && check.runtime_setups.length === 0) {
+    throw new Error(`${controlId} requires a pinned runtime without a runtime setup adapter`);
+  }
+}
+
 export function validateCatalog(benchmark: Benchmark, controls: Control[]): void {
   const ids = new Set<string>();
   for (const control of controls) {
     if (ids.has(control.id)) throw new Error(`Duplicate control id: ${control.id}`);
     ids.add(control.id);
     if (
-      ['0.2.0', '0.3.0', '0.4.0'].includes(benchmark.version) &&
+      ['0.2.0', '0.3.0', '0.4.0', '0.5.0'].includes(benchmark.version) &&
       control.evidence.some(({ type }) => type === 'content_any' || type === 'content_all')
     ) {
       throw new Error(
@@ -347,7 +413,7 @@ export function validateCatalog(benchmark: Benchmark, controls: Control[]): void
       throw new Error(`${control.id} changes immutable v0.2 repository evidence semantics`);
     }
     if (
-      ['0.2.0', '0.3.0', '0.4.0'].includes(benchmark.version) &&
+      ['0.2.0', '0.3.0', '0.4.0', '0.5.0'].includes(benchmark.version) &&
       control.allow_attestation &&
       !control.evidence.some(({ type }) => type === 'manual')
     ) {
@@ -369,6 +435,7 @@ export function validateCatalog(benchmark: Benchmark, controls: Control[]): void
       if (check.type === 'ci_command' && check.min_tools > check.tools.length) {
         throw new Error(`${control.id} requires more CI tools than it defines`);
       }
+      if (check.type === 'ci_command') validateCiCommandExtensions(benchmark, control.id, check);
       if (check.type === 'content_groups') {
         const groupIds = check.groups.map(({ id }) => id);
         if (new Set(groupIds).size !== groupIds.length) {

@@ -7,12 +7,13 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
-import { loadAttestations, loadBenchmark } from '../src/load.js';
+import { loadAttestations, loadBenchmark, validateCatalog } from '../src/load.js';
 import { toMarkdown } from '../src/report.js';
 import { assess } from '../src/score.js';
 import type { AgentEvidenceFile, AttestationFile } from '../src/schema.js';
 
 const v04Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.4');
+const v05Root = resolve(import.meta.dirname, '..', 'benchmark', 'v0.5');
 
 async function gitFixture(files: Record<string, string>): Promise<string> {
   const repository = await mkdtemp(join(tmpdir(), 'adrb-v04-'));
@@ -3524,6 +3525,14 @@ const v05ChangedControls = [
   'ADRB-SEC-007',
 ];
 const v05VocabularyControls = ['ADRB-TST-003'];
+// Controls whose v0.5 rules benchmark/v0.5 implements so far; the rest still carry v0.4 rules there.
+const v05ImplementedControls = [
+  'ADRB-CTX-003',
+  'ADRB-ENV-003',
+  'ADRB-LRN-003',
+  'ADRB-SPC-003',
+  'ADRB-TST-003',
+];
 const v05Findings = [
   'draft-skipped-required-check',
   'guidance-over-load-limit',
@@ -3760,4 +3769,223 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(cases.length).toBeGreaterThan(0);
     expect(mismatches).toEqual([]);
   }, 120_000);
+
+  it('reaches the expected v0.5 result for every control whose v0.5 rules are implemented', async () => {
+    const implemented = new Set(v05ImplementedControls);
+    const cases = (await loadCalibrationCases())
+      .map(({ calibration }) => calibration)
+      .filter((calibration) =>
+        Object.keys(calibration.expected['v0.5'].controls ?? {}).some((id) => implemented.has(id)),
+      );
+    expect(cases).toHaveLength(17);
+    expect(await v05ControlMismatches(cases, implemented)).toEqual([]);
+  }, 120_000);
+
+  it('keeps the v0.5 CI evidence rules narrow at their edges', async () => {
+    expect(await v05ControlMismatches(v05EdgeCases, new Set(v05ImplementedControls))).toEqual([]);
+  }, 60_000);
+
+  it('refuses v0.5 CI evidence rules in a historical benchmark version', async () => {
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const environment = controls.find(({ id }) => id === 'ADRB-ENV-003');
+    const check = environment?.evidence[0];
+    if (check?.type !== 'ci_command') throw new Error('ADRB-ENV-003 has no CI command evidence');
+    check.tool_match_mode = 'same-workflow';
+    expect(() => {
+      validateCatalog(benchmark, controls);
+    }).toThrow(/introduced in v0\.5/);
+  });
 });
+
+async function v05ControlMismatches(
+  cases: CalibrationCase[],
+  implemented: Set<string>,
+): Promise<string[]> {
+  const { benchmark, controls } = await loadBenchmark(v05Root);
+  const mismatches: string[] = [];
+  for (const calibration of cases) {
+    const repository = await materializeCalibrationCase(calibration);
+    try {
+      const report = await assess(
+        repository,
+        benchmark,
+        controls,
+        calibration.profile ?? 'pr-creation',
+        { now: new Date(calibration.assessed_at ?? v05DefaultAssessedAt) },
+      );
+      for (const [id, status] of Object.entries(calibration.expected['v0.5'].controls ?? {})) {
+        if (!implemented.has(id)) continue;
+        const actual = controlStatus(report, id);
+        if (actual?.status !== status) {
+          const summaries = actual?.evidence.map(({ summary }) => summary).join(' | ');
+          mismatches.push(
+            `${calibration.id}: ${id} expected ${status}, got ${actual?.status}: ${summaries}`,
+          );
+        }
+      }
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }
+  return mismatches;
+}
+
+const v05NodeWorkflow = (steps: string): string =>
+  [
+    'name: Verify',
+    'on: [pull_request]',
+    'jobs:',
+    '  verify:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - uses: actions/checkout@v4',
+    ...steps
+      .trimEnd()
+      .split('\n')
+      .map((line) => `      ${line}`),
+    '',
+  ].join('\n');
+
+const v05NodeProject = {
+  'package.json': '{ "scripts": { "test": "vitest run", "lint": "eslint ." } }\n',
+  'package-lock.json': '{}\n',
+  '.nvmrc': '22\n',
+};
+
+const v05EdgeCase = (
+  id: string,
+  files: Record<string, string>,
+  controls: Record<string, 'met' | 'not_met'>,
+): CalibrationCase => ({
+  id,
+  title: `Edge case ${id}`,
+  source: 'AR-7 edge cases',
+  files,
+  expected: { 'v0.5': { controls } },
+  note: 'Inline edge case for the v0.5 CI evidence rules.',
+});
+
+const v05EdgeCases: CalibrationCase[] = [
+  v05EdgeCase(
+    'restore-action-keyed-on-runtime-file',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': v05NodeWorkflow(`- uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- id: deps
+  uses: actions/cache/restore@v4
+  with:
+    path: node_modules
+    key: deps-\${{ hashFiles('.nvmrc', 'package-lock.json') }}
+- if: \${{ steps.deps.outputs.cache-hit != 'true' }}
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+    },
+    { 'ADRB-ENV-003': 'met' },
+  ),
+  v05EdgeCase(
+    'lookup-only-cache',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': v05NodeWorkflow(`- id: node
+  uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- id: deps
+  uses: actions/cache@v4
+  with:
+    path: node_modules
+    lookup-only: true
+    key: deps-\${{ steps.node.outputs.node-version }}-\${{ hashFiles('package-lock.json') }}
+- if: steps.deps.outputs.cache-hit != 'true'
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+    },
+    { 'ADRB-ENV-003': 'not_met' },
+  ),
+  v05EdgeCase(
+    'fan-out-with-floating-runtime',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': [
+        'name: Verify',
+        'on: [pull_request]',
+        'jobs:',
+        ...['test', 'lint'].flatMap((job) => [
+          `  ${job}:`,
+          '    runs-on: ubuntu-latest',
+          '    steps:',
+          '      - uses: actions/checkout@v4',
+          '      - uses: actions/setup-node@v4',
+          '        with:',
+          "          node-version: 'lts/*'",
+          '      - run: npm ci',
+          `      - run: npm ${job === 'test' ? 'test' : 'run lint'}`,
+        ]),
+        '',
+      ].join('\n'),
+    },
+    { 'ADRB-ENV-003': 'not_met' },
+  ),
+  v05EdgeCase(
+    'binding-outside-repository',
+    {
+      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `npm test`.\n',
+      '.agentic/control-bindings.yaml':
+        'bindings:\n  - control: ADRB-CTX-003\n    script: ../lint-guidance.mjs\n',
+      '.github/workflows/verify.yml': v05NodeWorkflow('- run: node ../lint-guidance.mjs'),
+    },
+    { 'ADRB-CTX-003': 'not_met' },
+  ),
+  v05EdgeCase(
+    'python-computed-exit',
+    {
+      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `pytest`.\n',
+      'scripts/check_agent_docs.py': [
+        'import sys',
+        '',
+        '',
+        'def main():',
+        "    with open('AGENTS.md', encoding='utf-8') as handle:",
+        '        guidance = handle.read()',
+        "    if '## Verification' not in guidance:",
+        "        print('AGENTS.md has no Verification section.', file=sys.stderr)",
+        '        return 1',
+        '    return 0',
+        '',
+        '',
+        'sys.exit(main())',
+        '',
+      ].join('\n'),
+      '.github/workflows/verify.yml': v05NodeWorkflow('- run: python3 scripts/check_agent_docs.py'),
+    },
+    { 'ADRB-CTX-003': 'met' },
+  ),
+  v05EdgeCase(
+    'computed-exit-in-nested-function-only',
+    {
+      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `npm test`.\n',
+      'scripts/check-agent-docs.js': [
+        "const { readFileSync } = require('node:fs');",
+        '',
+        'function run() {',
+        "  const guidance = readFileSync('AGENTS.md', 'utf8');",
+        '  function report() {',
+        "    console.error('AGENTS.md has no Verification section.');",
+        '    return 1;',
+        '  }',
+        "  if (!guidance.includes('## Verification')) report();",
+        '  return 0;',
+        '}',
+        '',
+        'process.exit(run());',
+        '',
+      ].join('\n'),
+      '.github/workflows/verify.yml': v05NodeWorkflow('- run: node scripts/check-agent-docs.js'),
+    },
+    { 'ADRB-CTX-003': 'not_met' },
+  ),
+];

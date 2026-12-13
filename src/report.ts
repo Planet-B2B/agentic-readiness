@@ -117,7 +117,7 @@ function appendControlDetails(
 }
 
 export function toMarkdown(report: AssessmentReport): string {
-  const showCheckSummary = report.benchmark.version === '0.4.0';
+  const showCheckSummary = ['0.4.0', '0.5.0'].includes(report.benchmark.version);
   const target = report.profiles.find(({ id }) => id === report.target.profile);
   const targetDependencies = target?.evidence_dependencies;
   const dependencyCount =

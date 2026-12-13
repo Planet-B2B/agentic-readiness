@@ -116,6 +116,7 @@ const CiCommandSignatureSchema = z.object({
   max_arguments: z.number().int().nonnegative().optional(),
   prohibited_arguments: z.array(z.string().min(1)).default([]),
   prohibited_argument_sequences: z.array(z.array(z.string().min(1)).min(2)).default([]),
+  resolve_computed_exit_codes: z.boolean().default(false),
 });
 
 const CiToolSchema = z
@@ -153,13 +154,47 @@ const CiInvocationGrammarSchema = z
   })
   .strict();
 
+const CiActionIdentitySchema = z.string().regex(/^[^/@\s]+\/[^@\s]+$/);
+
+const CiRuntimeSetupSchema = z
+  .object({
+    action: CiActionIdentitySchema,
+    version_inputs: z.array(z.string().min(1)).default([]),
+    version_file_inputs: z.array(z.string().min(1)).default([]),
+    version_outputs: z.array(z.string().min(1)).default([]),
+  })
+  .strict()
+  .refine(
+    (setup) => setup.version_inputs.length > 0 || setup.version_file_inputs.length > 0,
+    'A runtime setup must name at least one version input',
+  );
+
+const CiCacheGuardSchema = z
+  .object({
+    action: CiActionIdentitySchema,
+    hit_output: z.string().min(1),
+    path_input: z.string().min(1),
+    key_input: z.string().min(1),
+    lookup_only_input: z.string().min(1).optional(),
+    installed_paths: z.array(z.string().min(1)).min(1),
+    lockfiles: z.array(z.string().min(1)).min(1),
+    runtime_files: z.array(z.string().min(1)).default([]),
+  })
+  .strict();
+
 const CiCommandSchema = z.object({
   type: z.literal('ci_command'),
   scope: z.literal('repository').default('repository'),
   providers: z.array(CiProviderSchema).default([]),
   tools: z.array(CiToolSchema).default([]),
   min_tools: z.number().int().positive().default(1),
-  tool_match_mode: z.enum(['aggregate', 'same-execution']).default('aggregate'),
+  tool_match_mode: z.enum(['aggregate', 'same-execution', 'same-workflow']).default('aggregate'),
+  job_required_tools: z.array(z.string().regex(/^[a-z0-9-]+$/)).default([]),
+  job_requires_pinned_runtime: z.boolean().default(false),
+  runtime_setups: z.array(CiRuntimeSetupSchema).default([]),
+  cache_guards: z.array(CiCacheGuardSchema).default([]),
+  binding_declarations: z.array(z.string().min(1)).default([]),
+  resolve_computed_exit_codes: z.boolean().default(false),
   invocation_grammar: CiInvocationGrammarSchema.default({
     wrappers: [],
     wrapper_options_with_values: [],
@@ -236,6 +271,8 @@ const DetectorAdapterExtensionSchema = z
     required_any_terms: z.array(z.string().min(1)).min(1).optional(),
     ci_providers: z.array(CiProviderSchema).min(1).optional(),
     ci_tools: z.array(CiToolSchema).min(1).optional(),
+    ci_runtime_setups: z.array(CiRuntimeSetupSchema).min(1).optional(),
+    ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
   })
   .strict()
   .superRefine((extension, context) => {
@@ -246,12 +283,14 @@ const DetectorAdapterExtensionSchema = z
       extension.required_any_terms,
       extension.ci_providers,
       extension.ci_tools,
+      extension.ci_runtime_setups,
+      extension.ci_cache_guards,
     ].filter(Boolean).length;
     if (extensionKinds !== 1) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, or ci_tools',
+          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, or ci_cache_guards',
       });
     }
   });
@@ -345,13 +384,19 @@ export const AttestationFileSchema = z.object({
   attestations: z.record(z.string(), AttestationSchema).default({}),
 });
 
-export const AttestationFileV04Schema = z
-  .object({
-    benchmark_version: z.literal('0.4.0'),
-    target: AttestationTargetV04Schema,
-    attestations: z.record(AttestationControlIdV04Schema, AttestationV04Schema),
-  })
-  .strict();
+function targetedAttestationFileSchema<const Version extends '0.4.0' | '0.5.0'>(version: Version) {
+  return z
+    .object({
+      benchmark_version: z.literal(version),
+      target: AttestationTargetV04Schema,
+      attestations: z.record(AttestationControlIdV04Schema, AttestationV04Schema),
+    })
+    .strict();
+}
+
+export const AttestationFileV04Schema = targetedAttestationFileSchema('0.4.0');
+
+export const AttestationFileV05Schema = targetedAttestationFileSchema('0.5.0');
 
 export const LegacyAttestationFileSchema = z.object({
   benchmark_version: z.string().min(1),
@@ -438,7 +483,9 @@ export const AgentEvidenceClaimV03Schema = z
     }
   });
 
-function modernAgentEvidenceFileSchema<const Version extends '0.3.0' | '0.4.0'>(version: Version) {
+function modernAgentEvidenceFileSchema<const Version extends '0.3.0' | '0.4.0' | '0.5.0'>(
+  version: Version,
+) {
   return z
     .object({
       schema_version: z.literal(version),
@@ -464,12 +511,15 @@ export const AgentEvidenceFileV03Schema = modernAgentEvidenceFileSchema('0.3.0')
 
 export const AgentEvidenceFileV04Schema = modernAgentEvidenceFileSchema('0.4.0');
 
+export const AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema('0.5.0');
+
 export type AgentEvidenceClaim =
   z.infer<typeof AgentEvidenceClaimSchema> | z.infer<typeof AgentEvidenceClaimV03Schema>;
 export type AgentEvidenceFile =
   | z.infer<typeof AgentEvidenceFileSchema>
   | z.infer<typeof AgentEvidenceFileV03Schema>
-  | z.infer<typeof AgentEvidenceFileV04Schema>;
+  | z.infer<typeof AgentEvidenceFileV04Schema>
+  | z.infer<typeof AgentEvidenceFileV05Schema>;
 
 export type CheckStatus = 'met' | 'not_met' | 'unknown';
 export type ControlStatus = CheckStatus | 'not_applicable';
@@ -524,7 +574,7 @@ export interface ProfileResult {
 }
 
 export interface AssessmentReport {
-  schema_version: '0.2.0' | '0.3.0' | '0.4.0';
+  schema_version: '0.2.0' | '0.3.0' | '0.4.0' | '0.5.0';
   benchmark: { id: string; version: string };
   target: {
     repository: string;
