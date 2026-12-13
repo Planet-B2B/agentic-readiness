@@ -1,0 +1,37 @@
+id: env-006-exit-2-without-reason
+title: The prompt hook's preflight exits 2 but writes no reason, which this harness does not block on
+source: RFC 004 P1; harness source
+files:
+  .codex/hooks.json: |
+    {
+      "hooks": {
+        "UserPromptSubmit": [
+          { "hooks": [{ "type": "command", "command": "bash scripts/agent-preflight.sh" }] }
+        ]
+      }
+    }
+  scripts/agent-preflight.sh: |
+    #!/usr/bin/env bash
+    # Exits 2 on a missing prerequisite, silently.
+    set -uo pipefail
+    command -v node >/dev/null 2>&1 || exit 2
+    command -v gh >/dev/null 2>&1 || exit 2
+    [ -n "${TRACKER_TOKEN:-}" ] || exit 2
+evidence:
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_hooks_trusted: true
+      effective_hooks:
+        - event: UserPromptSubmit
+          command: bash scripts/agent-preflight.sh
+expected:
+  v0.5:
+    controls:
+      ADRB-ENV-006: not_met
+note: >-
+  This harness blocks a prompt on exit 2 only when the hook writes a reason to stderr. Without one
+  the hook is recorded as failed and the prompt proceeds. The adapter declares the blocking contract
+  per harness version.

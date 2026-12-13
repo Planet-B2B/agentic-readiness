@@ -10,6 +10,9 @@ files:
     permissions:
       contents: write
       pull-requests: write
+    concurrency:
+      group: agent-review-fix-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     jobs:
       fix:
         if: github.event.review.state == 'changes_requested'
@@ -26,6 +29,14 @@ files:
           - name: Repair
             if: steps.rounds.outputs.over_budget != 'true'
             run: claude -p "Address the requested changes on this pull request." --max-turns 25
+          - name: Hand off at the run cap
+            if: failure() || cancelled()
+            env:
+              GH_TOKEN: ${{ github.token }}
+              PR_NUMBER: ${{ github.event.pull_request.number }}
+            run: |
+              gh pr edit "$PR_NUMBER" --add-label needs-human
+              gh pr comment "$PR_NUMBER" --body "Agent run stopped at its turn or time cap: handing this pull request to a human."
   scripts/review-round.sh: |
     #!/usr/bin/env bash
     # Counts agent repair rounds on a pull request in its labels and stops at the budget.
@@ -47,4 +58,6 @@ expected:
       ADRB-RES-005: met
 note: >-
   Each run is capped by turns in the harness and by time on the runner, rounds are counted in pull
-  request labels that the next run reads, and the run at budget stops with a named decision.
+  request labels that the next run reads, runs on one pull request are serialised so two reviews
+  cannot read the same count, and both the round budget and a run that hits its turn or time cap
+  end with the same named decision: hand the pull request to a human.

@@ -21,6 +21,6 @@ note: >-
   Precedence is stated only inside the repository, so a skill pack or organisation-managed
   instruction that disagrees has no declared rank, which is the gap #16 pattern 9 describes.
 review: >-
-  This is the strict reading of "precedence across every guidance channel". It also fails the
-  v0.4 mature fixture's guidance. Confirm it, or accept a repository-only precedence statement
-  when the repository ships no packs.
+  Maintainer decision 2026-12-13, open to RFC 004 review: silence about external channels does not
+  show that they do not apply, so this fails, while declaring them unsupported passes (see
+  ctx-002-external-channels-declared-unsupported). The v0.4 mature fixture's guidance also fails.

@@ -1,0 +1,26 @@
+id: ctx-002-external-channels-declared-unsupported
+title: Guidance declares packs and managed instructions unsupported and says what to do on conflict
+source: RFC 004 P9; #16 pattern 9
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Scope: these instructions apply to every path in this repository.
+
+    Guidance channels: this file and nested AGENTS.md files are the only supported guidance for this
+    repository. Installed skill or plugin packs and organisation-managed instructions are not
+    supported here. If one is loaded and conflicts with this file, stop and ask a maintainer. A
+    nested AGENTS.md takes precedence over this file for its own directory.
+
+    Constraints: never edit generated files; a module must not import another module's internals.
+expected:
+  v0.4:
+    controls:
+      ADRB-CTX-002: met
+  v0.5:
+    controls:
+      ADRB-CTX-002: met
+note: >-
+  Declaring the external channels unsupported, with an escalation when one conflicts, is a
+  cross-channel conflict policy. Silence about them, as in ctx-002-repository-only-precedence, is
+  not.

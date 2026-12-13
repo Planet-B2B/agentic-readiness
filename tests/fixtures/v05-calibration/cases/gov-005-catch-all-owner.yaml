@@ -33,5 +33,6 @@ note: >-
   A catch-all rule assigns an accountable owner to every path, including agent configuration, as
   GOV-002 already accepts a repository-wide maintainer declaration.
 review: >-
-  Confirm that a catch-all owner satisfies GOV-005, or whether agent configuration must be named
-  explicitly. Requiring explicit entries would fail most repositories that pass GOV-002 today.
+  Maintainer decision 2026-12-13, open to RFC 004 review: ownership follows the map's effective
+  matching rules and a repository-wide default qualifies; a later rule without owners removes it
+  (see gov-005-ownerless-override).

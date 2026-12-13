@@ -1,0 +1,40 @@
+id: env-006-blocking-json-decision
+title: The prompt hook's preflight blocks with a structured decision instead of an exit code
+source: RFC 004 P1; harness documentation
+files:
+  .claude/settings.json: |
+    {
+      "hooks": {
+        "UserPromptSubmit": [
+          { "hooks": [{ "type": "command", "command": "bash scripts/agent-preflight.sh" }] }
+        ]
+      }
+    }
+  scripts/agent-preflight.sh: |
+    #!/usr/bin/env bash
+    # Blocks the prompt with a structured decision when a prerequisite is missing.
+    set -uo pipefail
+    block() {
+      printf '{"decision":"block","reason":"preflight: %s"}\n' "$1"
+      exit 0
+    }
+    command -v node >/dev/null || block "node is not installed"
+    command -v gh >/dev/null || block "gh is not installed"
+    [ -n "${TRACKER_TOKEN:-}" ] || block "TRACKER_TOKEN is not set"
+evidence:
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_hooks_trusted: true
+      effective_hooks:
+        - event: UserPromptSubmit
+          command: bash scripts/agent-preflight.sh
+expected:
+  v0.5:
+    controls:
+      ADRB-ENV-006: met
+note: >-
+  Blocking is judged by effect, not by exit code: a structured block decision on the prompt hook
+  stops work as an exit-2 failure would.

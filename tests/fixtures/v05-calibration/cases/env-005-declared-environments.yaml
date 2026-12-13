@@ -14,15 +14,19 @@ files:
     | -------------- | --------------------------------- | ------------------------------------------------- |
     | Local checkout | `npm run check`                   | Installed by `npm ci`                             |
     | Local checkout | Review tool                       | Installed by `npm run setup:review`               |
+    | Local checkout | Tracker credential                | The operator's own sign-in                        |
+    | Local checkout | Full clone for the history check  | A normal clone has full history                   |
     | Hosted sandbox | `npm run check`                   | Installed by the sandbox setup script             |
     | Hosted sandbox | Review tool                       | Not available: hand off to CI, which runs it      |
     | Hosted sandbox | Tracker credential                | Not provisioned: hand off to the operator         |
     | Hosted sandbox | Full clone for the history check  | The setup script fetches full history             |
     | CI runner      | Every required check              | Run by the verify workflow on every pull request  |
+    | CI runner      | Tracker credential                | Not needed: CI never files tracker items          |
+    | CI runner      | Full clone for the history check  | The verify workflow checks out with full history  |
 expected:
   v0.5:
     controls:
       ADRB-ENV-005: met
 note: >-
-  Environment, required gate or tool, and satisfaction or hand-off are co-located for every
-  environment, so all three ENV-005 groups match.
+  Every environment lists every required gate, credential and tool with how it is satisfied there,
+  a hand-off, or why it is not needed, so all three ENV-005 groups match.

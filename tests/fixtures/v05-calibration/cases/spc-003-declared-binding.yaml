@@ -8,6 +8,20 @@ files:
     Work item: SHOP-12
     Implementation: src/checkout.ts
     Verification: tests/checkout.test.ts
+  src/checkout.ts: |
+    // SHOP-12: order totals include tax once.
+    export function orderTotal(subtotal: number, taxRate: number): number {
+      return Math.round(subtotal * (1 + taxRate) * 100) / 100;
+    }
+  tests/checkout.test.ts: |
+    // SHOP-12
+    import { strict as assert } from 'node:assert';
+    import { test } from 'node:test';
+    import { orderTotal } from '../src/checkout.ts';
+
+    test('order total includes tax once', () => {
+      assert.equal(orderTotal(100, 0.2), 120);
+    });
   .agentic/control-bindings.yaml: |
     bindings:
       - control: ADRB-SPC-003

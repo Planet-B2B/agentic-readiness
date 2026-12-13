@@ -1,0 +1,20 @@
+id: gov-005-ownerless-override
+title: A catch-all owner exists, but a later rule leaves the harness settings without an owner
+source: RFC 004 F5
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Run `npm run check` before opening a pull request.
+  .claude/settings.json: |
+    { "permissions": { "deny": ["Read(./.env)"] } }
+  .github/CODEOWNERS: |
+    *          @example-org/maintainers
+    /.claude/
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-005: not_met
+note: >-
+  Ownership follows the map's effective matching rules. The later pattern with no owners matches
+  .claude/ last, so harness settings have no accountable owner even though a default exists.
