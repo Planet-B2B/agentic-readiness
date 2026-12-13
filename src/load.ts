@@ -232,6 +232,19 @@ function uniqueByJson<Value>(values: Value[]): Value[] {
   return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()];
 }
 
+function parseAttestationFile(rawFile: unknown, benchmarkVersion: string): AttestationFile {
+  switch (benchmarkVersion) {
+    case '0.1.0':
+      return LegacyAttestationFileSchema.parse(rawFile);
+    case '0.4.0':
+      return AttestationFileV04Schema.parse(rawFile);
+    case '0.5.0':
+      return AttestationFileV05Schema.parse(rawFile);
+    default:
+      return AttestationFileSchema.parse(rawFile);
+  }
+}
+
 export async function loadAttestations(
   path: string,
   benchmarkVersion: string,
@@ -253,14 +266,7 @@ export async function loadAttestations(
     ) {
       return null;
     }
-    const file =
-      benchmarkVersion === '0.1.0'
-        ? LegacyAttestationFileSchema.parse(rawFile)
-        : benchmarkVersion === '0.4.0'
-          ? AttestationFileV04Schema.parse(rawFile)
-          : benchmarkVersion === '0.5.0'
-            ? AttestationFileV05Schema.parse(rawFile)
-            : AttestationFileSchema.parse(rawFile);
+    const file = parseAttestationFile(rawFile, benchmarkVersion);
     if (file.benchmark_version !== benchmarkVersion) {
       throw new Error(
         `Attestation benchmark version ${file.benchmark_version} does not match ${benchmarkVersion}`,

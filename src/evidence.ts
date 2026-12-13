@@ -824,40 +824,13 @@ async function evaluateCiCommand(
       paths.has(path) ? ciIntegrationInvocations(id, text, sink, githubOptions) : [],
     );
     countedInvocations.push(...invocations);
-    const matchesByExecution = new Map<string, Set<string>>();
-    const pinnedExecutions = new Set<string>();
-    for (const invocation of invocations) {
-      const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
-      for (const tool of check.tools) {
-        if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
-          matches.add(tool.id);
-        }
-      }
-      matchesByExecution.set(invocation.executionGroup, matches);
-      if (invocationPinsRuntime(invocation, check.runtime_setups)) {
-        pinnedExecutions.add(invocation.executionGroup);
-      }
-    }
+    const executions = ciExecutionMatches(invocations, check, bindings);
+    const { matchesByExecution } = executions;
     const matchedToolIds = new Set(
       [...matchesByExecution.values()].flatMap((identities) => [...identities]),
     );
-    const workflowMatches = new Map<string, Set<string>>();
-    if (check.tool_match_mode === 'same-workflow') {
-      for (const [executionGroup, identities] of matchesByExecution) {
-        if (identities.size === 0) continue;
-        const eligible =
-          (!check.job_requires_pinned_runtime || pinnedExecutions.has(executionGroup)) &&
-          check.job_required_tools.every((id) => identities.has(id));
-        if (!eligible) {
-          ineligibleJobs += 1;
-          continue;
-        }
-        const partition = ciEventPartition(executionGroup);
-        const combined = workflowMatches.get(partition) ?? new Set<string>();
-        identities.forEach((id) => combined.add(id));
-        workflowMatches.set(partition, combined);
-      }
-    }
+    const { workflowMatches, ineligible } = ciWorkflowMatches(executions, check);
+    ineligibleJobs += ineligible;
     return {
       path,
       matchedTools: check.tools.filter(({ id }) => matchedToolIds.has(id)),
@@ -916,6 +889,61 @@ async function evaluateCiCommand(
 }
 
 type CiCommandCheck = Extract<EvidenceCheck, { type: 'ci_command' }>;
+
+interface CiExecutionMatches {
+  matchesByExecution: Map<string, Set<string>>;
+  pinnedExecutions: Set<string>;
+}
+
+function ciExecutionMatches(
+  invocations: CiInvocation[],
+  check: CiCommandCheck,
+  bindings: RepositoryCommandBindings,
+): CiExecutionMatches {
+  const matchesByExecution = new Map<string, Set<string>>();
+  const pinnedExecutions = new Set<string>();
+  for (const invocation of invocations) {
+    const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
+    for (const tool of check.tools) {
+      if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
+        matches.add(tool.id);
+      }
+    }
+    matchesByExecution.set(invocation.executionGroup, matches);
+    if (invocationPinsRuntime(invocation, check.runtime_setups)) {
+      pinnedExecutions.add(invocation.executionGroup);
+    }
+  }
+  return { matchesByExecution, pinnedExecutions };
+}
+
+/**
+ * Combines the jobs of one workflow file and trigger event for the same-workflow mode. A job
+ * contributes only when it proves every job-required tool and, when required, a pinned runtime.
+ */
+function ciWorkflowMatches(
+  { matchesByExecution, pinnedExecutions }: CiExecutionMatches,
+  check: CiCommandCheck,
+): { workflowMatches: Map<string, Set<string>>; ineligible: number } {
+  const workflowMatches = new Map<string, Set<string>>();
+  let ineligible = 0;
+  if (check.tool_match_mode !== 'same-workflow') return { workflowMatches, ineligible };
+  for (const [executionGroup, identities] of matchesByExecution) {
+    if (identities.size === 0) continue;
+    const eligible =
+      (!check.job_requires_pinned_runtime || pinnedExecutions.has(executionGroup)) &&
+      check.job_required_tools.every((id) => identities.has(id));
+    if (!eligible) {
+      ineligible += 1;
+      continue;
+    }
+    const partition = ciEventPartition(executionGroup);
+    const combined = workflowMatches.get(partition) ?? new Set<string>();
+    identities.forEach((id) => combined.add(id));
+    workflowMatches.set(partition, combined);
+  }
+  return { workflowMatches, ineligible };
+}
 
 interface GithubCiOptions {
   cacheGuards: CiCommandCheck['cache_guards'];
@@ -993,21 +1021,10 @@ async function declaredControlScripts(
   const scripts: string[] = [];
   const rejected: string[] = [];
   for (const { path, text } of files) {
-    let parsed: z.infer<typeof ControlBindingFileSchema>;
-    try {
-      parsed = ControlBindingFileSchema.parse(parse(text, { maxAliasCount: 50 }) ?? {});
-    } catch {
-      rejected.push(`${path} is not a valid control-binding file`);
-      continue;
-    }
-    for (const binding of parsed.bindings) {
-      if (binding.control !== controlId) continue;
-      const script = binding.script.trim().replace(/^\.\//, '');
-      if (!isRepositoryRelativeScript(script)) {
-        rejected.push(`${path} binds ${controlId} to an unsupported script path ${binding.script}`);
-        continue;
-      }
-      if (!references.includes(path)) references.push(path);
+    const found = fileControlBindings(path, text, controlId);
+    rejected.push(...found.rejected);
+    if (found.scripts.length > 0 && !references.includes(path)) references.push(path);
+    for (const script of found.scripts) {
       if (!scripts.includes(script)) scripts.push(script);
     }
   }
@@ -1018,6 +1035,31 @@ async function declaredControlScripts(
     ...rejected,
   ];
   return { references, scripts, summary: notes.join('; ') };
+}
+
+function fileControlBindings(
+  path: string,
+  text: string,
+  controlId: string,
+): { scripts: string[]; rejected: string[] } {
+  let parsed: z.infer<typeof ControlBindingFileSchema>;
+  try {
+    parsed = ControlBindingFileSchema.parse(parse(text, { maxAliasCount: 50 }) ?? {});
+  } catch {
+    return { scripts: [], rejected: [`${path} is not a valid control-binding file`] };
+  }
+  const scripts: string[] = [];
+  const rejected: string[] = [];
+  for (const binding of parsed.bindings) {
+    if (binding.control !== controlId) continue;
+    const script = binding.script.trim().replace(/^\.\//, '');
+    if (isRepositoryRelativeScript(script)) {
+      scripts.push(script);
+    } else {
+      rejected.push(`${path} binds ${controlId} to an unsupported script path ${binding.script}`);
+    }
+  }
+  return { scripts, rejected };
 }
 
 function isRepositoryRelativeScript(path: string): boolean {
@@ -1120,12 +1162,7 @@ function ciNotCountedExplanation(
   bindings: RepositoryCommandBindings,
   exclusions: CiExclusion[],
   countedInvocations: CiInvocation[],
-  matches: {
-    aggregate: number;
-    strongestExecution: number;
-    strongestWorkflow?: number;
-    ineligibleJobs?: number;
-  },
+  matches: CiMatchCounts,
 ): string {
   const notes: string[] = [];
   const relevant = new Map<CiExclusionReason, string[]>();
@@ -1145,32 +1182,8 @@ function ciNotCountedExplanation(
       `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${limitedList(locations, ciExclusionLocationLimit)})`,
     );
   }
-  if (
-    check.tool_match_mode === 'same-execution' &&
-    matches.aggregate >= check.min_tools &&
-    matches.strongestExecution < check.min_tools
-  ) {
-    notes.push(
-      `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`,
-    );
-  }
-  if (
-    check.tool_match_mode === 'same-workflow' &&
-    matches.aggregate >= check.min_tools &&
-    Math.max(matches.strongestExecution, matches.strongestWorkflow ?? 0) < check.min_tools
-  ) {
-    const requirements = [
-      ...check.job_required_tools,
-      ...(check.job_requires_pinned_runtime ? ['a pinned runtime'] : []),
-    ];
-    const ineligible =
-      (matches.ineligibleJobs ?? 0) > 0
-        ? `; ${matches.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(', ')}`
-        : '';
-    notes.push(
-      `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches.aggregate}/${check.tools.length})${ineligible}`,
-    );
-  }
+  const splitNote = ciSplitMatchNote(check, matches);
+  if (splitNote) notes.push(splitNote);
   const rootInvocations = exclusions
     .filter(({ reason }) => reason !== 'working-directory')
     .flatMap(({ invocations }) => invocations);
@@ -1185,6 +1198,34 @@ function ciNotCountedExplanation(
     );
   }
   return notes.length > 0 ? `. Not counted: ${notes.join('; ')}` : '';
+}
+
+interface CiMatchCounts {
+  aggregate: number;
+  strongestExecution: number;
+  strongestWorkflow?: number;
+  ineligibleJobs?: number;
+}
+
+function ciSplitMatchNote(check: CiCommandCheck, matches: CiMatchCounts): string | null {
+  if (matches.aggregate < check.min_tools) return null;
+  if (check.tool_match_mode === 'same-execution') {
+    if (matches.strongestExecution >= check.min_tools) return null;
+    return `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`;
+  }
+  if (check.tool_match_mode !== 'same-workflow') return null;
+  if (Math.max(matches.strongestExecution, matches.strongestWorkflow ?? 0) >= check.min_tools) {
+    return null;
+  }
+  const requirements = [
+    ...check.job_required_tools,
+    ...(check.job_requires_pinned_runtime ? ['a pinned runtime'] : []),
+  ];
+  const ineligible =
+    (matches.ineligibleJobs ?? 0) > 0
+      ? `; ${matches.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(', ')}`
+      : '';
+  return `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches.aggregate}/${check.tools.length})${ineligible}`;
 }
 
 function limitedList(items: string[], limit: number): string {
@@ -1980,7 +2021,7 @@ function githubCacheStepQualifies(
   if (typeof paths !== 'string' || typeof key !== 'string') return false;
   const restoresInstalledTree = paths
     .split(/\r?\n/)
-    .map((entry) => entry.trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+    .map((entry) => trimTrailingSlashes(entry.trim().replace(/^\.\//, '')))
     .some((entry) =>
       guard.installed_paths.some((installed) => entry === installed || entry === `**/${installed}`),
     );
@@ -2553,7 +2594,7 @@ function resolveComputedExitCodes(source: string, path: string): string {
               index >= other.start &&
               index <= other.end,
           );
-          return !nested && /\breturn\s+\(?\s*[1-9]\d*\s*\)?\s*;?\s*$/.test(line.trim());
+          return !nested && returnsNonZeroLiteral(line);
         }),
       );
   const calls = javascript
@@ -2569,11 +2610,11 @@ function resolveComputedExitCodes(source: string, path: string): string {
       ]
     : [
         {
-          pattern: /\bsys\.exit\s*\(\s*([a-z_][\w]*)\s*\(\s*\)\s*\)/gi,
+          pattern: /\bsys\.exit\s*\(\s*([a-z_]\w*)\s*\(\s*\)\s*\)/gi,
           replacement: 'sys.exit(1)',
         },
         {
-          pattern: /\braise\s+systemexit\s*\(\s*([a-z_][\w]*)\s*\(\s*\)\s*\)/gi,
+          pattern: /\braise\s+systemexit\s*\(\s*([a-z_]\w*)\s*\(\s*\)\s*\)/gi,
           replacement: 'sys.exit(1)',
         },
       ];
@@ -2588,6 +2629,17 @@ function resolveComputedExitCodes(source: string, path: string): string {
       ),
     )
     .join('\n');
+}
+
+/** True when a source line ends in `return <non-zero integer>`, optionally parenthesised. */
+function returnsNonZeroLiteral(line: string): boolean {
+  return /\breturn\s[\s(]*[1-9]\d*[\s)]*;?$/.test(line.trim());
+}
+
+function trimTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end -= 1;
+  return path.slice(0, end);
 }
 
 function executableValidationSource(source: string, path: string): string {
