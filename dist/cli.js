@@ -107,7 +107,8 @@ var CiCommandSignatureSchema = z.object({
   required_argument_prefixes: z.array(z.array(z.string().min(1)).min(1)).default([]),
   max_arguments: z.number().int().nonnegative().optional(),
   prohibited_arguments: z.array(z.string().min(1)).default([]),
-  prohibited_argument_sequences: z.array(z.array(z.string().min(1)).min(2)).default([])
+  prohibited_argument_sequences: z.array(z.array(z.string().min(1)).min(2)).default([]),
+  resolve_computed_exit_codes: z.boolean().default(false)
 });
 var CiToolSchema = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/),
@@ -134,13 +135,39 @@ var CiInvocationGrammarSchema = z.object({
   wrappers: z.array(CiCommandWrapperSchema).default([]),
   wrapper_options_with_values: z.array(z.string().min(1)).default([])
 }).strict();
+var CiActionIdentitySchema = z.string().regex(/^[^/@\s]+\/[^@\s]+$/);
+var CiRuntimeSetupSchema = z.object({
+  action: CiActionIdentitySchema,
+  version_inputs: z.array(z.string().min(1)).default([]),
+  version_file_inputs: z.array(z.string().min(1)).default([]),
+  version_outputs: z.array(z.string().min(1)).default([])
+}).strict().refine(
+  (setup) => setup.version_inputs.length > 0 || setup.version_file_inputs.length > 0,
+  "A runtime setup must name at least one version input"
+);
+var CiCacheGuardSchema = z.object({
+  action: CiActionIdentitySchema,
+  hit_output: z.string().min(1),
+  path_input: z.string().min(1),
+  key_input: z.string().min(1),
+  lookup_only_input: z.string().min(1).optional(),
+  installed_paths: z.array(z.string().min(1)).min(1),
+  lockfiles: z.array(z.string().min(1)).min(1),
+  runtime_files: z.array(z.string().min(1)).default([])
+}).strict();
 var CiCommandSchema = z.object({
   type: z.literal("ci_command"),
   scope: z.literal("repository").default("repository"),
   providers: z.array(CiProviderSchema).default([]),
   tools: z.array(CiToolSchema).default([]),
   min_tools: z.number().int().positive().default(1),
-  tool_match_mode: z.enum(["aggregate", "same-execution"]).default("aggregate"),
+  tool_match_mode: z.enum(["aggregate", "same-execution", "same-workflow"]).default("aggregate"),
+  job_required_tools: z.array(z.string().regex(/^[a-z0-9-]+$/)).default([]),
+  job_requires_pinned_runtime: z.boolean().default(false),
+  runtime_setups: z.array(CiRuntimeSetupSchema).default([]),
+  cache_guards: z.array(CiCacheGuardSchema).default([]),
+  binding_declarations: z.array(z.string().min(1)).default([]),
+  resolve_computed_exit_codes: z.boolean().default(false),
   invocation_grammar: CiInvocationGrammarSchema.default({
     wrappers: [],
     wrapper_options_with_values: []
@@ -204,7 +231,9 @@ var DetectorAdapterExtensionSchema = z.object({
   terms: z.array(z.string().min(1)).min(1).optional(),
   required_any_terms: z.array(z.string().min(1)).min(1).optional(),
   ci_providers: z.array(CiProviderSchema).min(1).optional(),
-  ci_tools: z.array(CiToolSchema).min(1).optional()
+  ci_tools: z.array(CiToolSchema).min(1).optional(),
+  ci_runtime_setups: z.array(CiRuntimeSetupSchema).min(1).optional(),
+  ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional()
 }).strict().superRefine((extension, context) => {
   const extensionKinds = [
     extension.patterns,
@@ -212,12 +241,14 @@ var DetectorAdapterExtensionSchema = z.object({
     extension.terms,
     extension.required_any_terms,
     extension.ci_providers,
-    extension.ci_tools
+    extension.ci_tools,
+    extension.ci_runtime_setups,
+    extension.ci_cache_guards
   ].filter(Boolean).length;
   if (extensionKinds !== 1) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, or ci_tools"
+      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, or ci_cache_guards"
     });
   }
 });
@@ -284,11 +315,15 @@ var AttestationFileSchema = z.object({
   benchmark_version: z.string().min(1),
   attestations: z.record(z.string(), AttestationSchema).default({})
 });
-var AttestationFileV04Schema = z.object({
-  benchmark_version: z.literal("0.4.0"),
-  target: AttestationTargetV04Schema,
-  attestations: z.record(AttestationControlIdV04Schema, AttestationV04Schema)
-}).strict();
+function targetedAttestationFileSchema(version) {
+  return z.object({
+    benchmark_version: z.literal(version),
+    target: AttestationTargetV04Schema,
+    attestations: z.record(AttestationControlIdV04Schema, AttestationV04Schema)
+  }).strict();
+}
+var AttestationFileV04Schema = targetedAttestationFileSchema("0.4.0");
+var AttestationFileV05Schema = targetedAttestationFileSchema("0.5.0");
 var LegacyAttestationFileSchema = z.object({
   benchmark_version: z.string().min(1),
   attestations: z.record(z.string(), LegacyAttestationSchema).default({})
@@ -364,6 +399,7 @@ function modernAgentEvidenceFileSchema(version) {
 }
 var AgentEvidenceFileV03Schema = modernAgentEvidenceFileSchema("0.3.0");
 var AgentEvidenceFileV04Schema = modernAgentEvidenceFileSchema("0.4.0");
+var AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema("0.5.0");
 
 // src/load.ts
 var packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -525,7 +561,29 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
       }
       check.tools = [...tools.values()];
     }
+    if (extension.ci_runtime_setups) {
+      if (check.type !== "ci_command") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add CI runtime setups to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.runtime_setups = uniqueByJson([
+        ...check.runtime_setups,
+        ...extension.ci_runtime_setups
+      ]);
+    }
+    if (extension.ci_cache_guards) {
+      if (check.type !== "ci_command") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add CI cache guards to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.cache_guards = uniqueByJson([...check.cache_guards, ...extension.ci_cache_guards]);
+    }
   }
+}
+function uniqueByJson(values) {
+  return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()];
 }
 async function loadAttestations(path, benchmarkVersion, options = {}) {
   try {
@@ -541,7 +599,7 @@ async function loadAttestations(path, benchmarkVersion, options = {}) {
     )) {
       return null;
     }
-    const file = benchmarkVersion === "0.1.0" ? LegacyAttestationFileSchema.parse(rawFile) : benchmarkVersion === "0.4.0" ? AttestationFileV04Schema.parse(rawFile) : AttestationFileSchema.parse(rawFile);
+    const file = benchmarkVersion === "0.1.0" ? LegacyAttestationFileSchema.parse(rawFile) : benchmarkVersion === "0.4.0" ? AttestationFileV04Schema.parse(rawFile) : benchmarkVersion === "0.5.0" ? AttestationFileV05Schema.parse(rawFile) : AttestationFileSchema.parse(rawFile);
     if (file.benchmark_version !== benchmarkVersion) {
       throw new Error(
         `Attestation benchmark version ${file.benchmark_version} does not match ${benchmarkVersion}`
@@ -575,6 +633,7 @@ async function loadAgentEvidence(path, benchmarkVersion, options = {}) {
       if (benchmarkVersion === "0.2.0") return AgentEvidenceFileSchema.parse(rawFile);
       if (benchmarkVersion === "0.3.0") return AgentEvidenceFileV03Schema.parse(rawFile);
       if (benchmarkVersion === "0.4.0") return AgentEvidenceFileV04Schema.parse(rawFile);
+      if (benchmarkVersion === "0.5.0") return AgentEvidenceFileV05Schema.parse(rawFile);
       throw new Error(`Agent evidence bundles are unsupported for benchmark ${benchmarkVersion}`);
     })();
     if (file.benchmark_version !== benchmarkVersion) {
@@ -606,12 +665,35 @@ function handleVersionMismatch(label, path, artifactVersion, benchmarkVersion, r
   );
   return true;
 }
+var ciCommandV05Versions = /* @__PURE__ */ new Set(["0.5.0"]);
+function validateCiCommandExtensions(benchmark, controlId, check) {
+  const usesV05Semantics = check.tools.some(
+    ({ commands }) => commands.some(({ resolve_computed_exit_codes: resolves }) => resolves)
+  ) || check.tool_match_mode === "same-workflow" || check.job_required_tools.length > 0 || check.job_requires_pinned_runtime || check.runtime_setups.length > 0 || check.cache_guards.length > 0 || check.binding_declarations.length > 0 || check.resolve_computed_exit_codes;
+  if (usesV05Semantics && !ciCommandV05Versions.has(benchmark.version)) {
+    throw new Error(
+      `${controlId} uses CI evidence rules introduced in v0.5, which would change benchmark ${benchmark.version}`
+    );
+  }
+  const toolIds = new Set(check.tools.map(({ id }) => id));
+  const unknownTool = check.job_required_tools.find((id) => !toolIds.has(id));
+  if (unknownTool) {
+    throw new Error(`${controlId} requires an undefined CI tool in every job: ${unknownTool}`);
+  }
+  const usesJobRequirements = check.job_required_tools.length > 0 || check.job_requires_pinned_runtime;
+  if (usesJobRequirements && check.tool_match_mode !== "same-workflow") {
+    throw new Error(`${controlId} sets job requirements outside the same-workflow match mode`);
+  }
+  if (check.job_requires_pinned_runtime && check.runtime_setups.length === 0) {
+    throw new Error(`${controlId} requires a pinned runtime without a runtime setup adapter`);
+  }
+}
 function validateCatalog(benchmark, controls) {
   const ids = /* @__PURE__ */ new Set();
   for (const control of controls) {
     if (ids.has(control.id)) throw new Error(`Duplicate control id: ${control.id}`);
     ids.add(control.id);
-    if (["0.2.0", "0.3.0", "0.4.0"].includes(benchmark.version) && control.evidence.some(({ type }) => type === "content_any" || type === "content_all")) {
+    if (["0.2.0", "0.3.0", "0.4.0", "0.5.0"].includes(benchmark.version) && control.evidence.some(({ type }) => type === "content_any" || type === "content_all")) {
       throw new Error(
         `${control.id} uses a legacy broad content collector in benchmark ${benchmark.version}`
       );
@@ -627,7 +709,7 @@ function validateCatalog(benchmark, controls) {
     if (benchmark.version === "0.2.0" && control.agent_evidence_scopes.some((scope) => scope === "repository")) {
       throw new Error(`${control.id} changes immutable v0.2 repository evidence semantics`);
     }
-    if (["0.2.0", "0.3.0", "0.4.0"].includes(benchmark.version) && control.allow_attestation && !control.evidence.some(({ type }) => type === "manual")) {
+    if (["0.2.0", "0.3.0", "0.4.0", "0.5.0"].includes(benchmark.version) && control.allow_attestation && !control.evidence.some(({ type }) => type === "manual")) {
       throw new Error(`${control.id} allows attestation for repository-detected evidence`);
     }
     if (control.evidence_mode === "any" && control.evidence.length < 2) {
@@ -646,6 +728,7 @@ function validateCatalog(benchmark, controls) {
       if (check.type === "ci_command" && check.min_tools > check.tools.length) {
         throw new Error(`${control.id} requires more CI tools than it defines`);
       }
+      if (check.type === "ci_command") validateCiCommandExtensions(benchmark, control.id, check);
       if (check.type === "content_groups") {
         const groupIds = check.groups.map(({ id }) => id);
         if (new Set(groupIds).size !== groupIds.length) {
@@ -760,7 +843,7 @@ function appendControlDetails(lines, heading, controls, showCheckSummary) {
   }
 }
 function toMarkdown(report) {
-  const showCheckSummary = report.benchmark.version === "0.4.0";
+  const showCheckSummary = ["0.4.0", "0.5.0"].includes(report.benchmark.version);
   const target = report.profiles.find(({ id }) => id === report.target.profile);
   const targetDependencies = target?.evidence_dependencies;
   const dependencyCount = (targetDependencies?.agent_collected ?? 0) + (targetDependencies?.attested ?? 0);
@@ -989,6 +1072,7 @@ import { lstat, readFile as readFile2, realpath as realpath2, stat } from "fs/pr
 import { basename, resolve as resolve3, sep as sep2 } from "path";
 import fg2 from "fast-glob";
 import { parse as parse2 } from "yaml";
+import { z as z2 } from "zod";
 var maxContentFileBytes = 512e3;
 var maxContentFiles = 250;
 var maxContentTotalBytes = 5e6;
@@ -1565,7 +1649,9 @@ function strongestGroupMatch(text, groups, minGroups, maxSpanLines) {
   }
   return { matchedGroups: strongestGroups, qualifies: strongestGroups.length >= minGroups };
 }
-async function evaluateCiCommand(context, check) {
+async function evaluateCiCommand(context, declaredCheck, controlId) {
+  const declaredScripts = await declaredControlScripts(context, declaredCheck, controlId);
+  const check = effectiveCiCommandCheck(declaredCheck, declaredScripts.scripts);
   const bindings = await repositoryCommandBindings(context, check.tools);
   const patterns = check.providers.flatMap(({ files: files2 }) => files2);
   const files = await readSearchableFiles(context, patterns, check.max_files_per_pattern, true);
@@ -1575,15 +1661,21 @@ async function evaluateCiCommand(context, check) {
       paths: new Set(await matches(context, provider.files))
     }))
   );
+  const githubOptions = {
+    cacheGuards: check.cache_guards,
+    runtimeSetups: check.runtime_setups
+  };
   const exclusions = [];
   const countedInvocations = [];
+  let ineligibleJobs = 0;
   const inspected = files.map(({ path, text }) => {
     const sink = { path, exclusions };
     const invocations = providerPaths.flatMap(
-      ({ id, paths }) => paths.has(path) ? ciIntegrationInvocations(id, text, sink) : []
+      ({ id, paths }) => paths.has(path) ? ciIntegrationInvocations(id, text, sink, githubOptions) : []
     );
     countedInvocations.push(...invocations);
     const matchesByExecution = /* @__PURE__ */ new Map();
+    const pinnedExecutions = /* @__PURE__ */ new Set();
     for (const invocation of invocations) {
       const matches2 = matchesByExecution.get(invocation.executionGroup) ?? /* @__PURE__ */ new Set();
       for (const tool of check.tools) {
@@ -1592,17 +1684,36 @@ async function evaluateCiCommand(context, check) {
         }
       }
       matchesByExecution.set(invocation.executionGroup, matches2);
+      if (invocationPinsRuntime(invocation, check.runtime_setups)) {
+        pinnedExecutions.add(invocation.executionGroup);
+      }
     }
     const matchedToolIds2 = new Set(
       [...matchesByExecution.values()].flatMap((identities) => [...identities])
     );
+    const workflowMatches = /* @__PURE__ */ new Map();
+    if (check.tool_match_mode === "same-workflow") {
+      for (const [executionGroup, identities] of matchesByExecution) {
+        if (identities.size === 0) continue;
+        const eligible = (!check.job_requires_pinned_runtime || pinnedExecutions.has(executionGroup)) && check.job_required_tools.every((id) => identities.has(id));
+        if (!eligible) {
+          ineligibleJobs += 1;
+          continue;
+        }
+        const partition = ciEventPartition(executionGroup);
+        const combined = workflowMatches.get(partition) ?? /* @__PURE__ */ new Set();
+        identities.forEach((id) => combined.add(id));
+        workflowMatches.set(partition, combined);
+      }
+    }
     return {
       path,
       matchedTools: check.tools.filter(({ id }) => matchedToolIds2.has(id)),
       strongestExecutionMatch: Math.max(
         0,
         ...[...matchesByExecution.values()].map(({ size }) => size)
-      )
+      ),
+      strongestWorkflowMatch: Math.max(0, ...[...workflowMatches.values()].map(({ size }) => size))
     };
   });
   const matchedToolIds = new Set(
@@ -1613,19 +1724,143 @@ async function evaluateCiCommand(context, check) {
     0,
     ...inspected.map(({ strongestExecutionMatch: strongestExecutionMatch2 }) => strongestExecutionMatch2)
   );
-  const passed = check.tool_match_mode === "same-execution" ? strongestExecutionMatch >= check.min_tools : matchedToolIds.size >= check.min_tools;
-  const matchSummary = check.tool_match_mode === "same-execution" ? `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}` : `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  const strongestWorkflowMatch = Math.max(
+    0,
+    ...inspected.map(({ strongestWorkflowMatch: strongestWorkflowMatch2 }) => strongestWorkflowMatch2)
+  );
+  const passed = (() => {
+    if (check.tool_match_mode === "same-execution")
+      return strongestExecutionMatch >= check.min_tools;
+    if (check.tool_match_mode === "same-workflow") {
+      return Math.max(strongestExecutionMatch, strongestWorkflowMatch) >= check.min_tools;
+    }
+    return matchedToolIds.size >= check.min_tools;
+  })();
+  const matchSummary = (() => {
+    if (check.tool_match_mode === "same-execution") {
+      return `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}`;
+    }
+    if (check.tool_match_mode === "same-workflow") {
+      return `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}; strongest same-workflow command-class match ${strongestWorkflowMatch}/${check.tools.length}`;
+    }
+    return `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  })();
   const explanation = passed ? "" : ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, {
     aggregate: matchedToolIds.size,
-    strongestExecution: strongestExecutionMatch
+    strongestExecution: strongestExecutionMatch,
+    strongestWorkflow: strongestWorkflowMatch,
+    ineligibleJobs
   });
+  const bindingSummary = declaredScripts.summary ? `; ${declaredScripts.summary}` : "";
   return result(
     check.type,
     check.scope,
     passed ? "met" : "not_met",
-    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${explanation}`,
-    contributing.map(({ path }) => path)
+    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${bindingSummary}${explanation}`,
+    [...contributing.map(({ path }) => path), ...declaredScripts.references]
   );
+}
+var emptyGithubCiOptions = { cacheGuards: [], runtimeSetups: [] };
+function ciEventPartition(executionGroup) {
+  const marker = executionGroup.lastIndexOf(":event-");
+  return marker === -1 ? executionGroup : executionGroup.slice(marker + 1);
+}
+function actionIdentity(value) {
+  const action = /^([^@\s]+)@([^@\s]+)$/.exec(value.trim());
+  return action ? action[1]?.toLowerCase() ?? null : null;
+}
+function invocationPinsRuntime(invocation, setups) {
+  if (invocation.kind !== "action" || !invocation.inputs) return false;
+  const identity = actionIdentity(invocation.value);
+  const setup = setups.find(({ action }) => action.toLowerCase() === identity);
+  if (!setup) return false;
+  const inputs = invocation.inputs;
+  return setup.version_file_inputs.some((input) => isStaticPathInput(inputs[input])) || setup.version_inputs.some((input) => isPinnedVersionInput(inputs[input]));
+}
+function isStaticPathInput(value) {
+  return typeof value === "string" && value.trim().length > 0 && !value.includes("${{");
+}
+function isPinnedVersionInput(value) {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "string") return false;
+  const version = value.trim();
+  return /^v?\d/.test(version) && !version.includes("${{") && !/[*^~<>|]/.test(version);
+}
+var ControlBindingFileSchema = z2.object({
+  bindings: z2.array(
+    z2.object({
+      control: z2.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/),
+      script: z2.string().min(1)
+    }).strict()
+  ).default([])
+}).strict();
+async function declaredControlScripts(context, check, controlId) {
+  const none = { references: [], scripts: [], summary: "" };
+  if (check.binding_declarations.length === 0) return none;
+  const files = await readSearchableFiles(context, check.binding_declarations, void 0, true);
+  const references2 = [];
+  const scripts = [];
+  const rejected = [];
+  for (const { path, text } of files) {
+    let parsed;
+    try {
+      parsed = ControlBindingFileSchema.parse(parse2(text, { maxAliasCount: 50 }) ?? {});
+    } catch {
+      rejected.push(`${path} is not a valid control-binding file`);
+      continue;
+    }
+    for (const binding of parsed.bindings) {
+      if (binding.control !== controlId) continue;
+      const script = binding.script.trim().replace(/^\.\//, "");
+      if (!isRepositoryRelativeScript(script)) {
+        rejected.push(`${path} binds ${controlId} to an unsupported script path ${binding.script}`);
+        continue;
+      }
+      if (!references2.includes(path)) references2.push(path);
+      if (!scripts.includes(script)) scripts.push(script);
+    }
+  }
+  const notes = [
+    ...scripts.length > 0 ? [`declared binding(s) for ${controlId}: ${limitedList(scripts, ciMissingScriptLimit)}`] : [],
+    ...rejected
+  ];
+  return { references: references2, scripts, summary: notes.join("; ") };
+}
+function isRepositoryRelativeScript(path) {
+  if (path.length === 0 || path.includes("${{") || /\s/.test(path)) return false;
+  if (path.startsWith("/") || path.startsWith("~") || /^[a-z]:[\\/]/i.test(path)) return false;
+  return !path.split(/[\\/]+/).some((segment) => segment === ".." || segment === "");
+}
+function scriptLanguage(path) {
+  if (/\.[cm]?[jt]sx?$/i.test(path)) return "javascript";
+  if (/\.py$/i.test(path)) return "python";
+  if (/\.(?:ba)?sh$/i.test(path)) return "shell";
+  return null;
+}
+function effectiveCiCommandCheck(check, declaredScripts) {
+  if (declaredScripts.length === 0 && !check.resolve_computed_exit_codes) return check;
+  return {
+    ...check,
+    tools: check.tools.map((tool) => ({
+      ...tool,
+      commands: tool.commands.map((signature) => {
+        const scriptGroupIndex = signature.argument_groups.findIndex(
+          (group) => group.some(isRepositoryCommandPath)
+        );
+        const languages = new Set(
+          (signature.argument_groups[scriptGroupIndex] ?? []).filter(isRepositoryCommandPath).map(scriptLanguage)
+        );
+        const additions = declaredScripts.filter((script) => languages.has(scriptLanguage(script))).map((script) => `./${script}`);
+        return {
+          ...signature,
+          resolve_computed_exit_codes: signature.resolve_computed_exit_codes || check.resolve_computed_exit_codes,
+          argument_groups: additions.length === 0 ? signature.argument_groups : signature.argument_groups.map(
+            (group, index) => index === scriptGroupIndex ? [.../* @__PURE__ */ new Set([...group, ...additions])] : group
+          )
+        };
+      })
+    }))
+  };
 }
 var ciExclusionDescriptions = {
   "integration-trigger": "workflow does not run on every pull-request update (pull_request with opened, synchronize and reopened, or merge_group, without path filters)",
@@ -1635,6 +1870,7 @@ var ciExclusionDescriptions = {
   "job-shape": "job has no runner or no steps",
   "step-disabled": "step is disabled or allowed to fail",
   "step-condition": "step condition is not statically known to run on pull requests, for example a cache-hit guard",
+  "cache-guard": "step is skipped on a cache hit, and that cache does not restore the installed dependency tree keyed on both the lockfile and the runtime",
   checkout: "step runs without a preceding checkout of the change under review",
   "working-directory": "step runs outside the repository root",
   shell: "runner label is dynamic or names no Linux or macOS image, so the default shell is unknown; set shell: bash on the step or defaults.run.shell: bash",
@@ -1664,6 +1900,16 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
   if (check.tool_match_mode === "same-execution" && matches2.aggregate >= check.min_tools && matches2.strongestExecution < check.min_tools) {
     notes.push(
       `recognized command classes are split across separate jobs or trigger events (aggregate ${matches2.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`
+    );
+  }
+  if (check.tool_match_mode === "same-workflow" && matches2.aggregate >= check.min_tools && Math.max(matches2.strongestExecution, matches2.strongestWorkflow ?? 0) < check.min_tools) {
+    const requirements = [
+      ...check.job_required_tools,
+      ...check.job_requires_pinned_runtime ? ["a pinned runtime"] : []
+    ];
+    const ineligible = (matches2.ineligibleJobs ?? 0) > 0 ? `; ${matches2.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(", ")}` : "";
+    notes.push(
+      `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches2.aggregate}/${check.tools.length})${ineligible}`
     );
   }
   const rootInvocations = exclusions.filter(({ reason }) => reason !== "working-directory").flatMap(({ invocations }) => invocations);
@@ -1798,18 +2044,20 @@ function isRepositoryCommandPath(value) {
 function normalizeCommandPath(value) {
   return value.replace(/^\.\//, "");
 }
-function ciIntegrationInvocations(provider, text, sink) {
+function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGithubCiOptions) {
   try {
     const document = asRecord(parse2(text, { maxAliasCount: 50 }));
     if (!document) return [];
-    if (provider === "github-actions") return githubIntegrationInvocations(document, sink);
+    if (provider === "github-actions") {
+      return githubIntegrationInvocations(document, sink, githubOptions);
+    }
     if (provider === "gitlab-ci") return gitlabIntegrationInvocations(document);
     return azureIntegrationInvocations(document);
   } catch {
     return [];
   }
 }
-function githubIntegrationInvocations(document, sink) {
+function githubIntegrationInvocations(document, sink, options = emptyGithubCiOptions) {
   const jobs = asRecord(document.jobs);
   const potentialWorkflowInvocations = () => Object.entries(jobs ?? {}).flatMap(
     ([name, job]) => githubPotentialJobInvocations(job, `github:${name}`)
@@ -1826,10 +2074,10 @@ function githubIntegrationInvocations(document, sink) {
     return [];
   }
   return Object.entries(jobs).flatMap(
-    ([name, job]) => githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name)
+    ([name, job]) => githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name, options)
   );
 }
-function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup, sink, jobName = executionGroup) {
+function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup, sink, jobName = executionGroup, options = emptyGithubCiOptions) {
   const job = asRecord(value);
   if (!job) return [];
   const jobLocation = `job ${jobName}`;
@@ -1852,10 +2100,18 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
   if (!jobDefaults.valid) return excludeJob("run-defaults");
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = /* @__PURE__ */ new Set();
+  const priorSteps = /* @__PURE__ */ new Map();
   return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord(stepValue);
     if (!step) return [];
-    const condition = githubConditionEvents(step.if, events);
+    const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
+    const condition = cacheGuard === "qualified" ? { certain: true, events: new Set(events) } : githubConditionEvents(step.if, events);
+    if (typeof step.id === "string" && step.id.trim().length > 0) {
+      priorSteps.set(step.id.trim(), {
+        step,
+        unconditional: !isDisabledCiNode(step) && condition.certain && [...events].every((event) => condition.events.has(event))
+      });
+    }
     const checkout = githubCheckoutDisposition(step);
     if (checkout) {
       if (checkout === "preserve") return [];
@@ -1878,6 +2134,7 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
       return [];
     };
     if (isDisabledCiNode(step)) return excludeStep("step-disabled");
+    if (cacheGuard === "unqualified") return excludeStep("cache-guard");
     if (!condition.certain) return excludeStep("step-condition");
     const stepEvents = condition.events;
     if (stepEvents.size === 0) return excludeStep("step-condition");
@@ -1950,7 +2207,9 @@ function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, run
   const step = asRecord(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== void 0 && step.run !== void 0) return [];
-  const action = invocationFromField(step, "uses", "action", executionGroup);
+  const baseAction = invocationFromField(step, "uses", "action", executionGroup);
+  const actionInputs = asRecord(step.with);
+  const action = baseAction && actionInputs ? { ...baseAction, inputs: actionInputs } : baseAction;
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
   const atRoot = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory);
   const command = atRoot && shell.supported ? invocationFromField(step, "run", "command", executionGroup, shell.failFast) : null;
@@ -2193,6 +2452,62 @@ function githubTriggerAllowsIntegration(value, name) {
   const types = new Set(stringValues(trigger.types).map((type) => type.toLowerCase()));
   const requiredTypes = name === "pull_request" ? ["opened", "reopened", "synchronize"] : ["checks_requested"];
   return requiredTypes.every((type) => types.has(type));
+}
+function githubCacheMissGuard(value, priorSteps, options, events) {
+  if (options.cacheGuards.length === 0 || typeof value !== "string" || events.size === 0) {
+    return null;
+  }
+  const expression = /^\s*(?:\$\{\{\s*)?steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)\s*!=\s*(['"])true\3\s*(?:\}\}\s*)?$/i.exec(
+    value
+  );
+  if (!expression) return null;
+  const [, stepId = "", output = ""] = expression;
+  const prior = priorSteps.get(stepId);
+  if (!prior?.unconditional || typeof prior.step.uses !== "string") return "unqualified";
+  const identity = actionIdentity(prior.step.uses);
+  const inputs = asRecord(prior.step.with);
+  if (!inputs) return "unqualified";
+  const qualifies = options.cacheGuards.filter(
+    ({ action, hit_output: hitOutput }) => action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase()
+  ).some((guard) => githubCacheStepQualifies(guard, inputs, priorSteps, options));
+  return qualifies ? "qualified" : "unqualified";
+}
+function githubCacheStepQualifies(guard, inputs, priorSteps, options) {
+  if (guard.lookup_only_input && githubInputIsEnabled(inputs[guard.lookup_only_input])) {
+    return false;
+  }
+  const paths = inputs[guard.path_input];
+  const key = inputs[guard.key_input];
+  if (typeof paths !== "string" || typeof key !== "string") return false;
+  const restoresInstalledTree = paths.split(/\r?\n/).map((entry) => entry.trim().replace(/^\.\//, "").replace(/\/+$/, "")).some(
+    (entry) => guard.installed_paths.some((installed) => entry === installed || entry === `**/${installed}`)
+  );
+  const hashedFiles = githubHashedFiles(key);
+  const keyedOnLockfile = hashedFiles.some((file) => guard.lockfiles.includes(file));
+  const keyedOnRuntime = hashedFiles.some((file) => guard.runtime_files.includes(file)) || githubStepOutputReferences(key).some(({ stepId: setupId, output: setupOutput }) => {
+    const setupStep = priorSteps.get(setupId);
+    if (!setupStep?.unconditional || typeof setupStep.step.uses !== "string") return false;
+    const setupIdentity = actionIdentity(setupStep.step.uses);
+    return options.runtimeSetups.some(
+      ({ action, version_outputs: outputs }) => action.toLowerCase() === setupIdentity && outputs.some((candidate) => candidate.toLowerCase() === setupOutput)
+    );
+  });
+  return restoresInstalledTree && keyedOnLockfile && keyedOnRuntime;
+}
+function githubInputIsEnabled(value) {
+  if (value === true) return true;
+  return typeof value === "string" && value.trim().toLowerCase() !== "false";
+}
+function githubHashedFiles(key) {
+  return [...key.matchAll(/hashfiles\s*\(([^)]*)\)/gi)].flatMap(
+    (match) => (match[1] ?? "").split(",").map((argument) => argument.trim().replace(/^['"]|['"]$/g, "")).map((file) => file.replace(/^(?:\*\*\/)+/, "").replace(/^\.\//, "")).filter((file) => file.length > 0 && !/[*?[\]{}]/.test(file))
+  );
+}
+function githubStepOutputReferences(key) {
+  return [...key.matchAll(/steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)/gi)].map((match) => ({
+    stepId: match[1] ?? "",
+    output: (match[2] ?? "").toLowerCase()
+  }));
 }
 function githubConditionEvents(value, parentEvents) {
   if (value === void 0 || value === true) {
@@ -2524,14 +2839,19 @@ function commandSourceMatches(signature, arguments_, bindings) {
   if (signature.source_content_groups.length === 0 && signature.source_pattern_groups.length === 0) {
     return true;
   }
-  const sourcePaths = signature.argument_groups.flat().filter(isRepositoryCommandPath).map(normalizeCommandPath).filter((path) => arguments_.some((argument) => normalizeCommandPath(argument) === path));
+  const sourcePaths = signature.argument_groups.flat().filter(isRepositoryCommandPath).map(normalizeCommandPath).filter(
+    (path) => arguments_.some(
+      (argument) => normalizeCommandPath(argument).toLowerCase() === path.toLowerCase()
+    )
+  );
   return sourcePaths.some((path) => {
     const source = bindings.commandSources.get(path);
     if (source === void 0) return false;
     const uncommented = stripSourceComments(source, path);
     if (hasUnresolvedJavascriptCallable(uncommented, path)) return false;
     if (hasObviouslyUnreachableBranch(uncommented, path)) return false;
-    const executableSource = executableValidationSource(uncommented, path);
+    const reachableSource = executableValidationSource(uncommented, path);
+    const executableSource = signature.resolve_computed_exit_codes ? resolveComputedExitCodes(reachableSource, path) : reachableSource;
     return sourceGroupsAreCoLocated(
       executableSource,
       signature.source_content_groups,
@@ -2542,6 +2862,50 @@ function commandSourceMatches(signature, arguments_, bindings) {
       signature.source_max_span_lines
     );
   });
+}
+function resolveComputedExitCodes(source, path) {
+  const lines = source.split(/\r?\n/);
+  const blocks = sourceFunctionBlocks(lines, path);
+  const python = /\.py$/i.test(path);
+  const javascript = /\.[cm]?[jt]sx?$/i.test(path);
+  if (!python && !javascript) return source;
+  const returnsNonZero = (name) => blocks.filter((block) => block.name === name).some(
+    (block) => lines.slice(block.start, block.end + 1).some((line, offset) => {
+      const index = block.start + offset;
+      const nested = blocks.some(
+        (other) => other !== block && other.start > block.start && other.end <= block.end && index >= other.start && index <= other.end
+      );
+      return !nested && /\breturn\s+\(?\s*[1-9]\d*\s*\)?\s*;?\s*$/.test(line.trim());
+    })
+  );
+  const calls = javascript ? [
+    {
+      pattern: /\bprocess\.exit\s*\(\s*(?:await\s+)?([a-z_$][\w$]*)\s*\(\s*\)\s*\)/gi,
+      replacement: "process.exit(1)"
+    },
+    {
+      pattern: /\bprocess\.exitcode\s*=\s*(?:await\s+)?([a-z_$][\w$]*)\s*\(\s*\)/gi,
+      replacement: "process.exitCode = 1"
+    }
+  ] : [
+    {
+      pattern: /\bsys\.exit\s*\(\s*([a-z_][\w]*)\s*\(\s*\)\s*\)/gi,
+      replacement: "sys.exit(1)"
+    },
+    {
+      pattern: /\braise\s+systemexit\s*\(\s*([a-z_][\w]*)\s*\(\s*\)\s*\)/gi,
+      replacement: "sys.exit(1)"
+    }
+  ];
+  return lines.map(
+    (line) => calls.reduce(
+      (current, { pattern, replacement }) => current.replace(
+        pattern,
+        (match, name) => returnsNonZero(name) ? replacement : match
+      ),
+      line
+    )
+  ).join("\n");
 }
 function executableValidationSource(source, path) {
   const lines = source.split(/\r?\n/);
@@ -3101,7 +3465,7 @@ async function evaluateMaxBytes(context, check) {
 function result(type, scope, status, summary, references2) {
   return { type, scope, status, summary, references: references2 };
 }
-async function evaluateCheck(context, check) {
+async function evaluateCheck(context, check, controlId) {
   switch (check.type) {
     case "path_any":
       return evaluatePathAny(context, check);
@@ -3117,7 +3481,7 @@ async function evaluateCheck(context, check) {
     case "content_groups":
       return evaluateContentGroups(context, check);
     case "ci_command":
-      return evaluateCiCommand(context, check);
+      return evaluateCiCommand(context, check, controlId);
     case "max_bytes":
       return evaluateMaxBytes(context, check);
     case "manual":
@@ -3253,7 +3617,7 @@ function resolveControl(control, evidence, attestation, agentEvidence) {
 }
 async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date()) {
   const evidence = await Promise.all(
-    control.evidence.map(async (check) => evaluateCheck(context, check))
+    control.evidence.map(async (check) => evaluateCheck(context, check, control.id))
   );
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);
@@ -3280,7 +3644,10 @@ function controlPasses(control) {
   return control.status === "met" || control.status === "not_applicable";
 }
 function usesModernEvidence(version) {
-  return version === "0.3.0" || version === "0.4.0";
+  return version === "0.3.0" || version === "0.4.0" || version === "0.5.0";
+}
+function usesTargetedAttestations(version) {
+  return version === "0.4.0" || version === "0.5.0";
 }
 function reportSchemaVersion(version) {
   if (usesModernEvidence(version)) {
@@ -3491,7 +3858,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
   };
 }
 function validateAttestations(benchmark, catalog, context, attestations, now) {
-  if (!attestations || benchmark.version !== "0.4.0") return;
+  if (!attestations || !usesTargetedAttestations(benchmark.version)) return;
   if (attestations.benchmark_version !== benchmark.version) {
     throw new Error(
       `Attestation benchmark ${attestations.benchmark_version} does not match ${benchmark.version}`
@@ -3501,7 +3868,7 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
     repositoryEvidenceTarget(context.metadata).repository
   );
   if (!attestations.target) {
-    throw new Error("ADRB v0.4 attestations require a repository target");
+    throw new Error(`ADRB v${benchmark.version} attestations require a repository target`);
   }
   if (normalizeRepositoryTarget(attestations.target.repository) !== expectedTarget) {
     throw new Error("Attestation target does not match the assessed repository");
