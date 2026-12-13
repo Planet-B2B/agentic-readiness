@@ -26,7 +26,7 @@ You do not need to install or learn the CLI yourself. Paste this instruction int
 GitHub Copilot, Cursor, or another coding agent that has terminal access to your repository:
 
 > Perform the complete ADRB v0.4 assessment of this repository for AI-agent pull-request work using
-> `agentic-scorecard@0.4.0`. First select and state the commit without modifying my checkout; preserve
+> `agentic-scorecard@0.4.1`. First select and state the commit without modifying my checkout; preserve
 > HEAD when the checkout is dirty, and use upstream only if I requested the latest upstream state.
 > Assess it from a clean worktree and keep all generated artifacts in a durable directory outside any
 > temporary worktree. Run the tracked repository baseline, then run `init-evidence`, read its evidence
@@ -41,8 +41,9 @@ The complete copy-and-paste prompt, including privacy limits and exact commands,
 fast filesystem scan remains available, but it is explicitly a **repository-only baseline** and
 cannot establish platform, organization, or outcome controls by itself.
 
-The reference CLI/package and immutable benchmark are both version 0.4.0. Generated report and
-evidence filenames use the benchmark version.
+The reference CLI/package is version 0.4.1. Generated report and evidence filenames use benchmark
+version 0.4.0 because the patch release changed report explanations, not the immutable scoring
+benchmark.
 
 ## Feedback and community
 
@@ -77,7 +78,7 @@ A supported Node.js LTS release (20.19+, 22.13+, or 24+) is required. Assessment
 read-only, and offline by default.
 
 ```bash
-npx agentic-scorecard@0.4.0 assess /path/to/repository \
+npx agentic-scorecard@0.4.1 assess /path/to/repository \
   --profile pr-creation \
   --scope tracked \
   --format markdown \
@@ -87,7 +88,7 @@ npx agentic-scorecard@0.4.0 assess /path/to/repository \
 To record controls that repository inspection cannot prove:
 
 ```bash
-npx agentic-scorecard@0.4.0 init /path/to/repository
+npx agentic-scorecard@0.4.1 init /path/to/repository
 ```
 
 Complete `.agentic/attestations.yaml` with owners and durable evidence links, then assess again.
@@ -98,7 +99,7 @@ external systems, first generate a target-bound template. The repository must be
 with at least one commit so the bundle can bind to the exact assessed state:
 
 ```bash
-npx agentic-scorecard@0.4.0 init-evidence /path/to/repository
+npx agentic-scorecard@0.4.1 init-evidence /path/to/repository
 ```
 
 Ask the agent to review `.agentic/evidence-request.md`, obtain approval before using

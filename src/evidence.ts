@@ -565,15 +565,12 @@ async function readSearchableFilesUncached(
     : (await matches(context, patterns)).slice(0, maxContentFiles);
   const files: Array<{ path: string; text: string }> = [];
   const seenCanonicalPaths = new Set<string>();
+  const readCandidate = (path: string, remainingBytes: number) =>
+    readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
   for (const path of paths) {
-    const candidate = await readSearchableFile(
-      root,
-      path,
-      preserveCase,
-      seenCanonicalPaths,
-      maxContentTotalBytes - totalBytes,
-    );
+    // Sequential on purpose: the shared byte budget and duplicate-path set depend on earlier reads.
+    const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes); // NOSONAR
     if (!candidate) continue;
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
@@ -810,10 +807,14 @@ async function evaluateCiCommand(
       paths: new Set(await matches(context, provider.files)),
     })),
   );
+  const exclusions: CiExclusion[] = [];
+  const countedInvocations: CiInvocation[] = [];
   const inspected = files.map(({ path, text }) => {
+    const sink: CiExclusionSink = { path, exclusions };
     const invocations = providerPaths.flatMap(({ id, paths }) =>
-      paths.has(path) ? ciIntegrationInvocations(id, text) : [],
+      paths.has(path) ? ciIntegrationInvocations(id, text, sink) : [],
     );
+    countedInvocations.push(...invocations);
     const matchesByExecution = new Map<string, Set<string>>();
     for (const invocation of invocations) {
       const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
@@ -852,13 +853,222 @@ async function evaluateCiCommand(
     check.tool_match_mode === 'same-execution'
       ? `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}`
       : `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  const explanation = passed
+    ? ''
+    : ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, {
+        aggregate: matchedToolIds.size,
+        strongestExecution: strongestExecutionMatch,
+      });
   return result(
     check.type,
     check.scope,
     passed ? 'met' : 'not_met',
-    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}`,
+    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${explanation}`,
     contributing.map(({ path }) => path),
   );
+}
+
+type CiExclusionReason =
+  | 'integration-trigger'
+  | 'run-defaults'
+  | 'job-disabled'
+  | 'job-condition'
+  | 'job-shape'
+  | 'step-disabled'
+  | 'step-condition'
+  | 'checkout'
+  | 'working-directory'
+  | 'shell'
+  | 'explicit-shell';
+
+interface CiExclusion {
+  invocations: CiInvocation[];
+  location: string;
+  reason: CiExclusionReason;
+}
+
+interface CiExclusionSink {
+  exclusions: CiExclusion[];
+  path: string;
+}
+
+const ciExclusionDescriptions: Record<CiExclusionReason, string> = {
+  'integration-trigger':
+    'workflow does not run on every pull-request update (pull_request with opened, synchronize and reopened, or merge_group, without path filters)',
+  'run-defaults': 'workflow or job run defaults have an unsupported shape',
+  'job-disabled': 'job is disabled or allowed to fail',
+  'job-condition': 'job condition is not statically known to run on pull requests',
+  'job-shape': 'job has no runner or no steps',
+  'step-disabled': 'step is disabled or allowed to fail',
+  'step-condition':
+    'step condition is not statically known to run on pull requests, for example a cache-hit guard',
+  checkout: 'step runs without a preceding checkout of the change under review',
+  'working-directory': 'step runs outside the repository root',
+  shell:
+    'runner label is dynamic or names no Linux or macOS image, so the default shell is unknown; set shell: bash on the step or defaults.run.shell: bash',
+  'explicit-shell':
+    'configured shell is not bash or sh, so a failing command may not fail the step; change that shell setting to bash (a step-level shell overrides defaults.run.shell)',
+};
+
+const ciExclusionLocationLimit = 3;
+const ciMissingScriptLimit = 5;
+
+function ciNotCountedExplanation(
+  check: Extract<EvidenceCheck, { type: 'ci_command' }>,
+  bindings: RepositoryCommandBindings,
+  exclusions: CiExclusion[],
+  countedInvocations: CiInvocation[],
+  matches: { aggregate: number; strongestExecution: number },
+): string {
+  const notes: string[] = [];
+  const relevant = new Map<CiExclusionReason, string[]>();
+  for (const exclusion of exclusions) {
+    const matchesTool = exclusion.invocations.some((invocation) =>
+      check.tools.some((tool) =>
+        invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar),
+      ),
+    );
+    if (!matchesTool) continue;
+    const locations = relevant.get(exclusion.reason) ?? [];
+    if (!locations.includes(exclusion.location)) locations.push(exclusion.location);
+    relevant.set(exclusion.reason, locations);
+  }
+  for (const [reason, locations] of relevant) {
+    notes.push(
+      `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${limitedList(locations, ciExclusionLocationLimit)})`,
+    );
+  }
+  if (
+    check.tool_match_mode === 'same-execution' &&
+    matches.aggregate >= check.min_tools &&
+    matches.strongestExecution < check.min_tools
+  ) {
+    notes.push(
+      `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`,
+    );
+  }
+  const rootInvocations = exclusions
+    .filter(({ reason }) => reason !== 'working-directory')
+    .flatMap(({ invocations }) => invocations);
+  const missingScripts = missingPackageScripts(
+    [...countedInvocations, ...rootInvocations],
+    bindings,
+    check.invocation_grammar,
+  );
+  if (missingScripts.length > 0) {
+    notes.push(
+      `package script(s) invoked in CI but not found in the root package.json, so their commands could not be inspected: ${limitedList(missingScripts, ciMissingScriptLimit)}`,
+    );
+  }
+  return notes.length > 0 ? `. Not counted: ${notes.join('; ')}` : '';
+}
+
+function limitedList(items: string[], limit: number): string {
+  const shown = items.slice(0, limit).join(', ');
+  return items.length > limit ? `${shown} and ${items.length - limit} more` : shown;
+}
+
+function missingPackageScripts(
+  invocations: CiInvocation[],
+  bindings: RepositoryCommandBindings,
+  grammar: CiInvocationGrammar,
+): string[] {
+  const missing = new Set<string>();
+  for (const invocation of invocations) {
+    if (invocation.kind !== 'command') continue;
+    const statements = shellStatements(invocation.value, false, true);
+    for (const fragment of statements.flatMap((statement) => statement.split(/&&|\|\|/))) {
+      const tokens = fragment
+        .trim()
+        .replace(/^(?:[a-z_][a-z0-9_]*=[^\s]+\s+)*/i, '')
+        .split(/\s+/)
+        .filter(Boolean);
+      // After a directory change the remaining commands no longer run against the root package.json.
+      if (['cd', 'pushd'].includes(tokens[0] ?? '')) break;
+      if (tokens.some(isPackageContextSwitch)) continue;
+      tokens.forEach((token, executableIndex) => {
+        if (!['bun', 'npm', 'pnpm', 'yarn'].includes(executableIdentity(token))) return;
+        if (!isSupportedExecutablePosition(tokens, executableIndex, grammar)) return;
+        const command = tokens.slice(executableIndex);
+        if (isBunNativeTest(command)) return;
+        const packageInvocation = packageScriptInvocation(command);
+        if (packageInvocation && !bindings.packageScripts.has(packageInvocation.task)) {
+          missing.add(packageInvocation.task);
+        }
+      });
+    }
+  }
+  return [...missing].sort((left, right) => left.localeCompare(right));
+}
+
+const packageContextSwitches = new Set([
+  '-c',
+  '-f',
+  '-r',
+  '-w',
+  '-ws',
+  '--cwd',
+  '--dir',
+  '--filter',
+  '--prefix',
+  '--recursive',
+  '--workspace',
+  '--workspaces',
+  'workspace',
+  'workspaces',
+]);
+
+function isBunNativeTest(tokens: string[]): boolean {
+  if (executableIdentity(tokens[0] ?? '') !== 'bun') return false;
+  return (
+    tokens
+      .slice(1)
+      .find((token) => !token.startsWith('-'))
+      ?.toLowerCase() === 'test'
+  );
+}
+
+function isPackageContextSwitch(token: string): boolean {
+  const option = token.toLowerCase().split('=')[0] ?? '';
+  return packageContextSwitches.has(option);
+}
+
+function recordCiExclusion(
+  sink: CiExclusionSink | undefined,
+  reason: CiExclusionReason,
+  location: string,
+  invocations: CiInvocation[],
+): void {
+  if (!sink || invocations.length === 0) return;
+  sink.exclusions.push({ reason, location: `${sink.path}: ${location}`, invocations });
+}
+
+function githubPotentialStepInvocations(
+  stepValue: unknown,
+  executionGroup: string,
+): CiInvocation[] {
+  const step = asRecord(stepValue);
+  if (!step || githubCheckoutDisposition(step)) return [];
+  const invocations: CiInvocation[] = [];
+  if (typeof step.uses === 'string') {
+    invocations.push({ kind: 'action', value: step.uses, executionGroup });
+  }
+  if (typeof step.run === 'string') {
+    invocations.push({ kind: 'command', value: step.run, executionGroup, failFast: true });
+  }
+  return invocations;
+}
+
+function githubPotentialJobInvocations(jobValue: unknown, executionGroup: string): CiInvocation[] {
+  const job = asRecord(jobValue);
+  if (!job) return [];
+  return asArray(job.steps).flatMap((step) => githubPotentialStepInvocations(step, executionGroup));
+}
+
+function githubStepLabel(step: Record<string, unknown>, index: number): string {
+  return typeof step.name === 'string' && step.name.trim().length > 0
+    ? `step "${step.name.trim().replace(/\s+/g, ' ')}"`
+    : `step ${index + 1}`;
 }
 
 interface CiInvocation {
@@ -930,11 +1140,15 @@ function normalizeCommandPath(value: string): string {
   return value.replace(/^\.\//, '');
 }
 
-function ciIntegrationInvocations(provider: CiProviderId, text: string): CiInvocation[] {
+function ciIntegrationInvocations(
+  provider: CiProviderId,
+  text: string,
+  sink?: CiExclusionSink,
+): CiInvocation[] {
   try {
     const document = asRecord(parse(text, { maxAliasCount: 50 }));
     if (!document) return [];
-    if (provider === 'github-actions') return githubIntegrationInvocations(document);
+    if (provider === 'github-actions') return githubIntegrationInvocations(document, sink);
     if (provider === 'gitlab-ci') return gitlabIntegrationInvocations(document);
     return azureIntegrationInvocations(document);
   } catch {
@@ -942,15 +1156,28 @@ function ciIntegrationInvocations(provider: CiProviderId, text: string): CiInvoc
   }
 }
 
-function githubIntegrationInvocations(document: Record<string, unknown>): CiInvocation[] {
-  const events = githubIntegrationTriggers(document.on);
-  if (events.size === 0) return [];
+function githubIntegrationInvocations(
+  document: Record<string, unknown>,
+  sink?: CiExclusionSink,
+): CiInvocation[] {
   const jobs = asRecord(document.jobs);
+  const potentialWorkflowInvocations = () =>
+    Object.entries(jobs ?? {}).flatMap(([name, job]) =>
+      githubPotentialJobInvocations(job, `github:${name}`),
+    );
+  const events = githubIntegrationTriggers(document.on);
+  if (events.size === 0) {
+    recordCiExclusion(sink, 'integration-trigger', 'workflow', potentialWorkflowInvocations());
+    return [];
+  }
   if (!jobs) return [];
   const workflowDefaults = githubRunDefaults(document.defaults);
-  if (!workflowDefaults.valid) return [];
+  if (!workflowDefaults.valid) {
+    recordCiExclusion(sink, 'run-defaults', 'workflow', potentialWorkflowInvocations());
+    return [];
+  }
   return Object.entries(jobs).flatMap(([name, job]) =>
-    githubJobInvocations(job, events, workflowDefaults, `github:${name}`),
+    githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name),
   );
 }
 
@@ -959,19 +1186,32 @@ function githubJobInvocations(
   parentEvents: Set<string>,
   workflowDefaults: GitHubRunDefaults,
   executionGroup: string,
+  sink?: CiExclusionSink,
+  jobName = executionGroup,
 ): CiInvocation[] {
   const job = asRecord(value);
-  if (!job || isDisabledCiNode(job)) return [];
+  if (!job) return [];
+  const jobLocation = `job ${jobName}`;
+  const excludeJob = (reason: CiExclusionReason): CiInvocation[] => {
+    recordCiExclusion(
+      sink,
+      reason,
+      jobLocation,
+      githubPotentialJobInvocations(job, executionGroup),
+    );
+    return [];
+  };
+  if (isDisabledCiNode(job)) return excludeJob('job-disabled');
   const jobCondition = githubConditionEvents(job.if, parentEvents);
-  if (!jobCondition.certain || jobCondition.events.size === 0) return [];
+  if (!jobCondition.certain || jobCondition.events.size === 0) return excludeJob('job-condition');
   const events = jobCondition.events;
   const steps = asArray(job.steps);
-  if (steps.length === 0 || !hasGithubRunner(job['runs-on'])) return [];
+  if (steps.length === 0 || !hasGithubRunner(job['runs-on'])) return excludeJob('job-shape');
   const jobDefaults = githubRunDefaults(job.defaults);
-  if (!jobDefaults.valid) return [];
+  if (!jobDefaults.valid) return excludeJob('run-defaults');
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = new Set<string>();
-  return steps.flatMap((stepValue) => {
+  return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord(stepValue);
     if (!step) return [];
     const condition = githubConditionEvents(step.if, events);
@@ -986,11 +1226,22 @@ function githubJobInvocations(
       });
       return [];
     }
-    if (!condition.certain || isDisabledCiNode(step)) return [];
+    const stepLocation = `${jobLocation}, ${githubStepLabel(step, stepIndex)}`;
+    const excludeStep = (reason: CiExclusionReason): CiInvocation[] => {
+      recordCiExclusion(
+        sink,
+        reason,
+        stepLocation,
+        githubPotentialStepInvocations(step, executionGroup),
+      );
+      return [];
+    };
+    if (isDisabledCiNode(step)) return excludeStep('step-disabled');
+    if (!condition.certain) return excludeStep('step-condition');
     const stepEvents = condition.events;
-    if (stepEvents.size === 0) return [];
+    if (stepEvents.size === 0) return excludeStep('step-condition');
     const executableEvents = new Set([...stepEvents].filter((event) => checkoutEvents.has(event)));
-    if (executableEvents.size === 0) return [];
+    if (executableEvents.size === 0) return excludeStep('checkout');
     return githubStepInvocations(
       step,
       runDefaults.workingDirectory,
@@ -998,6 +1249,16 @@ function githubJobInvocations(
       job['runs-on'],
       executionGroup,
       executableEvents,
+      (reason) => {
+        recordCiExclusion(
+          sink,
+          reason,
+          stepLocation,
+          githubPotentialStepInvocations(step, executionGroup).filter(
+            ({ kind }) => kind === 'command',
+          ),
+        );
+      },
     );
   });
 }
@@ -1080,17 +1341,23 @@ function githubStepInvocations(
   runner: unknown,
   executionGroup: string,
   events: Set<string>,
+  excludeCommand?: (reason: 'explicit-shell' | 'shell' | 'working-directory') => void,
 ): CiInvocation[] {
   const step = asRecord(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== undefined && step.run !== undefined) return [];
   const action = invocationFromField(step, 'uses', 'action', executionGroup);
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
+  const atRoot = githubWorkingDirectoryIsRoot(step['working-directory'] ?? defaultWorkingDirectory);
   const command =
-    githubWorkingDirectoryIsRoot(step['working-directory'] ?? defaultWorkingDirectory) &&
-    shell.supported
+    atRoot && shell.supported
       ? invocationFromField(step, 'run', 'command', executionGroup, shell.failFast)
       : null;
+  if (!command && typeof step.run === 'string') {
+    const configuredShell = step.shell ?? defaultShell;
+    const shellReason = configuredShell === undefined ? 'shell' : 'explicit-shell';
+    excludeCommand?.(atRoot ? shellReason : 'working-directory');
+  }
   const invocations = [action, command].filter(
     (invocation): invocation is CiInvocation => invocation !== null,
   );
@@ -2637,14 +2904,15 @@ async function evaluateMaxBytes(
   check: Extract<EvidenceCheck, { type: 'max_bytes' }>,
 ) {
   const paths = await matches(context, check.patterns);
+  const sizes = await Promise.all(paths.map((path) => safeFileSize(context.metadata.root, path)));
   let total = 0;
   const inspected: string[] = [];
-  for (const path of paths) {
-    const size = await safeFileSize(context.metadata.root, path);
-    if (size === null) continue;
+  paths.forEach((path, index) => {
+    const size = sizes[index];
+    if (size === null || size === undefined) return;
     total += size;
     inspected.push(path);
-  }
+  });
   const passed = inspected.length > 0 && total <= check.max_bytes;
   return result(
     check.type,

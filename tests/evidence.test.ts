@@ -363,7 +363,7 @@ describe('v0.2 local evidence boundaries', () => {
               evidence: 'https://example.invalid/nonstandard-evidence',
               owner: 'Fixture owner',
               reviewed_at: '2026-07-17',
-              expires_at: '2026-10-17',
+              expires_at: '2099-12-31',
             },
           },
         },
