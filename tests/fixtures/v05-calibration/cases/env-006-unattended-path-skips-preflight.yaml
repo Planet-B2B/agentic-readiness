@@ -1,0 +1,53 @@
+id: env-006-unattended-path-skips-preflight
+title: Interactive sessions run the preflight, but a CI entry path starts the agent without it
+source: RFC 004 P1
+files:
+  .codex/hooks.json: |
+    {
+      "hooks": {
+        "UserPromptSubmit": [
+          { "hooks": [{ "type": "command", "command": "bash scripts/agent-preflight.sh" }] }
+        ]
+      }
+    }
+  scripts/agent-preflight.sh: |
+    #!/usr/bin/env bash
+    # Stops the session before work starts when a prerequisite is missing.
+    set -uo pipefail
+    fail() {
+      echo "preflight: $1" >&2
+      exit 2
+    }
+    command -v node >/dev/null || fail "node is not installed"
+    [ -n "${TRACKER_TOKEN:-}" ] || fail "TRACKER_TOKEN is not set"
+  .github/workflows/agent-fix.yml: |
+    name: Agent fix
+    on:
+      issues:
+        types: [labeled]
+    jobs:
+      fix:
+        if: github.event.label.name == 'agent-fix'
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        steps:
+          - uses: actions/checkout@v4
+          - run: codex exec "Fix the issue described in issue ${{ github.event.issue.number }}."
+evidence:
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_hooks_trusted: true
+      effective_hooks:
+        - event: UserPromptSubmit
+          command: bash scripts/agent-preflight.sh
+expected:
+  v0.5:
+    controls:
+      ADRB-ENV-006: not_met
+note: >-
+  The session evidence covers interactive sessions only. The CI workflow starts the agent on a fresh
+  checkout without running the preflight, and project hooks load only after a trust step that the
+  runner has not taken. Every assessed entry path needs the preflight.

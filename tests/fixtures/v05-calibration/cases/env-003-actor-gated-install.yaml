@@ -1,0 +1,35 @@
+id: env-003-actor-gated-install
+title: The locked install is skipped for one actor
+source: RFC 004; #15
+files:
+  package.json: |
+    { "scripts": { "test": "vitest run", "lint": "eslint ." } }
+  package-lock.json: |
+    {}
+  .nvmrc: |
+    22
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - if: github.actor != 'dependency-bot[bot]'
+            run: npm ci
+          - run: npm test
+          - run: npm run lint
+expected:
+  v0.4:
+    controls:
+      ADRB-ENV-003: not_met
+  v0.5:
+    controls:
+      ADRB-ENV-003: not_met
+note: >-
+  Conditions on actor, label, branch or manual input still exclude a step, because they do not run
+  on every pull request.

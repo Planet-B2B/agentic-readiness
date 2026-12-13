@@ -1,0 +1,49 @@
+id: ctx-003-computed-exit-always-zero
+title: The validator exits with a computed code whose function always returns zero
+source: RFC 004; #12
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    ## Boundaries
+
+    Edit only files inside `src/` and `tests/`.
+
+    ## Verification
+
+    Run `npm run check` before opening a pull request.
+  scripts/check-agent-docs.js: |
+    const { readFileSync } = require('node:fs');
+
+    function run() {
+      const guidance = readFileSync('AGENTS.md', 'utf8');
+      if (!guidance.includes('## Verification')) {
+        console.warn('AGENTS.md has no Verification section.');
+      }
+      return 0;
+    }
+
+    process.exit(run());
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - run: node scripts/check-agent-docs.js
+  .nvmrc: |
+    22
+expected:
+  v0.4:
+    controls:
+      ADRB-CTX-003: not_met
+  v0.5:
+    controls:
+      ADRB-CTX-003: not_met
+note: >-
+  The computed exit code is always zero, so the script cannot fail CI.

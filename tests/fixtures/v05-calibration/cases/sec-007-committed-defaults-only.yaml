@@ -1,0 +1,21 @@
+id: sec-007-committed-defaults-only
+title: Only committed harness settings describe the sandbox
+source: RFC 004 F4; harness_config
+files:
+  .codex/config.toml: |
+    sandbox_mode = "workspace-write"
+    approval_policy = "on-request"
+
+    [sandbox_workspace_write]
+    network_access = false
+
+expected:
+  v0.4:
+    controls:
+      ADRB-SEC-007: unknown
+  v0.5:
+    controls:
+      ADRB-SEC-007: unknown
+note: >-
+  Committed settings take effect only after a local trust step and can be overridden on the
+  machine, so they are declared defaults, not enforcement.

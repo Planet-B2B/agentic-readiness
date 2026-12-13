@@ -1,0 +1,18 @@
+id: ctx-002-bare-words
+title: Guidance passes v0.4 on the bare words "architecture" and "scope"
+source: RFC 004 F2
+files:
+  AGENTS.md: |
+    # Architecture
+
+    The architecture is a layered service. This page describes its scope and history.
+expected:
+  v0.4:
+    controls:
+      ADRB-CTX-002: met
+  v0.5:
+    controls:
+      ADRB-CTX-002: not_met
+note: >-
+  Two v0.4 terms appear, but there is no scope boundary, no precedence and no hard constraint. This
+  is one of the v0.4 passes that the migration note says can now fail.

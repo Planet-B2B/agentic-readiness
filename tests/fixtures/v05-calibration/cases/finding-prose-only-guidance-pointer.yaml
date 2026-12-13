@@ -1,0 +1,18 @@
+id: finding-prose-only-guidance-pointer
+title: The harness entry file points at the canonical guidance only in prose
+source: RFC 004 F3
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Run `npm run check` before opening a pull request.
+  CLAUDE.md: |
+    Read AGENTS.md before starting any task.
+expected:
+  v0.5:
+    findings:
+      present: [prose-only-guidance-pointer]
+note: >-
+  The harness loads CLAUDE.md but does not follow a prose pointer, so AGENTS.md is not loaded unless
+  the agent decides to read it. An import the harness resolves, such as @AGENTS.md, would not be
+  reported. Reported, never scored.

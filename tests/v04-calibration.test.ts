@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import fg from 'fast-glob';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { z } from 'zod';
 
 import { loadAttestations, loadBenchmark } from '../src/load.js';
 import { toMarkdown } from '../src/report.js';
@@ -44,7 +45,7 @@ async function gitFixture(files: Record<string, string>): Promise<string> {
   return repository;
 }
 
-async function gitDirectoryFixture(directory: string): Promise<string> {
+async function readFixtureDirectory(directory: string): Promise<Record<string, string>> {
   const paths = await fg('**/*', {
     cwd: directory,
     dot: true,
@@ -54,7 +55,11 @@ async function gitDirectoryFixture(directory: string): Promise<string> {
   const entries = await Promise.all(
     paths.map(async (path) => [path, await readFile(join(directory, path), 'utf8')] as const),
   );
-  return gitFixture(Object.fromEntries(entries));
+  return Object.fromEntries(entries);
+}
+
+async function gitDirectoryFixture(directory: string): Promise<string> {
+  return gitFixture(await readFixtureDirectory(directory));
 }
 
 function controlStatus(report: Awaited<ReturnType<typeof assess>>, id: string) {
@@ -3489,4 +3494,270 @@ describe('0.4.1 ci_command exclusion reasons (reporting only)', () => {
     expect(testing.summary).not.toContain('Upload report');
     expect(testing.summary).not.toContain('Not counted');
   });
+});
+
+const v05CorpusRoot = resolve(import.meta.dirname, 'fixtures', 'v05-calibration', 'cases');
+const v05MatrixPath = resolve(
+  import.meta.dirname,
+  '..',
+  'benchmark',
+  'v0.5',
+  'calibration-matrix.md',
+);
+const v05DefaultAssessedAt = '2026-12-13T12:00:00Z';
+const v05NewControls = [
+  'ADRB-ENV-005',
+  'ADRB-ENV-006',
+  'ADRB-SEC-008',
+  'ADRB-GOV-005',
+  'ADRB-GOV-006',
+  'ADRB-RES-005',
+];
+const v05ChangedControls = [
+  'ADRB-CTX-002',
+  'ADRB-CTX-003',
+  'ADRB-SPC-003',
+  'ADRB-LRN-003',
+  'ADRB-ENV-003',
+  'ADRB-GOV-003',
+  'ADRB-RES-002',
+  'ADRB-SEC-007',
+];
+const v05VocabularyControls = ['ADRB-TST-003'];
+const v05Findings = [
+  'draft-skipped-required-check',
+  'guidance-over-load-limit',
+  'prose-only-guidance-pointer',
+  'tool-server-unpinned-or-inline-secret',
+];
+
+const calibrationStatus = z.enum(['met', 'not_met', 'unknown']);
+const calibrationControls = z.record(z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/), calibrationStatus);
+const calibrationReadiness = z.enum(['passes', 'fails']);
+const calibrationTimestamp = z.string().datetime();
+const calibrationCaseSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    title: z.string().min(10),
+    source: z.string().min(3),
+    profile: z.string().optional(),
+    base: z.literal('mature').optional(),
+    files: z.record(
+      z.string().min(1),
+      z.union([
+        z.string(),
+        z.object({ repeat: z.string().min(1), times: z.number().int().positive() }).strict(),
+      ]),
+    ),
+    evidence: z
+      .array(
+        z
+          .object({
+            source: z.enum(['agent-collected', 'attested']),
+            scope: z.enum(['session', 'platform', 'organization']),
+            collected_at: calibrationTimestamp,
+            expires_at: calibrationTimestamp,
+            claims: z.record(z.string(), z.unknown()),
+          })
+          .strict(),
+      )
+      .optional(),
+    assessed_at: calibrationTimestamp.optional(),
+    expected: z
+      .object({
+        'v0.4': z
+          .object({
+            controls: calibrationControls.optional(),
+            readiness: calibrationReadiness.optional(),
+          })
+          .strict()
+          .optional(),
+        'v0.5': z
+          .object({
+            controls: calibrationControls.optional(),
+            findings: z
+              .object({
+                present: z.array(z.string()).optional(),
+                absent: z.array(z.string()).optional(),
+              })
+              .strict()
+              .optional(),
+            readiness: calibrationReadiness.optional(),
+          })
+          .strict(),
+      })
+      .strict(),
+    note: z.string().min(10),
+    review: z.string().min(10).optional(),
+  })
+  .strict();
+
+type CalibrationCase = z.infer<typeof calibrationCaseSchema>;
+type CalibrationExpectation = CalibrationCase['expected']['v0.5'];
+
+async function loadCalibrationCases(): Promise<{ file: string; calibration: CalibrationCase }[]> {
+  const files = await fg('*.yaml', { cwd: v05CorpusRoot, onlyFiles: true });
+  const cases = await Promise.all(
+    files.sort().map(async (file) => {
+      const result = calibrationCaseSchema.safeParse(
+        parse(await readFile(join(v05CorpusRoot, file), 'utf8')),
+      );
+      if (!result.success) {
+        throw new Error(`${file}: ${result.error.message}`);
+      }
+      return { file, calibration: result.data };
+    }),
+  );
+  return cases;
+}
+
+function renderCalibrationExpectation(
+  expectation: CalibrationExpectation | undefined,
+  profile: string,
+): string {
+  if (!expectation) {
+    return 'not asserted';
+  }
+  return [
+    ...Object.entries(expectation.controls ?? {}).map(
+      ([id, status]) => `${id.replace('ADRB-', '')} ${status}`,
+    ),
+    ...(expectation.findings?.present ?? []).map((id) => `finding ${id}`),
+    ...(expectation.findings?.absent ?? []).map((id) => `no finding ${id}`),
+    ...(expectation.readiness ? [`${profile} ${expectation.readiness}`] : []),
+  ].join(', ');
+}
+
+async function materializeCalibrationCase(calibration: CalibrationCase): Promise<string> {
+  const base =
+    calibration.base === 'mature'
+      ? await readFixtureDirectory(resolve(import.meta.dirname, 'fixtures', 'mature'))
+      : {};
+  const overlay = Object.fromEntries(
+    Object.entries(calibration.files).map(([path, contents]) => [
+      path,
+      typeof contents === 'string' ? contents : `${contents.repeat}\n`.repeat(contents.times),
+    ]),
+  );
+  return gitFixture({ ...base, ...overlay });
+}
+
+describe('v0.5 calibration corpus (RFC 004)', () => {
+  it('keeps every case well formed, current and bound to known controls', async () => {
+    const cases = await loadCalibrationCases();
+    const { controls } = await loadBenchmark(v04Root);
+    const v04Ids = new Set(controls.map(({ id }) => id));
+    const v05Ids = new Set([...v04Ids, ...v05NewControls]);
+
+    expect(cases.length).toBeGreaterThan(0);
+    for (const id of v05NewControls) {
+      expect(v04Ids.has(id)).toBe(false);
+    }
+    for (const { file, calibration } of cases) {
+      expect(file).toBe(`${calibration.id}.yaml`);
+      for (const id of Object.keys(calibration.expected['v0.4']?.controls ?? {})) {
+        expect(v04Ids.has(id), `${calibration.id}: ${id} is not a v0.4 control`).toBe(true);
+      }
+      for (const id of Object.keys(calibration.expected['v0.5'].controls ?? {})) {
+        expect(v05Ids.has(id), `${calibration.id}: ${id} is not a v0.5 control`).toBe(true);
+      }
+      const findings = calibration.expected['v0.5'].findings;
+      for (const id of [...(findings?.present ?? []), ...(findings?.absent ?? [])]) {
+        expect(v05Findings, `${calibration.id}: unknown finding ${id}`).toContain(id);
+      }
+      const assessedAt = Date.parse(calibration.assessed_at ?? v05DefaultAssessedAt);
+      for (const entry of calibration.evidence ?? []) {
+        expect(Date.parse(entry.collected_at)).toBeLessThanOrEqual(assessedAt);
+        expect(Date.parse(entry.expires_at)).toBeGreaterThan(assessedAt);
+      }
+    }
+  });
+
+  it('covers a passing and a failing outcome for every new or changed control and finding', async () => {
+    const cases = await loadCalibrationCases();
+    const outcomes = new Map<string, Set<string>>();
+    for (const { calibration } of cases) {
+      const expectation = calibration.expected['v0.5'];
+      for (const [id, status] of Object.entries(expectation.controls ?? {})) {
+        outcomes.set(id, (outcomes.get(id) ?? new Set()).add(status));
+      }
+      for (const id of expectation.findings?.present ?? []) {
+        outcomes.set(id, (outcomes.get(id) ?? new Set()).add('met'));
+      }
+      for (const id of expectation.findings?.absent ?? []) {
+        outcomes.set(id, (outcomes.get(id) ?? new Set()).add('not_met'));
+      }
+    }
+    const required = [
+      ...v05NewControls,
+      ...v05ChangedControls,
+      ...v05VocabularyControls,
+      ...v05Findings,
+    ];
+    const gaps = required.filter(
+      (id) => !outcomes.get(id)?.has('met') || !outcomes.get(id)?.has('not_met'),
+    );
+    expect(gaps).toEqual([]);
+  });
+
+  it('indexes every case and its expectations in the public calibration matrix', async () => {
+    const cases = await loadCalibrationCases();
+    const rows = new Map(
+      (await readFile(v05MatrixPath, 'utf8'))
+        .split('\n')
+        .filter((line) => line.startsWith('| `'))
+        .map((line) => {
+          const cells = line
+            .split('|')
+            .slice(1, -1)
+            .map((cell) => cell.trim());
+          return [cells[0]?.replaceAll('`', '') ?? '', cells] as const;
+        }),
+    );
+    expect([...rows.keys()].sort()).toEqual(cases.map(({ calibration }) => calibration.id).sort());
+    for (const { calibration } of cases) {
+      const profile = calibration.profile ?? 'pr-creation';
+      expect(rows.get(calibration.id)?.slice(2), calibration.id).toEqual([
+        renderCalibrationExpectation(calibration.expected['v0.4'], profile),
+        renderCalibrationExpectation(calibration.expected['v0.5'], profile),
+      ]);
+    }
+  });
+
+  it('reproduces the documented v0.4 result for every case that asserts one', async () => {
+    const cases = (await loadCalibrationCases()).filter(
+      ({ calibration }) => calibration.expected['v0.4'],
+    );
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const mismatches: string[] = [];
+    for (const { calibration } of cases) {
+      const expectation = calibration.expected['v0.4'];
+      const repository = await materializeCalibrationCase(calibration);
+      try {
+        const report = await assess(
+          repository,
+          benchmark,
+          controls,
+          calibration.profile ?? 'pr-creation',
+          { now: new Date(calibration.assessed_at ?? v05DefaultAssessedAt) },
+        );
+        for (const [id, status] of Object.entries(expectation?.controls ?? {})) {
+          const actual = controlStatus(report, id)?.status;
+          if (actual !== status) {
+            mismatches.push(`${calibration.id}: ${id} expected ${status}, got ${actual}`);
+          }
+        }
+        if (expectation?.readiness) {
+          const actual = report.readiness.target_passed ? 'passes' : 'fails';
+          if (actual !== expectation.readiness) {
+            mismatches.push(`${calibration.id}: readiness expected ${expectation.readiness}`);
+          }
+        }
+      } finally {
+        await rm(repository, { recursive: true, force: true });
+      }
+    }
+    expect(cases.length).toBeGreaterThan(0);
+    expect(mismatches).toEqual([]);
+  }, 120_000);
 });

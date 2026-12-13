@@ -1,0 +1,72 @@
+id: spc-003-declared-binding
+title: A declared binding names a traceability checker outside the v0.4 filename list
+source: RFC 004; #12
+files:
+  specs/checkout.md: |
+    # Checkout totals
+
+    Work item: SHOP-12
+    Implementation: src/checkout.ts
+    Verification: tests/checkout.test.ts
+  src/checkout.ts: |
+    // SHOP-12: order totals include tax once.
+    export function orderTotal(subtotal: number, taxRate: number): number {
+      return Math.round(subtotal * (1 + taxRate) * 100) / 100;
+    }
+  tests/checkout.test.ts: |
+    // SHOP-12
+    import { strict as assert } from 'node:assert';
+    import { test } from 'node:test';
+    import { orderTotal } from '../src/checkout.ts';
+
+    test('order total includes tax once', () => {
+      assert.equal(orderTotal(100, 0.2), 120);
+    });
+  .agentic/control-bindings.yaml: |
+    bindings:
+      - control: ADRB-SPC-003
+        script: tools/trace-specs.mjs
+  tools/trace-specs.mjs: |
+    import { readdirSync, readFileSync } from 'node:fs';
+
+    for (const name of readdirSync('specs')) {
+      const spec = readFileSync(`specs/${name}`, 'utf8');
+      const task = /^Work item: (\S+)$/m.exec(spec)?.[1];
+      const implementation = /^Implementation: (\S+)$/m.exec(spec)?.[1];
+      const verification = /^Verification: (\S+)$/m.exec(spec)?.[1];
+      if (!task || !implementation || !verification) {
+        console.error(`${name}: needs a work item, an implementation and a verification`);
+        process.exitCode = 1;
+        continue;
+      }
+      const implementationSource = readFileSync(implementation, 'utf8');
+      const testSource = readFileSync(verification, 'utf8');
+      if (!implementationSource.includes(task) || !testSource.includes(task)) {
+        console.error(`${name}: ${task} is not referenced by its implementation and test`);
+        process.exitCode = 1;
+      }
+    }
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - run: node tools/trace-specs.mjs
+  .nvmrc: |
+    22
+expected:
+  v0.4:
+    controls:
+      ADRB-SPC-003: not_met
+  v0.5:
+    controls:
+      ADRB-SPC-003: met
+note: >-
+  The checker binds each specification to its work item, implementation and test, fails on a
+  missing link and runs in integration CI. The tracked binding removes the filename gate.

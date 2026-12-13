@@ -1,0 +1,20 @@
+id: res-002-no-review-round-bounds
+title: Complete v0.4 containment guidance without any review-round bound
+source: RFC 004 P4; #16 pattern 4
+files:
+  AGENTS.md: |
+    # Agent boundaries
+
+    Edit only allowed paths and respect the task time, tool-call budget, and maximum attempts.
+    If the request crosses that boundary, halt work and escalate to the coordinator.
+    The rollback owner is accountable for restoring affected state.
+expected:
+  v0.4:
+    controls:
+      ADRB-RES-002: met
+  v0.5:
+    controls:
+      ADRB-RES-002: not_met
+note: >-
+  Retry bounds cover attempts within a task but not review rounds, where each round is reasonable
+  on its own. This is one of the v0.4 passes that the migration note says can now fail.

@@ -1,0 +1,39 @@
+id: sec-008-merge-not-denied
+title: The agent identity can merge, an action the profile excludes
+source: RFC 004 P2
+files:
+  .claude/settings.json: |
+    { "permissions": { "deny": ["Read(./.env)"] } }
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      profile: pr-creation
+      agent_identity: example-agent[bot]
+      actions:
+        create-branch: permitted
+        push-branch: permitted
+        open-pull-request: permitted
+        leave-draft: permitted
+        request-review: permitted
+        merge: permitted
+        bypass-rules: denied
+        deploy: denied
+        read-secrets: denied
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_settings_trusted: true
+      effective_permission_rules:
+        deny: [Read(./.env)]
+expected:
+  v0.5:
+    controls:
+      ADRB-SEC-008: not_met
+note: >-
+  Merge is permitted to the agent identity on the platform, and session evidence shows the
+  effective harness rules do not deny it either, so an excluded action is not technically denied.

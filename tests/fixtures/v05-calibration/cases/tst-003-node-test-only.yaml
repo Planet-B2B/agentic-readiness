@@ -1,0 +1,27 @@
+id: tst-003-node-test-only
+title: CI runs the built-in Node test runner but no static analysis
+source: RFC 004 vocabulary; #14
+files:
+  package.json: |
+    { "scripts": { "test:ci": "node --test" } }
+  package-lock.json: |
+    {}
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm run test:ci
+expected:
+  v0.4:
+    controls:
+      ADRB-TST-003: not_met
+  v0.5:
+    controls:
+      ADRB-TST-003: not_met
+note: >-
+  The new vocabulary recognises the test class, but TST-003 still needs static analysis too.

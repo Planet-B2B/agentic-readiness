@@ -1,0 +1,47 @@
+id: env-003-separate-workflows
+title: Test and lint run in separate workflow files
+source: RFC 004; #13
+files:
+  package.json: |
+    { "scripts": { "test": "vitest run", "lint": "eslint ." } }
+  package-lock.json: |
+    {}
+  .nvmrc: |
+    22
+  .github/workflows/test.yml: |
+    name: Test
+    on: [pull_request]
+    jobs:
+      test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - run: npm ci
+          - run: npm test
+  .github/workflows/lint.yml: |
+    name: Lint
+    on: [pull_request]
+    jobs:
+      lint:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - run: npm ci
+          - run: npm run lint
+expected:
+  v0.4:
+    controls:
+      ADRB-ENV-003: not_met
+      ADRB-TST-003: met
+  v0.5:
+    controls:
+      ADRB-ENV-003: not_met
+note: >-
+  Separate workflow files still never combine for ENV-003, even when every job is pinned and
+  locked. TST-003 already aggregates across CI files.

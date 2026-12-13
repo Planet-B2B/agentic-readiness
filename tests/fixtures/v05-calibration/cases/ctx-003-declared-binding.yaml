@@ -1,0 +1,53 @@
+id: ctx-003-declared-binding
+title: A declared binding names a guidance validator outside the v0.4 filename list
+source: RFC 004; #12
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    ## Boundaries
+
+    Edit only files inside `src/` and `tests/`.
+
+    ## Verification
+
+    Run `npm run check` before opening a pull request.
+  .agentic/control-bindings.yaml: |
+    bindings:
+      - control: ADRB-CTX-003
+        script: tools/lint-guidance.mjs
+  tools/lint-guidance.mjs: |
+    import { readFileSync } from 'node:fs';
+
+    const guidance = readFileSync('AGENTS.md', 'utf8');
+    const missing = ['## Boundaries', '## Verification'].filter(
+      (heading) => !guidance.includes(heading),
+    );
+    if (missing.length > 0) {
+      console.error(`AGENTS.md is missing: ${missing.join(', ')}`);
+      process.exit(1);
+    }
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - run: node tools/lint-guidance.mjs
+  .nvmrc: |
+    22
+expected:
+  v0.4:
+    controls:
+      ADRB-CTX-003: not_met
+  v0.5:
+    controls:
+      ADRB-CTX-003: met
+note: >-
+  The script reads the guidance, has a blocking failure path and runs in integration CI. Only its
+  name kept it from counting in v0.4, and the tracked binding removes that gate.

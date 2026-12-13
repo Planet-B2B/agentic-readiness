@@ -1,0 +1,53 @@
+id: lrn-003-declared-binding
+title: A declared binding names a lessons curator outside the v0.4 filename list
+source: RFC 004; #12
+files:
+  docs/lessons.md: |
+    # Lessons
+
+    - Regenerate the API client after changing the schema. Reviewed 2026-11-30.
+  .agentic/control-bindings.yaml: |
+    bindings:
+      - control: ADRB-LRN-003
+        script: tools/curate-lessons.mjs
+  tools/curate-lessons.mjs: |
+    import { readFileSync } from 'node:fs';
+
+    const maxAgeDays = 180;
+    const seen = new Set();
+    const problems = [];
+    for (const line of readFileSync('docs/lessons.md', 'utf8').split('\n')) {
+      if (!line.startsWith('- ')) continue;
+      const key = line.toLowerCase();
+      if (seen.has(key)) problems.push(`duplicate lesson: ${line}`);
+      seen.add(key);
+      const reviewed = Date.parse(/Reviewed (\d{4}-\d{2}-\d{2})/.exec(line)?.[1] ?? '');
+      if (!(Date.now() - reviewed <= maxAgeDays * 86_400_000)) problems.push(`stale lesson: ${line}`);
+    }
+    if (problems.length > 0) {
+      console.error(problems.join('\n'));
+      process.exit(1);
+    }
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - run: node tools/curate-lessons.mjs
+  .nvmrc: |
+    22
+expected:
+  v0.4:
+    controls:
+      ADRB-LRN-003: not_met
+  v0.5:
+    controls:
+      ADRB-LRN-003: met
+note: >-
+  The curator reads the lessons, fails on duplicate or stale entries and runs in integration CI.
