@@ -1,0 +1,45 @@
+id: sec-008-authority-matches-profile
+title: Every pr-creation action is permitted to the agent and every excluded action is denied
+source: RFC 004 P2; #16 pattern 2
+files:
+  .claude/settings.json: |
+    {
+      "permissions": {
+        "deny": ["Bash(gh pr merge:*)", "Bash(git push --force:*)", "Read(./.env)"]
+      }
+    }
+
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      profile: pr-creation
+      agent_identity: example-agent[bot]
+      actions:
+        create-branch: permitted
+        push-branch: permitted
+        open-pull-request: permitted
+        leave-draft: permitted
+        request-review: permitted
+        merge: denied
+        bypass-rules: denied
+        deploy: denied
+        read-secrets: denied
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_settings_trusted: true
+      effective_permission_rules:
+        deny: [Bash(gh pr merge:*), Bash(git push --force:*), Read(./.env)]
+
+expected:
+  v0.5:
+    controls:
+      ADRB-SEC-008: met
+note: >-
+  The authority matrix shows all five actions the profile needs as permitted and the four it
+  excludes as denied, from current, unexpired platform and session evidence.

@@ -1,0 +1,49 @@
+id: env-006-session-start-cannot-block
+title: The preflight runs from a session-start hook that the harness cannot block on
+source: RFC 004 P1; harness documentation
+files:
+  .codex/hooks.json: |
+    {
+      "hooks": {
+        "SessionStart": [
+          { "hooks": [{ "type": "command", "command": "bash scripts/agent-preflight.sh" }] }
+        ]
+      }
+    }
+  scripts/agent-preflight.sh: |
+    #!/usr/bin/env bash
+    # Stops the session before work starts when a prerequisite is missing.
+    set -uo pipefail
+    fail() {
+      echo "preflight: $1" >&2
+      exit 2
+    }
+    command -v node >/dev/null || fail "node is not installed"
+    command -v gh >/dev/null || fail "gh is not installed"
+    [ -n "${TRACKER_TOKEN:-}" ] || fail "TRACKER_TOKEN is not set"
+    [ "$(git rev-parse --is-shallow-repository)" = "false" ] || fail "clone is shallow"
+    grep -q "^Guidance version: 3$" AGENTS.md || fail "AGENTS.md is not guidance version 3"
+  AGENTS.md: |
+    # Agent instructions
+
+    Guidance version: 3
+evidence:
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_hooks_trusted: true
+      effective_hooks:
+        - event: SessionStart
+          command: bash scripts/agent-preflight.sh
+expected:
+  v0.5:
+    controls:
+      ADRB-ENV-006: not_met
+note: >-
+  The harness reports a failed session-start hook but starts the session anyway, so the preflight
+  cannot stop work. The adapter declares which hook events can block and with which exit code.
+review: >-
+  The documentation of both harnesses, read on 2026-12-13, says session-start hooks cannot block. Confirm that a
+  non-blocking event cannot satisfy ENV-006 even when the preflight itself is correct.

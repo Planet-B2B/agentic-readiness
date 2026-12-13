@@ -1,0 +1,24 @@
+id: gov-006-distinct-identity
+title: Agents act under their own identity, and their approval never counts as the human review
+source: RFC 004 P8; #16 patterns 2 and 8
+files:
+  .github/CODEOWNERS: |
+    * @example-org/maintainers
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      operator_identity: operator-a
+      agent_identity: example-agent[bot]
+      agent_identity_distinct_from_operator: true
+      required_review: one approval from a code owner who is not the author
+      agent_approval_satisfies_required_review: false
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-006: met
+note: >-
+  Agent commits and pull requests are attributable to a separate identity, and the platform does
+  not let that identity satisfy the required human review.

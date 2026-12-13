@@ -1,0 +1,16 @@
+id: env-005-undeclared
+title: Guidance gives build commands but never says where agents run
+source: RFC 004 P1; #16 pattern 1
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Run `npm ci`, then `npm run check`, before opening a pull request. Every required check must
+    pass.
+expected:
+  v0.5:
+    controls:
+      ADRB-ENV-005: not_met
+note: >-
+  Commands and gates are documented, but no environment is named, so nothing says whether a hosted
+  sandbox can run them.

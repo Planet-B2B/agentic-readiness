@@ -1,0 +1,37 @@
+id: gov-005-catch-all-owner
+title: A repository-wide default owner covers every agent-configuration path
+source: RFC 004 F5
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Run `npm run check` before opening a pull request.
+  .claude/settings.json: |
+    { "permissions": { "deny": ["Read(./.env)"] } }
+  .agents/skills/release-notes/SKILL.md: |
+    ---
+    name: release-notes
+    description: Draft release notes from merged pull requests.
+    ---
+
+    Summarise merged pull requests by user-visible change.
+  .mcp.json: |
+    {
+      "mcpServers": {
+        "docs": { "command": "npx", "args": ["-y", "@example/docs-mcp@1.4.2"] }
+      }
+    }
+  src/index.ts: |
+    export const ready = true;
+  .github/CODEOWNERS: |
+    * @example-org/maintainers
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-005: met
+note: >-
+  A catch-all rule assigns an accountable owner to every path, including agent configuration, as
+  GOV-002 already accepts a repository-wide maintainer declaration.
+review: >-
+  Confirm that a catch-all owner satisfies GOV-005, or whether agent configuration must be named
+  explicitly. Requiring explicit entries would fail most repositories that pass GOV-002 today.

@@ -1,0 +1,40 @@
+id: gov-005-agent-config-owned
+title: The ownership map assigns owners to guidance, harness settings, skills and tool servers
+source: RFC 004 F5
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Run `npm run check` before opening a pull request.
+  .claude/settings.json: |
+    { "permissions": { "deny": ["Read(./.env)"] } }
+  .agents/skills/release-notes/SKILL.md: |
+    ---
+    name: release-notes
+    description: Draft release notes from merged pull requests.
+    ---
+
+    Summarise merged pull requests by user-visible change.
+  .mcp.json: |
+    {
+      "mcpServers": {
+        "docs": { "command": "npx", "args": ["-y", "@example/docs-mcp@1.4.2"] }
+      }
+    }
+  src/index.ts: |
+    export const ready = true;
+  .github/CODEOWNERS: |
+    /src/        @example-org/app-team
+    /AGENTS.md   @example-org/platform-team
+    /.claude/    @example-org/platform-team
+    /.agents/    @example-org/platform-team
+    /.mcp.json   @example-org/security-team
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-005: met
+    findings:
+      absent: [tool-server-unpinned-or-inline-secret]
+note: >-
+  Every tracked agent-configuration path the adapter declares has an accountable owner. The tool
+  server is pinned and carries no inline secret, so the report-only finding is absent.

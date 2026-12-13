@@ -1,0 +1,22 @@
+id: res-002-review-round-bounds
+title: Containment guidance also bounds review rounds and names the decision at budget
+source: RFC 004 P4; #16 pattern 4
+files:
+  AGENTS.md: |
+    # Agent boundaries
+
+    Edit only allowed paths and respect the task time, tool-call budget, and maximum attempts.
+    If the request crosses that boundary, halt work and escalate to the coordinator.
+    The rollback owner is accountable for restoring affected state.
+    Review and repair loops stop after three rounds on one pull request. At that round budget,
+    narrow the claim, change the mechanism, or hand the pull request to a human.
+expected:
+  v0.4:
+    controls:
+      ADRB-RES-002: met
+  v0.5:
+    controls:
+      ADRB-RES-002: met
+note: >-
+  The v0.4 containment groups match, review rounds join the retry bound and the named decision at
+  budget joins the stop condition.

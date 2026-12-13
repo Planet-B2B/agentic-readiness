@@ -1,0 +1,29 @@
+id: tst-003-node-test-and-biome
+title: CI runs the built-in Node test runner through test:ci and Biome for static analysis
+source: RFC 004 vocabulary; #14
+files:
+  package.json: |
+    { "scripts": { "test:ci": "node --test", "lint": "biome check ." } }
+  package-lock.json: |
+    {}
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm run test:ci
+          - run: npm run lint
+expected:
+  v0.4:
+    controls:
+      ADRB-TST-003: not_met
+  v0.5:
+    controls:
+      ADRB-TST-003: met
+note: >-
+  Adapter vocabulary only: node --test is a test runner and biome check is static analysis. The
+  TST-003 pass condition is unchanged.

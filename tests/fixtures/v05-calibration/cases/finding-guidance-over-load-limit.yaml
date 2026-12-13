@@ -1,0 +1,14 @@
+id: finding-guidance-over-load-limit
+title: Always-loaded guidance is larger than the harness loads
+source: RFC 004 F2
+files:
+  AGENTS.md:
+    repeat: '- Keep module boundaries intact and prefer small, reviewable pull requests.'
+    times: 450
+expected:
+  v0.5:
+    findings:
+      present: [guidance-over-load-limit]
+note: >-
+  About 34 KiB of always-loaded guidance exceeds a 32 KiB adapter-declared load limit, so the end of
+  the file is silently dropped. Reported, never scored.
