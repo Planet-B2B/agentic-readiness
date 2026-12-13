@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 - Unreleased
+## 0.4.1 - 2026-12-13
 
 Reporting-only patch: benchmark v0.4.0, its evidence rules and every score are unchanged.
 
@@ -8,11 +8,13 @@ Reporting-only patch: benchmark v0.4.0, its evidence rules and every score are u
   jobs and steps whose recognized commands were excluded and why: no trigger on every pull-request
   update or a path filter, a job or step condition that is not statically known (such as a
   cache-hit guard), a disabled or allowed-to-fail node, no preceding checkout, a working directory
-  outside the repository root, or a runner label that leaves the default shell unknown. It also
-  reports required command classes that are split across separate jobs, and package scripts invoked
-  in CI but not found in the root `package.json`. GitLab CI and Azure Pipelines exclusions are not
+  outside the repository root, a runner label that leaves the default shell unknown, or a configured
+  shell that is not bash or sh. It also reports required command classes that are split across
+  separate jobs or trigger events, and package scripts invoked in CI but not found in the root
+  `package.json`. GitLab CI and Azure Pipelines exclusions are not
   itemized yet. Refs #13, #14 and #15.
 - Fix a test whose attestation fixture had passed its expiry date.
+- Pin the README, agent prompt and GitHub Actions example to 0.4.1.
 
 ## 0.4.0 - 2026-07-19
 
