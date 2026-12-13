@@ -545,6 +545,8 @@ function starlarkTokens(text: string): Token[] | null {
   return tokens;
 }
 
+const escapableCharacters = new Set(['\\', "'", '"']);
+
 function stringLiteral(text: string, start: number): { value: string; next: number } | null {
   const quote = text[start];
   if (text.startsWith(`${quote}${quote}${quote}`, start)) return null;
@@ -556,7 +558,7 @@ function stringLiteral(text: string, start: number): { value: string; next: numb
     if (character === '\n') return null;
     if (character === '\\') {
       const escaped = text[index + 1];
-      if (escaped === undefined || !'\\\'"'.includes(escaped)) return null;
+      if (escaped === undefined || !escapableCharacters.has(escaped)) return null;
       value += escaped;
       index += 2;
     } else {

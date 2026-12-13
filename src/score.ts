@@ -337,18 +337,9 @@ function validateAttestations(
     throw new Error('Attestation target does not match the assessed repository');
   }
   if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
-  const profileBound = new Set(
-    catalog
-      .filter(({ evidence }) => evidence.some(({ type }) => type === 'authority_matrix'))
-      .map(({ id }) => id),
-  );
+  rejectProfileBoundAttestations(catalog, attestations);
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
-    if (profileBound.has(controlId)) {
-      throw new Error(
-        `${controlId} is judged per profile from the authority record; attest the authority record instead of a status`,
-      );
-    }
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
       throw new Error(`Attestation uses malformed control ID ${controlId}`);
     }
@@ -388,6 +379,19 @@ function authorityContext(
     collected: collectedAuthority(options.agentEvidence ?? null),
     attested: options.attestations?.authority ?? null,
   };
+}
+
+/** A profile-bound control is judged from the authority record, never from a status attestation. */
+function rejectProfileBoundAttestations(catalog: Control[], attestations: AttestationFile): void {
+  const profileBound = catalog.find(
+    ({ id, evidence }) =>
+      id in attestations.attestations && evidence.some(({ type }) => type === 'authority_matrix'),
+  );
+  if (profileBound) {
+    throw new Error(
+      `${profileBound.id} is judged per profile from the authority record; attest the authority record instead of a status`,
+    );
+  }
 }
 
 function validateAttestedAuthority(

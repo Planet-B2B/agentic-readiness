@@ -1754,6 +1754,7 @@ function starlarkTokens(text) {
   }
   return tokens;
 }
+var escapableCharacters = /* @__PURE__ */ new Set(["\\", "'", '"']);
 function stringLiteral(text, start) {
   const quote = text[start];
   if (text.startsWith(`${quote}${quote}${quote}`, start)) return null;
@@ -1765,7 +1766,7 @@ function stringLiteral(text, start) {
     if (character === "\n") return null;
     if (character === "\\") {
       const escaped = text[index + 1];
-      if (escaped === void 0 || !`\\'"`.includes(escaped)) return null;
+      if (escaped === void 0 || !escapableCharacters.has(escaped)) return null;
       value += escaped;
       index += 2;
     } else {
@@ -5348,16 +5349,9 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
     throw new Error("Attestation target does not match the assessed repository");
   }
   if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
-  const profileBound = new Set(
-    catalog.filter(({ evidence }) => evidence.some(({ type }) => type === "authority_matrix")).map(({ id }) => id)
-  );
+  rejectProfileBoundAttestations(catalog, attestations);
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
-    if (profileBound.has(controlId)) {
-      throw new Error(
-        `${controlId} is judged per profile from the authority record; attest the authority record instead of a status`
-      );
-    }
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
       throw new Error(`Attestation uses malformed control ID ${controlId}`);
     }
@@ -5387,6 +5381,16 @@ function authorityContext(benchmark, profileId, options) {
     collected: collectedAuthority(options.agentEvidence ?? null),
     attested: options.attestations?.authority ?? null
   };
+}
+function rejectProfileBoundAttestations(catalog, attestations) {
+  const profileBound = catalog.find(
+    ({ id, evidence }) => id in attestations.attestations && evidence.some(({ type }) => type === "authority_matrix")
+  );
+  if (profileBound) {
+    throw new Error(
+      `${profileBound.id} is judged per profile from the authority record; attest the authority record instead of a status`
+    );
+  }
 }
 function validateAttestedAuthority(benchmark, authority, now) {
   validateAuthorityRecord(benchmark, "The attested authority record", authority);
