@@ -249,8 +249,7 @@ export function shellScriptBlocking(
   }
   if (harness.exit_requires_stderr_reason) {
     const blocks = shellFunctionBlocks(lines);
-    const silent = blockingExits.find((exit) => !stderrReasonBefore(lines, blocks, exit.line));
-    if (silent) {
+    if (blockingExits.some((exit) => !stderrReasonBefore(lines, blocks, exit.line))) {
       return {
         reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`,
       };
