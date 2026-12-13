@@ -2431,9 +2431,10 @@ var loopEvents = /* @__PURE__ */ new Set([
   "workflow_run"
 ]);
 var conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
-var nonZeroExit = /\bexit\s*\(?\s*[1-9]/u;
+var nonZeroExit = /\bexit[\s(]+[1-9]/u;
 var durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
-var scriptToken = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)?([\w.-]+(?:\/[\w.-]+)*\.(?:sh|bash|mjs|cjs|js|mts|ts|py))$/u;
+var scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
+var scriptExtensions = [".sh", ".bash", ".mjs", ".cjs", ".js", ".mts", ".ts", ".py"];
 function runCapScriptPaths(providers, harnesses) {
   const paths = /* @__PURE__ */ new Set();
   for (const workflow of githubWorkflows(providers).workflows) {
@@ -2683,18 +2684,24 @@ function stepText(step) {
 function stepScripts(step) {
   if (typeof step.run !== "string") return [];
   const paths = step.run.split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/g, "")).flatMap((token) => {
-    const match = scriptToken.exec(token);
-    const path = match?.[1];
-    return path && !path.split("/").includes("..") ? [path] : [];
+    const path = scriptPath(token);
+    return path ? [path] : [];
   });
   return [...new Set(paths)];
+}
+function scriptPath(token) {
+  const path = token.replace(scriptPrefix, "");
+  if (!/^[\w./-]+$/u.test(path)) return null;
+  if (!scriptExtensions.some((extension) => path.endsWith(extension))) return null;
+  const segments = path.split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : path;
 }
 function mentions(text, terms) {
   return terms.some((term) => termExpression(term).test(text));
 }
 function termExpression(term) {
-  const parts = term.trim().split(/\s+/u).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  return new RegExp(`\\b${parts.join("[\\s_-]+")}\\b`, "iu");
+  const parts = term.trim().split(/\s+/u).map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
+  return new RegExp(String.raw`\b${parts.join(String.raw`[\s_-]+`)}\b`, "iu");
 }
 function stepLaunch(step, harnesses) {
   const action = actionLaunch(step, harnesses);

@@ -46,10 +46,10 @@ const loopEvents = new Set([
 ]);
 
 const conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
-const nonZeroExit = /\bexit\s*\(?\s*[1-9]/u;
+const nonZeroExit = /\bexit[\s(]+[1-9]/u;
 const durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
-const scriptToken =
-  /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)?([\w.-]+(?:\/[\w.-]+)*\.(?:sh|bash|mjs|cjs|js|mts|ts|py))$/u;
+const scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
+const scriptExtensions = ['.sh', '.bash', '.mjs', '.cjs', '.js', '.mts', '.ts', '.py'];
 
 interface Workflow {
   path: string;
@@ -407,11 +407,21 @@ function stepScripts(step: Record<string, unknown>): string[] {
     .split(/\s+/u)
     .map((token) => token.replace(/^['"]|['"]$/g, ''))
     .flatMap((token) => {
-      const match = scriptToken.exec(token);
-      const path = match?.[1];
-      return path && !path.split('/').includes('..') ? [path] : [];
+      const path = scriptPath(token);
+      return path ? [path] : [];
     });
   return [...new Set(paths)];
+}
+
+/** A repository-relative script path a command names, or null for anything else. */
+function scriptPath(token: string): string | null {
+  const path = token.replace(scriptPrefix, '');
+  if (!/^[\w./-]+$/u.test(path)) return null;
+  if (!scriptExtensions.some((extension) => path.endsWith(extension))) return null;
+  const segments = path.split('/');
+  return segments.some((segment) => segment === '' || segment === '.' || segment === '..')
+    ? null
+    : path;
 }
 
 function mentions(text: string, terms: string[]): boolean {
@@ -422,8 +432,8 @@ function termExpression(term: string): RegExp {
   const parts = term
     .trim()
     .split(/\s+/u)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return new RegExp(`\\b${parts.join('[\\s_-]+')}\\b`, 'iu');
+    .map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
+  return new RegExp(String.raw`\b${parts.join(String.raw`[\s_-]+`)}\b`, 'iu');
 }
 
 function stepLaunch(
