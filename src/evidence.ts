@@ -4,6 +4,7 @@ import fg from 'fast-glob';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
+import { evaluateAuthority, type AuthorityInput, type PermissionRuleFile } from './authority.js';
 import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
 import { generatedEvidenceIgnores, type RepositoryContext } from './repository.js';
 import type {
@@ -3412,6 +3413,15 @@ async function evaluateHarnessConfig(
   check: Extract<EvidenceCheck, { type: 'harness_config' }>,
   supplement: CheckSupplement,
 ): Promise<EvidenceResult> {
+  if (check.facet === 'permission-rules') {
+    return result(
+      'harness_config',
+      check.scope,
+      'unknown',
+      'Harness permission rules are judged with the authority matrix of the same control',
+      [],
+    );
+  }
   const read = async (paths: string[]) =>
     paths.length === 0
       ? []
@@ -3482,9 +3492,91 @@ async function evaluateCheck(
       return evaluateHarnessConfig(context, check, supplement);
     case 'max_bytes':
       return evaluateMaxBytes(context, check);
+    case 'authority_matrix':
     case 'manual':
-      return result('manual', check.scope, 'unknown', check.prompt, []);
+      return result(check.type, check.scope, 'unknown', check.prompt, []);
   }
+}
+
+/** What the scorer knows that a profile-bound authority control needs beyond the repository. */
+export type AuthorityContext = Pick<
+  AuthorityInput,
+  'actions' | 'profiles' | 'targetProfile' | 'collected' | 'attested'
+>;
+
+async function readPermissionRuleFiles(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'harness_config' }>,
+): Promise<PermissionRuleFile[]> {
+  const files = await Promise.all(
+    check.permission_harnesses.flatMap((harness) =>
+      harness.rule_files.map(async ({ pattern, format }) =>
+        (await readSearchableFiles(context, [pattern], undefined, true)).map(({ path, text }) => ({
+          harness,
+          format,
+          path,
+          text,
+        })),
+      ),
+    ),
+  );
+  return files.flat();
+}
+
+async function evaluateAuthorityControl(
+  context: RepositoryContext,
+  control: Control,
+  authority: AuthorityContext | null,
+  supplement: CheckSupplement,
+): Promise<ControlResult> {
+  if (!authority) {
+    throw new Error(`${control.id} is profile-bound and needs the benchmark's authority actions`);
+  }
+  const permissionChecks = control.evidence.filter(
+    (check): check is Extract<EvidenceCheck, { type: 'harness_config' }> =>
+      check.type === 'harness_config' && check.facet === 'permission-rules',
+  );
+  const ruleFiles = (
+    await Promise.all(
+      permissionChecks.map(async (check) => readPermissionRuleFiles(context, check)),
+    )
+  ).flat();
+  const actionCommands: Record<string, string[]> = {};
+  for (const check of permissionChecks) {
+    for (const [action, commands] of Object.entries(check.action_commands)) {
+      actionCommands[action] = [...new Set([...(actionCommands[action] ?? []), ...commands])];
+    }
+  }
+  const outcome = evaluateAuthority({
+    ...authority,
+    ruleFiles,
+    actionCommands,
+    sessions: supplement.sessions,
+    now: supplement.now,
+  });
+  const evidence = control.evidence.map((check): EvidenceResult => {
+    const side = check.type === 'authority_matrix' ? outcome.matrix : outcome.harness;
+    return {
+      ...result(check.type, check.scope, side.status, side.summary, side.references),
+      ...(side.enforcement ? { enforcement: side.enforcement } : {}),
+      ...(side.confirmed_by ? { confirmed_by: side.confirmed_by } : {}),
+    };
+  });
+  return {
+    id: control.id,
+    dimension: control.dimension,
+    level: control.level,
+    title: control.title,
+    outcome: control.outcome,
+    risk: control.risk,
+    status: outcome.status,
+    confidence: outcome.confidence,
+    evidence,
+    agent_evidence: null,
+    attestation: null,
+    authority: outcome.result,
+    remediation: control.remediation,
+  };
 }
 
 function activeAttestation(
@@ -3717,7 +3809,11 @@ export async function evaluateControl(
   agentClaim: AgentEvidenceClaim | null,
   now = new Date(),
   sessions: HarnessSession[] = [],
+  authority: AuthorityContext | null = null,
 ): Promise<ControlResult> {
+  if (control.evidence.some(({ type }) => type === 'authority_matrix')) {
+    return evaluateAuthorityControl(context, control, authority, { sessions, now });
+  }
   const evidence = await Promise.all(
     control.evidence.map(async (check) =>
       evaluateCheck(context, check, control.id, { sessions, now }),

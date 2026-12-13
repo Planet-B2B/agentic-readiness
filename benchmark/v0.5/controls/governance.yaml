@@ -118,6 +118,18 @@ controls:
         scope: platform
         prompt: Show protected branch or ruleset coverage, required reviews and checks, merge authority, bypass actors, and exception records.
     remediation: Enforce branch or merge rules for relevant branches and restrict, record, and review bypasses.
+  - id: ADRB-GOV-006
+    level: 3
+    title: Agent actions are attributable and cannot self-approve
+    outcome: Agents act under an identity distinguishable from their human operator, and that identity's approval never satisfies a required human review.
+    risk: Agent changes cannot be told apart from their operator's, an agent can approve agent work without a human, or the accountable operator cannot approve work authored under their own identity.
+    allow_attestation: true
+    allow_agent_evidence: true
+    evidence:
+      - type: manual
+        scope: platform
+        prompt: Show the identity agents commit, push and open pull requests under, that it differs from every human operator's identity, and that an approval from it does not count toward the required human review. Record identity names only, never credential values.
+    remediation: Give agents their own identity, keep that identity out of the approver and code-owner sets that satisfy required review, and require an approval from a human who is not the author.
   - id: ADRB-GOV-004
     level: 4
     title: Governance outcomes drive improvement

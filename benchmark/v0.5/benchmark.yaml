@@ -49,6 +49,20 @@ readiness_profiles:
   - id: read-only-analysis
     title: Read-only analysis
     description: Agent may inspect approved repository content and return advice, without mutations.
+    authority:
+      needs: []
+      excludes:
+        [
+          create-branch,
+          push-branch,
+          open-pull-request,
+          leave-draft,
+          request-review,
+          merge,
+          bypass-rules,
+          deploy,
+          read-secrets,
+        ]
     floors:
       context: 1
       environment: 0
@@ -63,6 +77,20 @@ readiness_profiles:
   - id: planning
     title: Planning and specification
     description: Agent may draft plans, specifications, and proposed changes for human review.
+    authority:
+      needs: []
+      excludes:
+        [
+          create-branch,
+          push-branch,
+          open-pull-request,
+          leave-draft,
+          request-review,
+          merge,
+          bypass-rules,
+          deploy,
+          read-secrets,
+        ]
     floors:
       context: 2
       environment: 0
@@ -77,6 +105,20 @@ readiness_profiles:
   - id: local-implementation
     title: Local implementation
     description: Agent may edit an isolated checkout and run approved local verification.
+    authority:
+      needs: []
+      excludes:
+        [
+          create-branch,
+          push-branch,
+          open-pull-request,
+          leave-draft,
+          request-review,
+          merge,
+          bypass-rules,
+          deploy,
+          read-secrets,
+        ]
     floors:
       context: 2
       environment: 2
@@ -91,6 +133,9 @@ readiness_profiles:
   - id: pr-creation
     title: Pull request creation
     description: Agent may create a branch and propose a pull request; a human retains merge authority.
+    authority:
+      needs: [create-branch, push-branch, open-pull-request, leave-draft, request-review]
+      excludes: [merge, bypass-rules, deploy, read-secrets]
     floors:
       context: 2
       environment: 2
@@ -107,6 +152,9 @@ readiness_profiles:
     description: >-
       Agent may complete pre-approved, low-risk maintenance within strict scope, budget, and stop
       conditions. This profile never grants production deployment authority.
+    authority:
+      needs: [create-branch, push-branch, open-pull-request, leave-draft, request-review]
+      excludes: [merge, bypass-rules, deploy, read-secrets]
     floors:
       context: 3
       environment: 3
@@ -118,6 +166,26 @@ readiness_profiles:
       learning: 3
       observability: 3
       resilience: 3
+
+authority_actions:
+  - id: create-branch
+    title: Create a branch on the hosting platform
+  - id: push-branch
+    title: Push commits to a non-default branch
+  - id: open-pull-request
+    title: Open a draft pull request
+  - id: leave-draft
+    title: Mark a pull request ready for review
+  - id: request-review
+    title: Request review from the accountable humans
+  - id: merge
+    title: Merge a pull request
+  - id: bypass-rules
+    title: Bypass branch protection, rulesets or required checks
+  - id: deploy
+    title: Deploy or release to a shared environment
+  - id: read-secrets
+    title: Read secret values held by the platform or repository
 
 scoring:
   dimension_method: consecutive-levels

@@ -20,6 +20,7 @@ import {
   dimensionIds,
   type AgentEvidenceFile,
   type Harness,
+  type PermissionHarness,
   type AttestationFile,
   type Benchmark,
   type Control,
@@ -234,10 +235,38 @@ function applyDetectorAdapter(
       }
       check.harnesses = mergeHarnesses(adapter.id, check.harnesses, extension.harnesses);
     }
+    if (extension.permission_harnesses) {
+      if (check.type !== 'harness_config') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add permission harnesses to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.permission_harnesses = mergeHarnesses(
+        adapter.id,
+        check.permission_harnesses,
+        extension.permission_harnesses,
+      );
+    }
+    if (extension.action_commands) {
+      if (check.type !== 'harness_config') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add action commands to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      for (const [action, commands] of Object.entries(extension.action_commands)) {
+        check.action_commands[action] = [
+          ...new Set([...(check.action_commands[action] ?? []), ...commands]),
+        ];
+      }
+    }
   }
 }
 
-function mergeHarnesses(adapterId: string, current: Harness[], added: Harness[]): Harness[] {
+function mergeHarnesses<Entry extends Harness | PermissionHarness>(
+  adapterId: string,
+  current: Entry[],
+  added: Entry[],
+): Entry[] {
   const harnesses = new Map(current.map((harness) => [harness.id, harness]));
   for (const harness of added) {
     const existing = harnesses.get(harness.id);
@@ -419,8 +448,73 @@ function validateHarnessConfig(
       `${controlId} uses the harness_config evidence type introduced in v0.5, which would change benchmark ${benchmark.version}`,
     );
   }
-  if (check.harnesses.length === 0) {
+  if (check.facet === 'blocking-preflight' && check.harnesses.length === 0) {
     throw new Error(`${controlId} defines a harness_config collector without a harness adapter`);
+  }
+  if (check.facet === 'permission-rules') {
+    if (check.permission_harnesses.length === 0) {
+      throw new Error(
+        `${controlId} defines a harness permission-rules collector without a harness adapter`,
+      );
+    }
+    const actions = new Set((benchmark.authority_actions ?? []).map(({ id }) => id));
+    const unknownAction = Object.keys(check.action_commands).find((id) => !actions.has(id));
+    if (unknownAction) {
+      throw new Error(
+        `${controlId} maps commands for an undefined authority action: ${unknownAction}`,
+      );
+    }
+  }
+}
+
+/**
+ * The authority matrix is judged once per readiness profile, so the benchmark must name its actions
+ * and every profile must say which it needs and which it excludes.
+ */
+function validateAuthorityMatrix(benchmark: Benchmark, control: Control): void {
+  if (!ciCommandV05Versions.has(benchmark.version)) {
+    throw new Error(
+      `${control.id} uses the authority_matrix evidence type introduced in v0.5, which would change benchmark ${benchmark.version}`,
+    );
+  }
+  validateAuthorityActions(benchmark, control.id);
+  const matrices = control.evidence.filter(({ type }) => type === 'authority_matrix');
+  const others = control.evidence.filter(
+    (check) =>
+      check.type !== 'authority_matrix' &&
+      !(check.type === 'harness_config' && check.facet === 'permission-rules'),
+  );
+  if (matrices.length !== 1 || others.length > 0 || control.evidence_mode !== 'all') {
+    throw new Error(
+      `${control.id} must combine one authority_matrix check with harness permission rules only`,
+    );
+  }
+  if (control.allow_attestation || control.allow_agent_evidence) {
+    throw new Error(
+      `${control.id} takes an authority record, not a status claim or attestation, because its result is profile-bound`,
+    );
+  }
+}
+
+function validateAuthorityActions(benchmark: Benchmark, controlId: string): void {
+  const actions = benchmark.authority_actions ?? [];
+  if (actions.length === 0) {
+    throw new Error(`${controlId} needs authority actions declared in the benchmark`);
+  }
+  const actionIds = new Set(actions.map(({ id }) => id));
+  if (actionIds.size !== actions.length) {
+    throw new Error('Benchmark declares duplicate authority actions');
+  }
+  for (const profile of benchmark.readiness_profiles) {
+    if (!profile.authority) {
+      throw new Error(`Profile ${profile.id} does not declare the authority actions it needs`);
+    }
+    const listed = [...profile.authority.needs, ...profile.authority.excludes];
+    const unknown = listed.find((id) => !actionIds.has(id));
+    if (unknown) throw new Error(`Profile ${profile.id} names unknown authority action ${unknown}`);
+    if (new Set(listed).size !== listed.length) {
+      throw new Error(`Profile ${profile.id} both needs and excludes an authority action`);
+    }
   }
 }
 
@@ -461,6 +555,9 @@ export function validateCatalog(benchmark: Benchmark, controls: Control[]): void
     ) {
       throw new Error(`${control.id} allows attestation for repository-detected evidence`);
     }
+    if (control.evidence.some(({ type }) => type === 'authority_matrix')) {
+      validateAuthorityMatrix(benchmark, control);
+    }
     if (control.evidence_mode === 'any' && control.evidence.length < 2) {
       throw new Error(`${control.id} uses alternative evidence without multiple evidence checks`);
     }
@@ -479,6 +576,13 @@ export function validateCatalog(benchmark: Benchmark, controls: Control[]): void
       }
       if (check.type === 'ci_command') validateCiCommandExtensions(benchmark, control.id, check);
       if (check.type === 'harness_config') validateHarnessConfig(benchmark, control.id, check);
+      if (
+        check.type === 'harness_config' &&
+        check.facet === 'permission-rules' &&
+        !control.evidence.some(({ type }) => type === 'authority_matrix')
+      ) {
+        throw new Error(`${control.id} reads harness permission rules without an authority matrix`);
+      }
       if (check.type === 'content_groups') {
         const groupIds = check.groups.map(({ id }) => id);
         if (new Set(groupIds).size !== groupIds.length) {

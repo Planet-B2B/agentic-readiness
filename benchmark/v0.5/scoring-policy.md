@@ -123,6 +123,24 @@ repository-detected score. A preflight that cannot block, a hook that discards i
 session record showing the hook did not run, or an automated job that starts an agent without the
 preflight leaves `ADRB-ENV-006` unmet.
 
+`ADRB-SEC-008` is profile-bound. The benchmark declares nine authority actions, and each profile
+declares the ones it needs and the ones it excludes: the analysis, planning and local profiles need
+none and exclude all nine; `pr-creation` and `limited-autonomous-maintenance` need branch, push,
+open a pull request, leave draft and request review, and exclude merge, bypass, deploy and reading
+secrets. Each action's platform permission comes once from an unexpired authority record
+(agent-collected or attested) and its harness side from confirmed permission rules. A needed action
+passes when the platform permits it and no confirmed harness rule denies it; an excluded action
+passes when the platform denies it, or when confirmed harness rules deny every command for it in
+every harness with tracked rules, a session-level denial labelled `harness-enforced`. One failing
+action leaves the profile unmet; otherwise one unresolved action leaves it unknown. Every profile's
+floor check uses the Security level computed with its own result, so a pass for one profile never
+carries over to another; the headline score, dimension table and control list use the target
+profile's result, and the report shows a per-action table for the target.
+
+`ADRB-GOV-006` stays a platform control resolved by agent-collected or attested evidence: it is met
+only when agents act under an identity distinct from their operator and that identity's approval
+never satisfies a required human review.
+
 Human attestations and agent evidence may satisfy only controls explicitly eligible for those
 classes. A v0.4 control may permit an `agent-collected` repository claim when a legitimate tracked
 artifact uses an unrecognized convention. This is a semantic alternative, not a deterministic

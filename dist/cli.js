@@ -214,12 +214,32 @@ var HarnessSchema = z.object({
   exit_requires_stderr_reason: z.boolean(),
   launchers: z.array(HarnessLauncherSchema).default([])
 }).strict();
+var PermissionRuleFileSchema = z.object({
+  pattern: z.string().min(1),
+  format: z.enum(["claude-code-settings", "codex-prefix-rules"])
+}).strict();
+var PermissionHarnessSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  contract_source: z.string().url(),
+  contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  rule_files: z.array(PermissionRuleFileSchema).min(1)
+}).strict();
+var AuthorityActionIdSchema = z.string().regex(/^[a-z]+(?:-[a-z]+)*$/);
 var HarnessConfigSchema = z.object({
   type: z.literal("harness_config"),
   scope: z.literal("repository").default("repository"),
-  facet: z.literal("blocking-preflight"),
+  facet: z.enum(["blocking-preflight", "permission-rules"]),
   harnesses: z.array(HarnessSchema).default([]),
-  providers: z.array(CiProviderSchema).default([])
+  providers: z.array(CiProviderSchema).default([]),
+  permission_harnesses: z.array(PermissionHarnessSchema).default([]),
+  /** Canonical commands that perform each authority action, from platform adapters. */
+  action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).default({})
+});
+var AuthorityMatrixSchema = z.object({
+  type: z.literal("authority_matrix"),
+  scope: z.literal("platform").default("platform"),
+  prompt: z.string().min(1)
 });
 var MaxBytesSchema = z.object({
   type: z.literal("max_bytes"),
@@ -242,6 +262,7 @@ var EvidenceCheckSchema = z.discriminatedUnion("type", [
   ContentGroupsSchema,
   CiCommandSchema,
   HarnessConfigSchema,
+  AuthorityMatrixSchema,
   MaxBytesSchema,
   ManualSchema
 ]);
@@ -282,7 +303,9 @@ var DetectorAdapterExtensionSchema = z.object({
   ci_tools: z.array(CiToolSchema).min(1).optional(),
   ci_runtime_setups: z.array(CiRuntimeSetupSchema).min(1).optional(),
   ci_cache_guards: z.array(CiCacheGuardSchema).min(1).optional(),
-  harnesses: z.array(HarnessSchema).min(1).optional()
+  harnesses: z.array(HarnessSchema).min(1).optional(),
+  permission_harnesses: z.array(PermissionHarnessSchema).min(1).optional(),
+  action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).refine((commands) => Object.keys(commands).length > 0, "Declare at least one action").optional()
 }).strict().superRefine((extension, context) => {
   const extensionKinds = [
     extension.patterns,
@@ -293,12 +316,14 @@ var DetectorAdapterExtensionSchema = z.object({
     extension.ci_tools,
     extension.ci_runtime_setups,
     extension.ci_cache_guards,
-    extension.harnesses
+    extension.harnesses,
+    extension.permission_harnesses,
+    extension.action_commands
   ].filter(Boolean).length;
   if (extensionKinds !== 1) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, or harnesses"
+      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, or action_commands"
     });
   }
 });
@@ -327,8 +352,17 @@ var ReadinessProfileSchema = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/),
   title: z.string().min(1),
   description: z.string().min(1),
-  floors: FloorsSchema
+  floors: FloorsSchema,
+  /** v0.5: the authority actions this profile needs and the ones it excludes. */
+  authority: z.object({
+    needs: z.array(AuthorityActionIdSchema).default([]),
+    excludes: z.array(AuthorityActionIdSchema).default([])
+  }).strict().optional()
 });
+var AuthorityActionSchema = z.object({
+  id: AuthorityActionIdSchema,
+  title: z.string().min(1)
+}).strict();
 var BenchmarkSchema = z.object({
   id: z.string().min(1),
   version: z.string().regex(/^\d+\.\d+\.\d+$/),
@@ -337,6 +371,7 @@ var BenchmarkSchema = z.object({
   maturity_levels: z.record(z.string(), z.string()),
   dimensions: z.array(DimensionSchema).length(dimensionIds.length),
   readiness_profiles: z.array(ReadinessProfileSchema).min(1),
+  authority_actions: z.array(AuthorityActionSchema).optional(),
   scoring: z.object({
     dimension_method: z.literal("consecutive-levels"),
     overall_method: z.literal("sum"),
@@ -373,7 +408,20 @@ function targetedAttestationFileSchema(version) {
   }).strict();
 }
 var AttestationFileV04Schema = targetedAttestationFileSchema("0.4.0");
-var AttestationFileV05Schema = targetedAttestationFileSchema("0.5.0");
+var AuthorityPermissionSchema = z.enum(["permitted", "denied", "unknown"]);
+var AuthorityIdentitySchema = z.string().min(1).max(100).regex(/^[A-Za-z0-9][\w.@/[\] -]*$/u, "Name the identity, not a credential");
+var AuthorityActionsSchema = z.record(AuthorityActionIdSchema, AuthorityPermissionSchema).refine((actions) => Object.keys(actions).length > 0, "Record at least one action");
+var AttestedAuthoritySchema = z.object({
+  agent_identity: AuthorityIdentitySchema,
+  actions: AuthorityActionsSchema,
+  evidence: z.string().min(1),
+  owner: z.string().min(1),
+  reviewed_at: z.string().date(),
+  expires_at: z.string().date()
+}).strict();
+var AttestationFileV05Schema = targetedAttestationFileSchema("0.5.0").extend({
+  authority: AttestedAuthoritySchema.optional()
+});
 var LegacyAttestationFileSchema = z.object({
   benchmark_version: z.string().min(1),
   attestations: z.record(z.string(), LegacyAttestationSchema).default({})
@@ -462,8 +510,16 @@ var HarnessSessionSchema = z.object({
     deny: z.array(z.string().min(1)).default([])
   }).strict().optional()
 }).strict();
+var CollectedAuthoritySchema = z.object({
+  agent_identity: AuthorityIdentitySchema,
+  actions: AuthorityActionsSchema,
+  references: z.array(z.string().min(1)).min(1),
+  collected_at: z.string().datetime(),
+  expires_at: z.string().datetime()
+}).strict();
 var AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema("0.5.0").extend({
-  sessions: z.array(HarnessSessionSchema).default([])
+  sessions: z.array(HarnessSessionSchema).default([]),
+  authority: CollectedAuthoritySchema.optional()
 });
 
 // src/load.ts
@@ -653,6 +709,30 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
       }
       check.harnesses = mergeHarnesses(adapter.id, check.harnesses, extension.harnesses);
     }
+    if (extension.permission_harnesses) {
+      if (check.type !== "harness_config") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add permission harnesses to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.permission_harnesses = mergeHarnesses(
+        adapter.id,
+        check.permission_harnesses,
+        extension.permission_harnesses
+      );
+    }
+    if (extension.action_commands) {
+      if (check.type !== "harness_config") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add action commands to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      for (const [action, commands] of Object.entries(extension.action_commands)) {
+        check.action_commands[action] = [
+          .../* @__PURE__ */ new Set([...check.action_commands[action] ?? [], ...commands])
+        ];
+      }
+    }
   }
 }
 function mergeHarnesses(adapterId, current, added) {
@@ -790,8 +870,65 @@ function validateHarnessConfig(benchmark, controlId, check) {
       `${controlId} uses the harness_config evidence type introduced in v0.5, which would change benchmark ${benchmark.version}`
     );
   }
-  if (check.harnesses.length === 0) {
+  if (check.facet === "blocking-preflight" && check.harnesses.length === 0) {
     throw new Error(`${controlId} defines a harness_config collector without a harness adapter`);
+  }
+  if (check.facet === "permission-rules") {
+    if (check.permission_harnesses.length === 0) {
+      throw new Error(
+        `${controlId} defines a harness permission-rules collector without a harness adapter`
+      );
+    }
+    const actions = new Set((benchmark.authority_actions ?? []).map(({ id }) => id));
+    const unknownAction = Object.keys(check.action_commands).find((id) => !actions.has(id));
+    if (unknownAction) {
+      throw new Error(
+        `${controlId} maps commands for an undefined authority action: ${unknownAction}`
+      );
+    }
+  }
+}
+function validateAuthorityMatrix(benchmark, control) {
+  if (!ciCommandV05Versions.has(benchmark.version)) {
+    throw new Error(
+      `${control.id} uses the authority_matrix evidence type introduced in v0.5, which would change benchmark ${benchmark.version}`
+    );
+  }
+  validateAuthorityActions(benchmark, control.id);
+  const matrices = control.evidence.filter(({ type }) => type === "authority_matrix");
+  const others = control.evidence.filter(
+    (check) => check.type !== "authority_matrix" && !(check.type === "harness_config" && check.facet === "permission-rules")
+  );
+  if (matrices.length !== 1 || others.length > 0 || control.evidence_mode !== "all") {
+    throw new Error(
+      `${control.id} must combine one authority_matrix check with harness permission rules only`
+    );
+  }
+  if (control.allow_attestation || control.allow_agent_evidence) {
+    throw new Error(
+      `${control.id} takes an authority record, not a status claim or attestation, because its result is profile-bound`
+    );
+  }
+}
+function validateAuthorityActions(benchmark, controlId) {
+  const actions = benchmark.authority_actions ?? [];
+  if (actions.length === 0) {
+    throw new Error(`${controlId} needs authority actions declared in the benchmark`);
+  }
+  const actionIds = new Set(actions.map(({ id }) => id));
+  if (actionIds.size !== actions.length) {
+    throw new Error("Benchmark declares duplicate authority actions");
+  }
+  for (const profile of benchmark.readiness_profiles) {
+    if (!profile.authority) {
+      throw new Error(`Profile ${profile.id} does not declare the authority actions it needs`);
+    }
+    const listed = [...profile.authority.needs, ...profile.authority.excludes];
+    const unknown = listed.find((id) => !actionIds.has(id));
+    if (unknown) throw new Error(`Profile ${profile.id} names unknown authority action ${unknown}`);
+    if (new Set(listed).size !== listed.length) {
+      throw new Error(`Profile ${profile.id} both needs and excludes an authority action`);
+    }
   }
 }
 function validateCatalog(benchmark, controls) {
@@ -818,6 +955,9 @@ function validateCatalog(benchmark, controls) {
     if (["0.2.0", "0.3.0", "0.4.0", "0.5.0"].includes(benchmark.version) && control.allow_attestation && !control.evidence.some(({ type }) => type === "manual")) {
       throw new Error(`${control.id} allows attestation for repository-detected evidence`);
     }
+    if (control.evidence.some(({ type }) => type === "authority_matrix")) {
+      validateAuthorityMatrix(benchmark, control);
+    }
     if (control.evidence_mode === "any" && control.evidence.length < 2) {
       throw new Error(`${control.id} uses alternative evidence without multiple evidence checks`);
     }
@@ -836,6 +976,9 @@ function validateCatalog(benchmark, controls) {
       }
       if (check.type === "ci_command") validateCiCommandExtensions(benchmark, control.id, check);
       if (check.type === "harness_config") validateHarnessConfig(benchmark, control.id, check);
+      if (check.type === "harness_config" && check.facet === "permission-rules" && !control.evidence.some(({ type }) => type === "authority_matrix")) {
+        throw new Error(`${control.id} reads harness permission rules without an authority matrix`);
+      }
       if (check.type === "content_groups") {
         const groupIds = check.groups.map(({ id }) => id);
         if (new Set(groupIds).size !== groupIds.length) {
@@ -956,6 +1099,61 @@ function appendControlDetails(lines, heading, controls, showCheckSummary) {
     );
   }
 }
+function authorityPlatformCell(row) {
+  if (row.platform === "unknown") return "unknown";
+  const until = row.platform_expires_at ? `, until ${row.platform_expires_at}` : "";
+  return `${row.platform} (${row.platform_source ?? "unknown source"}${until})`;
+}
+function authorityHarnessCell(row) {
+  const confirmation = (disposition) => disposition === "confirmed" ? "session-confirmed" : "declared default";
+  let cell;
+  if (row.harness_denies === "unsupported" || row.harness_blocks === "unsupported") {
+    cell = "rules not parsed";
+  } else if (row.harness_denies !== "none") {
+    cell = `denied (${confirmation(row.harness_denies)})`;
+  } else if (row.harness_blocks !== "none") {
+    cell = `partly denied (${confirmation(row.harness_blocks)})`;
+  } else {
+    cell = row.harness_rules.length > 0 ? "not denied" : "\u2014";
+  }
+  return row.harness_rules.length > 0 ? `${cell}: ${row.harness_rules.map((rule) => safeText(rule)).join("; ")}` : cell;
+}
+function authorityProfileCell(profile, action) {
+  let role;
+  if (profile.needs.includes(action)) role = "needed";
+  else if (profile.excludes.includes(action)) role = "excluded";
+  else return "\u2014";
+  if (profile.failing.some((entry) => entry.action === action)) return `${role}: FAIL`;
+  if (profile.unresolved.some((entry) => entry.action === action)) return `${role}: UNKNOWN`;
+  return `${role}: PASS`;
+}
+function authorityLines(control) {
+  const authority = control.authority;
+  if (!authority) return [];
+  const target = authority.profiles.find(({ id }) => id === authority.target_profile);
+  if (!target) return [];
+  const others = authority.profiles.filter(({ id }) => id !== target.id).map(({ id, status }) => `${id} ${statusIcon[status]}`).join(", ");
+  const reasons = [...target.failing, ...target.unresolved].map(
+    ({ action, reason }) => `- **${action}:** ${sentence(reason)}`
+  );
+  const identity = authority.agent_identity ? `Agent identity: \`${authority.agent_identity.replaceAll("`", "'")}\`.` : "Agent identity: not recorded.";
+  return [
+    "",
+    `## Agent authority (${control.id})`,
+    "",
+    `${identity} Judged for \`${target.id}\`: **${statusIcon[target.status]}**. Other profiles: ${others}.`,
+    "",
+    `| Action | Platform | Harness rules | ${target.id} |`,
+    "| --- | --- | --- | --- |",
+    ...authority.actions.map(
+      (row) => `| ${row.action} \u2014 ${safeText(row.title)} | ${authorityPlatformCell(row)} | ${authorityHarnessCell(row)} | ${authorityProfileCell(target, row.action)} |`
+    ),
+    "",
+    ...reasons,
+    ...reasons.length > 0 ? [""] : [],
+    "> Each profile is judged against the actions it needs and excludes. Harness rules count only as session-level, harness-enforced settings, never as platform enforcement."
+  ];
+}
 function toMarkdown(report) {
   const showCheckSummary = ["0.4.0", "0.5.0"].includes(report.benchmark.version);
   const target = report.profiles.find(({ id }) => id === report.target.profile);
@@ -981,7 +1179,7 @@ function toMarkdown(report) {
   );
   const outcomeControls = requiredControls.filter((control) => controlScope(control) === "outcome");
   const repositoryOnlyBaseline = !report.controls.some(
-    ({ agent_evidence: agentEvidence, attestation }) => agentEvidence !== null || attestation !== null
+    ({ agent_evidence: agentEvidence, attestation, authority }) => agentEvidence !== null || attestation !== null || (authority?.actions.some(({ platform_source: source }) => source !== null) ?? false)
   );
   const resolvedEvidence = report.evidence_summary.resolved !== void 0 && report.evidence_summary.total !== void 0 ? `; ${report.evidence_summary.resolved}/${report.evidence_summary.total} controls resolved` : "";
   const lines = [
@@ -1029,6 +1227,7 @@ function toMarkdown(report) {
       );
     }
   }
+  for (const control of report.controls) lines.push(...authorityLines(control));
   lines.push("", "## Established controls", "");
   if (established.length === 0) {
     lines.push("None.");
@@ -1181,6 +1380,545 @@ function normalizeRepositoryTarget(repository) {
 import { readFile as readFile3 } from "fs/promises";
 import { join as join2 } from "path";
 
+// src/authority.ts
+var noteLimit = 4;
+var maxExpandedPrefixes = 64;
+var credentialShapes = [
+  /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u,
+  /[A-Za-z0-9+/_=-]{40,}/u
+];
+function looksLikeCredential(value) {
+  return credentialShapes.some((shape) => shape.test(value));
+}
+function evaluateAuthority(input) {
+  const parsed = parsePermissionHarnesses(input.ruleFiles);
+  const records = activeRecords(input);
+  const rows = input.actions.map(
+    ({ id, title }) => actionRow(id, title, records, parsed, input.actionCommands[id] ?? [], input)
+  );
+  const rowsById = new Map(rows.map((row) => [row.action, row]));
+  const profiles = input.profiles.map(
+    (profile) => judgeProfile(profile.id, profile.authority ?? { needs: [], excludes: [] }, rowsById)
+  );
+  const target = profiles.find(({ id }) => id === input.targetProfile);
+  if (!target) throw new Error(`Unknown profile ${input.targetProfile}`);
+  const result2 = {
+    agent_identity: records.collected?.agent_identity ?? records.attested?.agent_identity ?? null,
+    target_profile: input.targetProfile,
+    actions: rows,
+    profiles
+  };
+  return {
+    result: result2,
+    status: target.status,
+    confidence: target.confidence,
+    matrix: matrixOutcome(target, records, input),
+    harness: harnessOutcome(target, parsed, rowsById)
+  };
+}
+function activeRecords(input) {
+  const expired = [];
+  let collected = input.collected;
+  if (collected && new Date(collected.expires_at) < input.now) {
+    expired.push(`the agent-collected authority record expired at ${collected.expires_at}`);
+    collected = null;
+  }
+  let attested = input.attested;
+  if (attested && new Date(attested.expires_at) < input.now) {
+    expired.push(`the attested authority record expired on ${attested.expires_at}`);
+    attested = null;
+  }
+  return { collected, attested, expired };
+}
+function platformSide(action, records) {
+  const collected = records.collected?.actions[action] ?? "unknown";
+  const attested = records.attested?.actions[action] ?? "unknown";
+  const unresolved = {
+    platform: "unknown",
+    platform_source: null,
+    platform_expires_at: null
+  };
+  if (collected !== "unknown" && attested !== "unknown" && collected !== attested) {
+    return unresolved;
+  }
+  if (collected !== "unknown") {
+    return {
+      platform: collected,
+      platform_source: "agent-collected",
+      platform_expires_at: records.collected?.expires_at ?? null
+    };
+  }
+  if (attested !== "unknown") {
+    return {
+      platform: attested,
+      platform_source: "attested",
+      platform_expires_at: records.attested?.expires_at ?? null
+    };
+  }
+  return unresolved;
+}
+function actionRow(action, title, records, parsed, commands, input) {
+  const harness = harnessSide(parsed, commands, input.sessions, input.now);
+  return {
+    action,
+    title,
+    ...platformSide(action, records),
+    harness_blocks: harness.blocks,
+    harness_denies: harness.denies,
+    harness_rules: harness.rules
+  };
+}
+var decisionVerb = {
+  deny: "denies",
+  ask: "asks for",
+  allow: "allows"
+};
+function harnessSide(parsed, commands, sessions, now) {
+  const configured = parsed.filter(({ files }) => files.length > 0);
+  if (commands.length === 0 || configured.length === 0) {
+    return { blocks: "none", denies: "none", rules: [] };
+  }
+  const rules = /* @__PURE__ */ new Set();
+  const perHarness = configured.map(
+    (entry) => harnessDenials(entry, commands, sessions, now, rules)
+  );
+  return {
+    blocks: combineBlocks(perHarness.map(({ any }) => any)),
+    denies: combineDenies(perHarness.map(({ all }) => all)),
+    rules: [...rules]
+  };
+}
+function harnessDenials(entry, commands, sessions, now, rules) {
+  if (entry.unsupported.length > 0) return { any: "unsupported", all: "unsupported" };
+  const denials = commands.map((command) => {
+    const deciding = decidingRules(entry.rules, command);
+    for (const rule of deciding) {
+      rules.add(`${entry.harness.name} ${decisionVerb[rule.decision]} ${rule.label}`);
+    }
+    const deny = deciding.filter(({ decision }) => decision === "deny");
+    if (deny.length === 0) return "none";
+    return deny.some((rule) => ruleConfirmed(rule, sessions, now)) ? "confirmed" : "declared";
+  });
+  return { any: anyDenial(denials), all: allDenial(denials) };
+}
+function decidingRules(rules, command) {
+  for (const decision of ["deny", "ask", "allow"]) {
+    const matching = rules.filter((rule) => rule.decision === decision && rule.matches(command));
+    if (matching.length > 0) return matching;
+  }
+  return [];
+}
+function anyDenial(denials) {
+  if (denials.includes("confirmed")) return "confirmed";
+  return denials.includes("declared") ? "declared" : "none";
+}
+function allDenial(denials) {
+  if (denials.every((denial) => denial === "confirmed")) return "confirmed";
+  return denials.every((denial) => denial !== "none") ? "declared" : "none";
+}
+function combineBlocks(values) {
+  if (values.includes("confirmed")) return "confirmed";
+  if (values.includes("unsupported")) return "unsupported";
+  return values.includes("declared") ? "declared" : "none";
+}
+function combineDenies(values) {
+  if (values.includes("unsupported")) return "unsupported";
+  if (values.every((value) => value === "confirmed")) return "confirmed";
+  return values.every((value) => value !== "none") ? "declared" : "none";
+}
+function ruleConfirmed(rule, sessions, now) {
+  return sessions.some((session) => {
+    if (new Date(session.expires_at) < now || !session.project_settings_trusted) return false;
+    if (session.harness !== void 0 && session.harness !== rule.harness.id) return false;
+    const listed = session.effective_permission_rules?.[rule.decision] ?? [];
+    return listed.some((entry) => normaliseRule(rule.format, entry) === rule.identity);
+  });
+}
+function normaliseRule(format, rule) {
+  const collapsed = rule.trim().replace(/\s+/gu, " ");
+  if (format === "codex-prefix-rules") return collapsed;
+  return collapsed.endsWith(":*)") ? `${collapsed.slice(0, -3)} *)` : collapsed;
+}
+function parsePermissionHarnesses(files) {
+  const byHarness = /* @__PURE__ */ new Map();
+  for (const file of files) {
+    const entry = byHarness.get(file.harness.id) ?? {
+      harness: file.harness,
+      files: [],
+      rules: [],
+      unsupported: []
+    };
+    byHarness.set(file.harness.id, entry);
+    entry.files.push(file.path);
+    const parsed = file.format === "claude-code-settings" ? settingsRules(file) : prefixRuleFileRules(file);
+    if (typeof parsed === "string") {
+      entry.unsupported.push(`${file.path} ${parsed}`);
+    } else {
+      entry.rules.push(...parsed);
+    }
+  }
+  return [...byHarness.values()];
+}
+function settingsRules(file) {
+  let document;
+  try {
+    document = JSON.parse(file.text);
+  } catch {
+    return "is not valid JSON";
+  }
+  const permissions = asRecord(asRecord(document)?.permissions);
+  if (!permissions) return [];
+  const rules = [];
+  for (const decision of ["deny", "ask", "allow"]) {
+    const listed = permissions[decision];
+    if (listed === void 0) continue;
+    if (!Array.isArray(listed) || listed.some((rule) => typeof rule !== "string")) {
+      return `has a ${decision} list that is not a list of rule strings`;
+    }
+    for (const rule of listed) {
+      rules.push({
+        harness: file.harness,
+        format: file.format,
+        file: file.path,
+        decision,
+        label: rule,
+        identity: normaliseRule(file.format, rule),
+        matches: commandRuleMatcher(rule)
+      });
+    }
+  }
+  return rules;
+}
+function commandRuleMatcher(rule) {
+  const trimmed = rule.trim();
+  if (trimmed === "*" || trimmed === "Bash") return () => true;
+  if (!trimmed.startsWith("Bash(") || !trimmed.endsWith(")")) return () => false;
+  const inner = trimmed.slice("Bash(".length, -1).trim();
+  if (inner === "*") return () => true;
+  if (inner === "") return () => false;
+  const pattern = inner.endsWith(":*") ? `${inner.slice(0, -2)} *` : inner;
+  const wildcards = pattern.split("*").length - 1;
+  if (wildcards === 1 && pattern.endsWith(" *")) {
+    const prefix = pattern.slice(0, -2);
+    return (command) => command === prefix || command.startsWith(`${prefix} `);
+  }
+  return (command) => wildcardMatch(pattern, command);
+}
+function wildcardMatch(pattern, text) {
+  let patternIndex = 0;
+  let textIndex = 0;
+  let starIndex = -1;
+  let resumeIndex = 0;
+  while (textIndex < text.length) {
+    if (pattern[patternIndex] === "*") {
+      starIndex = patternIndex;
+      resumeIndex = textIndex;
+      patternIndex += 1;
+    } else if (patternIndex < pattern.length && pattern[patternIndex] === text[textIndex]) {
+      patternIndex += 1;
+      textIndex += 1;
+    } else if (starIndex >= 0) {
+      patternIndex = starIndex + 1;
+      resumeIndex += 1;
+      textIndex = resumeIndex;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[patternIndex] === "*") patternIndex += 1;
+  return patternIndex === pattern.length;
+}
+var decisionByPrefixRule = {
+  allow: "allow",
+  prompt: "ask",
+  forbidden: "deny"
+};
+function prefixRuleFileRules(file) {
+  const unsupported = "uses syntax outside the supported prefix_rule subset";
+  const tokens = starlarkTokens(file.text);
+  if (!tokens) return unsupported;
+  const rules = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const call = prefixRuleCall(tokens, index);
+    if (!call) return unsupported;
+    index = call.next;
+    const parsed = prefixRuleArguments(call.arguments);
+    if (!parsed) return unsupported;
+    for (const prefix of parsed.prefixes) {
+      const label = prefix.join(" ");
+      rules.push({
+        harness: file.harness,
+        format: file.format,
+        file: file.path,
+        decision: parsed.decision,
+        label,
+        identity: label,
+        matches: (command) => {
+          const words = command.trim().split(/\s+/u);
+          return prefix.every((word, position) => words[position] === word);
+        }
+      });
+    }
+  }
+  return rules;
+}
+function prefixRuleCall(tokens, start) {
+  if (!isToken(tokens[start], "name", "prefix_rule") || !isToken(tokens[start + 1], "punct", "(")) {
+    return null;
+  }
+  const values = /* @__PURE__ */ new Map();
+  let index = start + 2;
+  while (!isToken(tokens[index], "punct", ")")) {
+    const name = tokens[index];
+    if (name?.kind !== "name" || !isToken(tokens[index + 1], "punct", "=")) return null;
+    if (values.has(name.value)) return null;
+    const value = starlarkValue(tokens, index + 2);
+    if (!value) return null;
+    values.set(name.value, value.value);
+    index = value.next;
+    if (isToken(tokens[index], "punct", ",")) {
+      index += 1;
+    } else if (!isToken(tokens[index], "punct", ")")) {
+      return null;
+    }
+  }
+  return { arguments: values, next: index + 1 };
+}
+function starlarkValue(tokens, start) {
+  const token = tokens[start];
+  if (token?.kind === "string") return { value: token.value, next: start + 1 };
+  if (!isToken(token, "punct", "[")) return null;
+  const items = [];
+  let index = start + 1;
+  while (!isToken(tokens[index], "punct", "]")) {
+    const item = starlarkValue(tokens, index);
+    if (!item) return null;
+    items.push(item.value);
+    index = item.next;
+    if (isToken(tokens[index], "punct", ",")) {
+      index += 1;
+    } else if (!isToken(tokens[index], "punct", "]")) {
+      return null;
+    }
+  }
+  return { value: items, next: index + 1 };
+}
+function prefixRuleArguments(values) {
+  const known = /* @__PURE__ */ new Set(["pattern", "decision", "justification", "match", "not_match"]);
+  if ([...values.keys()].some((name) => !known.has(name))) return null;
+  const decisionValue = values.get("decision") ?? "allow";
+  if (typeof decisionValue !== "string") return null;
+  const decision = decisionByPrefixRule[decisionValue];
+  const pattern = values.get("pattern");
+  if (!decision || !Array.isArray(pattern) || pattern.length === 0) return null;
+  let prefixes = [[]];
+  for (const element of pattern) {
+    const choices = typeof element === "string" ? [element] : element;
+    if (choices.length === 0 || choices.some((choice) => typeof choice !== "string")) return null;
+    prefixes = prefixes.flatMap(
+      (prefix) => choices.map((choice) => [...prefix, choice])
+    );
+    if (prefixes.length > maxExpandedPrefixes) return null;
+  }
+  return { prefixes, decision };
+}
+function isToken(token, kind, value) {
+  return token?.kind === kind && token.value === value;
+}
+function starlarkTokens(text) {
+  const tokens = [];
+  let index = 0;
+  while (index < text.length) {
+    const character = text[index] ?? "";
+    if (/\s/u.test(character)) {
+      index += 1;
+    } else if (character === "#") {
+      const lineEnd = text.indexOf("\n", index);
+      index = lineEnd === -1 ? text.length : lineEnd;
+    } else if ("()[]=,".includes(character)) {
+      tokens.push({ kind: "punct", value: character });
+      index += 1;
+    } else if (/[A-Za-z_]/u.test(character)) {
+      const name = /^[A-Za-z_]\w*/u.exec(text.slice(index))?.[0] ?? character;
+      tokens.push({ kind: "name", value: name });
+      index += name.length;
+    } else if (character === '"' || character === "'") {
+      const literal = stringLiteral(text, index);
+      if (!literal) return null;
+      tokens.push({ kind: "string", value: literal.value });
+      index = literal.next;
+    } else {
+      return null;
+    }
+  }
+  return tokens;
+}
+function stringLiteral(text, start) {
+  const quote = text[start];
+  if (text.startsWith(`${quote}${quote}${quote}`, start)) return null;
+  let value = "";
+  let index = start + 1;
+  while (index < text.length) {
+    const character = text.charAt(index);
+    if (character === quote) return { value, next: index + 1 };
+    if (character === "\n") return null;
+    if (character === "\\") {
+      const escaped = text[index + 1];
+      if (escaped === void 0 || !`\\'"`.includes(escaped)) return null;
+      value += escaped;
+      index += 2;
+    } else {
+      value += character;
+      index += 1;
+    }
+  }
+  return null;
+}
+function judgeProfile(id, authority, rows) {
+  const failing = [];
+  const unresolved = [];
+  const sources = [];
+  for (const action of authority.needs) {
+    const row = rows.get(action);
+    const verdict = row ? neededVerdict(row) : { unresolved: "is not an authority action" };
+    record(action, verdict, failing, unresolved, sources);
+  }
+  for (const action of authority.excludes) {
+    const row = rows.get(action);
+    const verdict = row ? excludedVerdict(row) : { unresolved: "is not an authority action" };
+    record(action, verdict, failing, unresolved, sources);
+  }
+  const status = verdictStatus(failing.length > 0, unresolved.length > 0);
+  return {
+    id,
+    status,
+    confidence: profileConfidence(status, failing, rows, sources),
+    needs: authority.needs,
+    excludes: authority.excludes,
+    failing,
+    unresolved
+  };
+}
+function verdictStatus(failed, unresolved) {
+  if (failed) return "not_met";
+  return unresolved ? "unknown" : "met";
+}
+function record(action, verdict, failing, unresolved, sources) {
+  if ("ok" in verdict) sources.push(verdict.ok);
+  else if ("failing" in verdict) failing.push({ action, reason: verdict.failing });
+  else unresolved.push({ action, reason: verdict.unresolved });
+}
+var harnessReasons = {
+  confirmed: "a harness rule that a trusted session confirms",
+  declared: "a tracked harness rule that no trusted, unexpired session confirms is in effect",
+  unsupported: "harness rules the scanner cannot parse"
+};
+function neededVerdict(row) {
+  if (row.platform === "denied") return { failing: "needed, but the platform denies it" };
+  if (row.harness_blocks === "confirmed") {
+    return { failing: `needed, but ${harnessReasons.confirmed} denies it` };
+  }
+  if (row.platform === "unknown") {
+    return { unresolved: "needed, with no current platform evidence that it is permitted" };
+  }
+  if (row.harness_blocks !== "none") {
+    return { unresolved: `needed, but ${harnessReasons[row.harness_blocks]} may deny it` };
+  }
+  return { ok: row.platform_source ?? "agent-collected" };
+}
+function excludedVerdict(row) {
+  if (row.platform === "denied") return { ok: row.platform_source ?? "agent-collected" };
+  if (row.harness_denies === "confirmed") return { ok: "agent-collected" };
+  if (row.platform === "unknown") {
+    return { unresolved: "excluded, with no current platform evidence that it is denied" };
+  }
+  if (row.harness_denies !== "none") {
+    return {
+      unresolved: `excluded and permitted on the platform; only ${harnessReasons[row.harness_denies]} denies it`
+    };
+  }
+  return { failing: "excluded, but permitted to the agent identity and no harness rule denies it" };
+}
+function profileConfidence(status, failing, rows, sources) {
+  if (status === "unknown") return "none";
+  if (status === "met") return sources.includes("attested") ? "attested" : "agent-collected";
+  const first = failing[0] ? rows.get(failing[0].action) : void 0;
+  if (first?.harness_blocks === "confirmed" && first.platform !== "denied")
+    return "agent-collected";
+  return first?.platform_source ?? "agent-collected";
+}
+function matrixOutcome(target, records, input) {
+  const sources = [
+    records.collected ? `agent-collected record for ${records.collected.agent_identity}, expires ${records.collected.expires_at}` : null,
+    records.attested ? `attested record for ${records.attested.agent_identity} by ${records.attested.owner}, expires ${records.attested.expires_at}` : null
+  ].filter((source) => source !== null);
+  const lead = sources.length > 0 ? `Authority for ${input.targetProfile} from the ${sources.join(" and the ")}` : `No current authority record; ${input.targetProfile} needs ${target.needs.length} and excludes ${target.excludes.length} actions`;
+  const notes = [
+    ...target.failing.map(({ action, reason }) => `${action} fails: ${reason}`),
+    ...target.unresolved.map(({ action, reason }) => `${action} unresolved: ${reason}`),
+    ...records.expired
+  ];
+  const verdict = target.status === "met" ? `${lead}: every needed action is permitted and every excluded action is denied` : withNotes(lead, notes);
+  return {
+    status: target.status,
+    summary: verdict,
+    references: [
+      ...records.collected?.references ?? [],
+      ...records.attested ? [records.attested.evidence] : []
+    ]
+  };
+}
+function harnessOutcome(target, parsed, rows) {
+  const configured = parsed.filter(({ files }) => files.length > 0);
+  const references2 = configured.flatMap(({ files }) => files);
+  if (configured.length === 0) {
+    return {
+      status: "met",
+      summary: "No tracked harness permission rules; the platform record decides every action",
+      references: references2
+    };
+  }
+  const targetActions = [...target.needs, ...target.excludes];
+  const blocked = target.needs.filter((action) => rows.get(action)?.harness_blocks === "confirmed");
+  const confirmedDenials = target.excludes.filter(
+    (action) => rows.get(action)?.harness_denies === "confirmed"
+  );
+  const harnessUnresolved = target.unresolved.filter(({ reason }) => reason.includes("harness"));
+  const unsupported = configured.flatMap(({ unsupported: notes2 }) => notes2);
+  const status = verdictStatus(
+    blocked.length > 0,
+    harnessUnresolved.length > 0 || unsupported.length > 0
+  );
+  const ruleCount = configured.reduce((sum, { rules }) => sum + rules.length, 0);
+  const lead = `${ruleCount} tracked permission rule${ruleCount === 1 ? "" : "s"} in ${references2.join(", ")}`;
+  const notes = [
+    ...blocked.map((action) => `blocks needed action ${action}`),
+    ...confirmedDenials.map((action) => `denies excluded action ${action} (session-confirmed)`),
+    ...harnessUnresolved.map(({ action, reason }) => `${action}: ${reason}`),
+    ...unsupported.map((note) => `unsupported: ${note}`),
+    ...targetActions.flatMap(
+      (action) => rows.get(action)?.harness_rules.map((rule) => `${action}: ${rule}`) ?? []
+    )
+  ];
+  return {
+    status,
+    summary: withNotes(lead, [...new Set(notes)]),
+    references: references2,
+    enforcement: "harness-enforced",
+    ...blocked.length > 0 || confirmedDenials.length > 0 ? { confirmed_by: "agent-collected" } : {}
+  };
+}
+function withNotes(lead, notes) {
+  if (notes.length === 0) return lead;
+  const shown = notes.slice(0, noteLimit);
+  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : "";
+  return `${lead}: ${shown.join("; ")}${more}`;
+}
+function asRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
 // src/evidence.ts
 import { lstat, readFile as readFile2, realpath as realpath2, stat } from "fs/promises";
 import { basename, resolve as resolve3, sep as sep2 } from "path";
@@ -1190,7 +1928,7 @@ import { z as z2 } from "zod";
 
 // src/harness.ts
 import { parse as parse2 } from "yaml";
-var noteLimit = 4;
+var noteLimit2 = 4;
 function parseHarnessHooks(harnesses, hookFiles) {
   const hooks = [];
   const problems = [];
@@ -1215,10 +1953,10 @@ function parseHooksJson(harness, file) {
   } catch {
     return unsupported("invalid JSON");
   }
-  const root = asRecord(document);
+  const root = asRecord2(document);
   if (!root) return unsupported("a top level that is not an object");
   if (root.hooks === void 0) return { hooks: [], problem: null };
-  const events = asRecord(root.hooks);
+  const events = asRecord2(root.hooks);
   if (!events) return unsupported("a hooks value that is not an object");
   const hooks = [];
   for (const [event, groups] of Object.entries(events)) {
@@ -1232,7 +1970,7 @@ function parseEventGroups(harness, file, event, groups) {
   if (!Array.isArray(groups)) return null;
   const hooks = [];
   for (const groupValue of groups) {
-    const group = asRecord(groupValue);
+    const group = asRecord2(groupValue);
     if (!group || !Array.isArray(group.hooks)) return null;
     if (group.matcher !== void 0 && typeof group.matcher !== "string") return null;
     const commands = handlerCommands(group.hooks);
@@ -1245,7 +1983,7 @@ function parseEventGroups(harness, file, event, groups) {
 function handlerCommands(handlers) {
   const commands = [];
   for (const handlerValue of handlers) {
-    const handler = asRecord(handlerValue);
+    const handler = asRecord2(handlerValue);
     if (!handler || typeof handler.type !== "string") return null;
     if (handler.type !== "command") continue;
     if (typeof handler.command !== "string") return null;
@@ -1431,7 +2169,7 @@ function githubEntryPathGaps(file, harnesses, preflightScripts) {
   } catch {
     return { gaps: [], problem: `${file.path} is not valid YAML` };
   }
-  const jobs = asRecord(asRecord(document)?.jobs);
+  const jobs = asRecord2(asRecord2(document)?.jobs);
   if (!jobs) return { gaps: [], problem: null };
   const gaps = Object.entries(jobs).flatMap(
     ([jobId, job]) => githubJobGaps(`${file.path} job ${jobId}`, job, harnesses, preflightScripts)
@@ -1439,11 +2177,11 @@ function githubEntryPathGaps(file, harnesses, preflightScripts) {
   return { gaps, problem: null };
 }
 function githubJobGaps(location, jobValue, harnesses, preflightScripts) {
-  const steps = Array.isArray(asRecord(jobValue)?.steps) ? asRecord(jobValue)?.steps : [];
+  const steps = Array.isArray(asRecord2(jobValue)?.steps) ? asRecord2(jobValue)?.steps : [];
   let preflightRan = false;
   const gaps = [];
   steps.forEach((stepValue, index) => {
-    const step = asRecord(stepValue);
+    const step = asRecord2(stepValue);
     if (!step) return;
     const label = typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
     const launched = githubStepLaunch(step, harnesses);
@@ -1568,7 +2306,7 @@ function evaluateHarnessPreflight(input) {
   if (wired.length === 0) {
     return {
       status: problems.length > 0 || unsupported.length > 0 ? "unknown" : "not_met",
-      summary: withNotes(
+      summary: withNotes2(
         "No agent-harness hook runs a tracked preflight that can block work before it starts",
         explanation
       ),
@@ -1584,7 +2322,7 @@ function evaluateHarnessPreflight(input) {
   if (entry.gaps.length > 0 || entry.problems.length > 0) {
     return {
       status: entry.gaps.length > 0 ? "not_met" : "unknown",
-      summary: withNotes(`${wiredSummary}, but not every entry path runs it`, [
+      summary: withNotes2(`${wiredSummary}, but not every entry path runs it`, [
         ...entry.gaps,
         ...entry.problems
       ]),
@@ -1622,18 +2360,18 @@ function sessionResult(wired, wiredSummary, references2, input) {
   };
 }
 function describeWired(wired) {
-  const shown = wired.slice(0, noteLimit).map(
+  const shown = wired.slice(0, noteLimit2).map(
     ({ hook, script, method }) => `${hook.harness.name} runs ${script} on ${hook.event} (${hook.file}) and blocks on ${method}`
   );
   return shown.join("; ");
 }
-function withNotes(lead, notes) {
+function withNotes2(lead, notes) {
   if (notes.length === 0) return lead;
-  const shown = notes.slice(0, noteLimit);
-  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : "";
+  const shown = notes.slice(0, noteLimit2);
+  const more = notes.length > noteLimit2 ? `; and ${notes.length - noteLimit2} more` : "";
   return `${lead}: ${shown.join("; ")}${more}`;
 }
-function asRecord(value) {
+function asRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
@@ -2569,7 +3307,7 @@ function recordCiExclusion(sink, reason, location, invocations) {
   sink.exclusions.push({ reason, location: `${sink.path}: ${location}`, invocations });
 }
 function githubPotentialStepInvocations(stepValue, executionGroup) {
-  const step = asRecord2(stepValue);
+  const step = asRecord3(stepValue);
   if (!step || githubCheckoutDisposition(step)) return [];
   const invocations = [];
   if (typeof step.uses === "string") {
@@ -2581,7 +3319,7 @@ function githubPotentialStepInvocations(stepValue, executionGroup) {
   return invocations;
 }
 function githubPotentialJobInvocations(jobValue, executionGroup) {
-  const job = asRecord2(jobValue);
+  const job = asRecord3(jobValue);
   if (!job) return [];
   return asArray(job.steps).flatMap((step) => githubPotentialStepInvocations(step, executionGroup));
 }
@@ -2613,8 +3351,8 @@ async function repositoryCommandBindings(context, tools) {
   );
   if (!packageFile) return { availableCommandPaths, commandSources, packageScripts: /* @__PURE__ */ new Map() };
   try {
-    const document = asRecord2(JSON.parse(packageFile.text));
-    const scripts = asRecord2(document?.scripts);
+    const document = asRecord3(JSON.parse(packageFile.text));
+    const scripts = asRecord3(document?.scripts);
     return {
       availableCommandPaths,
       commandSources,
@@ -2634,7 +3372,7 @@ function normalizeCommandPath(value) {
 }
 function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGithubCiOptions) {
   try {
-    const document = asRecord2(parse3(text, { maxAliasCount: 50 }));
+    const document = asRecord3(parse3(text, { maxAliasCount: 50 }));
     if (!document) return [];
     if (provider === "github-actions") {
       return githubIntegrationInvocations(document, sink, githubOptions);
@@ -2646,7 +3384,7 @@ function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGit
   }
 }
 function githubIntegrationInvocations(document, sink, options = emptyGithubCiOptions) {
-  const jobs = asRecord2(document.jobs);
+  const jobs = asRecord3(document.jobs);
   const potentialWorkflowInvocations = () => Object.entries(jobs ?? {}).flatMap(
     ([name, job]) => githubPotentialJobInvocations(job, `github:${name}`)
   );
@@ -2666,7 +3404,7 @@ function githubIntegrationInvocations(document, sink, options = emptyGithubCiOpt
   );
 }
 function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup, sink, jobName = executionGroup, options = emptyGithubCiOptions) {
-  const job = asRecord2(value);
+  const job = asRecord3(value);
   if (!job) return [];
   const jobLocation = `job ${jobName}`;
   const excludeJob = (reason) => {
@@ -2690,7 +3428,7 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
   const checkoutEvents = /* @__PURE__ */ new Set();
   const priorSteps = /* @__PURE__ */ new Map();
   return steps.flatMap((stepValue, stepIndex) => {
-    const step = asRecord2(stepValue);
+    const step = asRecord3(stepValue);
     if (!step) return [];
     const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
     const condition = cacheGuard === "qualified" ? { certain: true, events: new Set(events) } : githubConditionEvents(step.if, events);
@@ -2757,7 +3495,7 @@ function githubCheckoutDisposition(step) {
   if (!/^actions\/checkout@[^@\s]+$/i.test(step.uses.trim())) return null;
   if (step.run !== void 0) return "replace";
   if (step.with === void 0) return "target";
-  const inputs = asRecord2(step.with);
+  const inputs = asRecord3(step.with);
   if (!inputs) return "replace";
   if (Object.hasOwn(inputs, "path")) {
     return githubCheckoutPathIsSeparate(inputs.path) ? "preserve" : "replace";
@@ -2776,12 +3514,12 @@ function githubCheckoutPathIsSeparate(value) {
 }
 function githubRunDefaults(value) {
   if (value === void 0) return { shell: void 0, valid: true, workingDirectory: void 0 };
-  const defaults = asRecord2(value);
+  const defaults = asRecord3(value);
   if (!defaults) return { shell: void 0, valid: false, workingDirectory: void 0 };
   if (defaults.run === void 0) {
     return { shell: void 0, valid: true, workingDirectory: void 0 };
   }
-  const run = asRecord2(defaults.run);
+  const run = asRecord3(defaults.run);
   return run ? { shell: run.shell, valid: true, workingDirectory: run["working-directory"] } : { shell: void 0, valid: false, workingDirectory: void 0 };
 }
 function mergeGithubRunDefaults(workflow, job) {
@@ -2792,11 +3530,11 @@ function mergeGithubRunDefaults(workflow, job) {
   };
 }
 function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, runner, executionGroup, events, excludeCommand) {
-  const step = asRecord2(value);
+  const step = asRecord3(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== void 0 && step.run !== void 0) return [];
   const baseAction = invocationFromField(step, "uses", "action", executionGroup);
-  const actionInputs = asRecord2(step.with);
+  const actionInputs = asRecord3(step.with);
   const action = baseAction && actionInputs ? { ...baseAction, inputs: actionInputs } : baseAction;
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
   const atRoot = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory);
@@ -2860,7 +3598,7 @@ function gitlabIntegrationInvocations(document) {
   if (document.include !== void 0) return [];
   if (document.before_script !== void 0) return [];
   if (!validGitlabWorkflowShape(document.workflow)) return [];
-  const workflow = asRecord2(document.workflow);
+  const workflow = asRecord3(document.workflow);
   const hasWorkflowRules = asArray(workflow?.rules).length > 0;
   const workflowAllowsMergeRequests = hasGitlabMergeRequestRule(workflow?.rules);
   if (hasWorkflowRules && !workflowAllowsMergeRequests) return [];
@@ -2871,12 +3609,12 @@ function gitlabIntegrationInvocations(document) {
 }
 function validGitlabWorkflowShape(value) {
   if (value === void 0) return true;
-  const workflow = asRecord2(value);
+  const workflow = asRecord3(value);
   return workflow !== null && (workflow.rules === void 0 || Array.isArray(workflow.rules));
 }
 function gitlabJobInvocations(name, value, workflowAllowsMergeRequests, globalVariables) {
   if (name.startsWith(".") || gitlabReservedKeys.has(name)) return [];
-  const job = asRecord2(value);
+  const job = asRecord3(value);
   if (!job || isDisabledCiNode(job)) return [];
   if (job.rules !== void 0 && !Array.isArray(job.rules)) return [];
   if (job.before_script !== void 0 || job.extends !== void 0 || job.inherit !== void 0 || job.except !== void 0) {
@@ -2897,8 +3635,8 @@ function isSupportedBlockingGitlabWhen(value) {
   return value === void 0 || typeof value === "string" && ["always", "on_success"].includes(value.toLowerCase());
 }
 function gitlabRepositoryAvailable(globalValue, jobValue) {
-  const globalVariables = asRecord2(globalValue);
-  const jobVariables = asRecord2(jobValue);
+  const globalVariables = asRecord3(globalValue);
+  const jobVariables = asRecord3(jobValue);
   const strategy = effectiveCiVariable(jobVariables, globalVariables, "GIT_STRATEGY");
   const checkout = effectiveCiVariable(jobVariables, globalVariables, "GIT_CHECKOUT");
   if (checkout === false || typeof checkout === "string" && checkout.toLowerCase() === "false") {
@@ -2918,7 +3656,7 @@ function effectiveCiVariable(primary, fallback, name) {
 }
 function hasRiskyGitlabDefaults(value) {
   if (value === void 0) return false;
-  const defaults = asRecord2(value);
+  const defaults = asRecord3(value);
   if (!defaults) return true;
   if (Object.hasOwn(defaults, "allow_failure") && defaults.allow_failure !== false) return true;
   return ["before_script", "except", "only", "rules", "script", "when"].some(
@@ -2946,7 +3684,7 @@ function collectAzureInvocations(node, kind, executionGroup) {
 }
 function azureChildInvocations(value, kind, parentGroup) {
   return asArray(value).flatMap((childValue, index) => {
-    const child = asRecord2(childValue);
+    const child = asRecord3(childValue);
     return child ? collectAzureInvocations(child, kind, `${parentGroup}:${kind}-${index}`) : [];
   });
 }
@@ -2988,11 +3726,11 @@ function azureWorkingDirectoryIsRoot(value) {
 function azureStepsInvocations(value, executionGroup) {
   const steps = asArray(value);
   let repositoryAvailable = !steps.some((stepValue) => {
-    const step = asRecord2(stepValue);
+    const step = asRecord3(stepValue);
     return step !== null && Object.hasOwn(step, "checkout");
   });
   return steps.flatMap((stepValue) => {
-    const step = asRecord2(stepValue);
+    const step = asRecord3(stepValue);
     if (!step) return [];
     const condition = azurePullRequestCondition(step.condition);
     if (Object.hasOwn(step, "checkout")) {
@@ -3011,16 +3749,16 @@ function hasNamedTrigger(value, names) {
   if (Array.isArray(value)) {
     return value.some((entry) => typeof entry === "string" && names.includes(entry.toLowerCase()));
   }
-  const record = asRecord2(value);
-  if (!record) return false;
-  if (names.some((name) => Object.hasOwn(record, name))) return true;
-  return Object.hasOwn(record, "refs") && hasNamedTrigger(record.refs, names);
+  const record2 = asRecord3(value);
+  if (!record2) return false;
+  if (names.some((name) => Object.hasOwn(record2, name))) return true;
+  return Object.hasOwn(record2, "refs") && hasNamedTrigger(record2.refs, names);
 }
 function hasUnconditionallyNamedTrigger(value, names) {
   if (typeof value === "string" || Array.isArray(value)) return hasNamedTrigger(value, names);
-  const record = asRecord2(value);
-  if (!record || Object.keys(record).some((key) => key !== "refs")) return false;
-  return hasNamedTrigger(record.refs, names);
+  const record2 = asRecord3(value);
+  if (!record2 || Object.keys(record2).some((key) => key !== "refs")) return false;
+  return hasNamedTrigger(record2.refs, names);
 }
 function githubIntegrationTriggers(value) {
   return new Set(
@@ -3029,11 +3767,11 @@ function githubIntegrationTriggers(value) {
 }
 function githubTriggerAllowsIntegration(value, name) {
   if (typeof value === "string" || Array.isArray(value)) return hasNamedTrigger(value, [name]);
-  const triggers = asRecord2(value);
+  const triggers = asRecord3(value);
   if (!triggers || !Object.hasOwn(triggers, name)) return false;
   const configuration = triggers[name];
   if (configuration === null || configuration === void 0) return true;
-  const trigger = asRecord2(configuration);
+  const trigger = asRecord3(configuration);
   if (!trigger) return false;
   if (["paths", "paths-ignore"].some((key) => Object.hasOwn(trigger, key))) return false;
   if (trigger.types === void 0) return true;
@@ -3053,7 +3791,7 @@ function githubCacheMissGuard(value, priorSteps, options, events) {
   const prior = priorSteps.get(stepId);
   if (!prior?.unconditional || typeof prior.step.uses !== "string") return "unqualified";
   const identity = actionIdentity(prior.step.uses);
-  const inputs = asRecord2(prior.step.with);
+  const inputs = asRecord3(prior.step.with);
   if (!inputs) return "unqualified";
   const qualifies = options.cacheGuards.filter(
     ({ action, hit_output: hitOutput }) => action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase()
@@ -3151,7 +3889,7 @@ function hasGitlabMergeRequestRule(value) {
   return false;
 }
 function gitlabMergeRequestRuleDisposition(value) {
-  const rule = asRecord2(value);
+  const rule = asRecord3(value);
   if (!rule || Object.keys(rule).some((key) => !supportedGitlabRuleKeys.has(key))) {
     return "unsupported";
   }
@@ -3178,10 +3916,10 @@ function hasAzurePullRequestTrigger(value) {
   if (value === false || value === null || value === void 0) return false;
   if (typeof value === "string") return !["none", "false"].includes(value.toLowerCase());
   if (Array.isArray(value)) return value.length > 0;
-  const trigger = asRecord2(value);
+  const trigger = asRecord3(value);
   if (!trigger) return false;
   if (Object.hasOwn(trigger, "paths")) return false;
-  const branches = asRecord2(trigger.branches);
+  const branches = asRecord3(trigger.branches);
   if (!branches) return true;
   const include = stringValues(branches.include).map((branch) => branch.toLowerCase());
   const exclude = stringValues(branches.exclude).map((branch) => branch.toLowerCase());
@@ -3889,7 +4627,7 @@ function stringValues(value) {
   if (typeof value === "string") return [value];
   return asArray(value).filter((entry) => typeof entry === "string");
 }
-function asRecord2(value) {
+function asRecord3(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function asArray(value) {
@@ -4062,6 +4800,15 @@ function result(type, scope, status, summary, references2) {
   return { type, scope, status, summary, references: references2 };
 }
 async function evaluateHarnessConfig(context, check, supplement) {
+  if (check.facet === "permission-rules") {
+    return result(
+      "harness_config",
+      check.scope,
+      "unknown",
+      "Harness permission rules are judged with the authority matrix of the same control",
+      []
+    );
+  }
   const read = async (paths) => paths.length === 0 ? [] : readSearchableFiles(
     context,
     paths.map((path) => fg2.escapePath(path)),
@@ -4123,9 +4870,72 @@ async function evaluateCheck(context, check, controlId, supplement) {
       return evaluateHarnessConfig(context, check, supplement);
     case "max_bytes":
       return evaluateMaxBytes(context, check);
+    case "authority_matrix":
     case "manual":
-      return result("manual", check.scope, "unknown", check.prompt, []);
+      return result(check.type, check.scope, "unknown", check.prompt, []);
   }
+}
+async function readPermissionRuleFiles(context, check) {
+  const files = await Promise.all(
+    check.permission_harnesses.flatMap(
+      (harness) => harness.rule_files.map(
+        async ({ pattern, format }) => (await readSearchableFiles(context, [pattern], void 0, true)).map(({ path, text }) => ({
+          harness,
+          format,
+          path,
+          text
+        }))
+      )
+    )
+  );
+  return files.flat();
+}
+async function evaluateAuthorityControl(context, control, authority, supplement) {
+  if (!authority) {
+    throw new Error(`${control.id} is profile-bound and needs the benchmark's authority actions`);
+  }
+  const permissionChecks = control.evidence.filter(
+    (check) => check.type === "harness_config" && check.facet === "permission-rules"
+  );
+  const ruleFiles = (await Promise.all(
+    permissionChecks.map(async (check) => readPermissionRuleFiles(context, check))
+  )).flat();
+  const actionCommands = {};
+  for (const check of permissionChecks) {
+    for (const [action, commands] of Object.entries(check.action_commands)) {
+      actionCommands[action] = [.../* @__PURE__ */ new Set([...actionCommands[action] ?? [], ...commands])];
+    }
+  }
+  const outcome = evaluateAuthority({
+    ...authority,
+    ruleFiles,
+    actionCommands,
+    sessions: supplement.sessions,
+    now: supplement.now
+  });
+  const evidence = control.evidence.map((check) => {
+    const side = check.type === "authority_matrix" ? outcome.matrix : outcome.harness;
+    return {
+      ...result(check.type, check.scope, side.status, side.summary, side.references),
+      ...side.enforcement ? { enforcement: side.enforcement } : {},
+      ...side.confirmed_by ? { confirmed_by: side.confirmed_by } : {}
+    };
+  });
+  return {
+    id: control.id,
+    dimension: control.dimension,
+    level: control.level,
+    title: control.title,
+    outcome: control.outcome,
+    risk: control.risk,
+    status: outcome.status,
+    confidence: outcome.confidence,
+    evidence,
+    agent_evidence: null,
+    attestation: null,
+    authority: outcome.result,
+    remediation: control.remediation
+  };
 }
 function activeAttestation(control, attestations, now) {
   if (!control.allow_attestation) return null;
@@ -4264,7 +5074,10 @@ function resolveControl(control, evidence, attestation, agentEvidence) {
   if (hasUnknownCheck) return { confidence: "none", status: "unknown" };
   return { confidence: "none", status: checksPassed ? "met" : "not_met" };
 }
-async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date(), sessions = []) {
+async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date(), sessions = [], authority = null) {
+  if (control.evidence.some(({ type }) => type === "authority_matrix")) {
+    return evaluateAuthorityControl(context, control, authority, { sessions, now });
+  }
   const evidence = await Promise.all(
     control.evidence.map(
       async (check) => evaluateCheck(context, check, control.id, { sessions, now })
@@ -4359,10 +5172,17 @@ function repositoryScore(catalog, results, dimensions) {
     percentage: ceiling === 0 ? 0 : Math.round(achieved / ceiling * 100)
   };
 }
-function assessProfiles(benchmark, dimensions, controls) {
+function profileControls(controls, profileId) {
+  return controls.map((control) => {
+    const bound = control.authority?.profiles.find(({ id }) => id === profileId);
+    return bound ? { ...control, status: bound.status, confidence: bound.confidence } : control;
+  });
+}
+function assessProfiles(benchmark, allControls) {
   return benchmark.readiness_profiles.map((profile) => {
+    const controls = profileControls(allControls, profile.id);
     const blockers = benchmark.dimensions.flatMap(({ id }) => {
-      const actual = dimensions.find((dimension) => dimension.id === id)?.score ?? 0;
+      const actual = dimensionScore(controls, id);
       const required = profile.floors[id];
       if (actual >= required) return [];
       return [
@@ -4409,6 +5229,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
   const context = await createRepositoryContext(repo, scope, options.excludedPaths);
   validateAttestations(benchmark, catalog, context, options.attestations ?? null, now);
   await validateAgentEvidence(benchmark, catalog, context, options.agentEvidence ?? null, now);
+  const authority = authorityContext(benchmark, profileId, options);
   const controls = await Promise.all(
     catalog.map(
       async (control) => evaluateControl(
@@ -4417,7 +5238,8 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
         now,
-        harnessSessions(options.agentEvidence ?? null)
+        harnessSessions(options.agentEvidence ?? null),
+        authority
       )
     )
   );
@@ -4428,7 +5250,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         "Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence."
       );
     }
-    const hasActiveSupplementalEvidence = controls.some(
+    const hasActiveSupplementalEvidence = authority?.collected != null || authority?.attested != null || controls.some(
       ({ agent_evidence: agentEvidence, attestation }) => agentEvidence !== null || attestation !== null
     );
     const unresolvedExternalOrOutcome = controls.some(
@@ -4452,7 +5274,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
       controls_total: dimensionControls.length
     };
   });
-  const profiles = assessProfiles(benchmark, dimensions, controls);
+  const profiles = assessProfiles(benchmark, controls);
   const total = dimensions.reduce((sum, { score }) => sum + score, 0);
   const repository = modernEvidence ? repositoryScore(catalog, controls, benchmark.dimensions) : void 0;
   const highestProfile = [...profiles].reverse().find(({ passed }) => passed)?.id ?? null;
@@ -4525,8 +5347,17 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
   if (normalizeRepositoryTarget(attestations.target.repository) !== expectedTarget) {
     throw new Error("Attestation target does not match the assessed repository");
   }
+  if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
+  const profileBound = new Set(
+    catalog.filter(({ evidence }) => evidence.some(({ type }) => type === "authority_matrix")).map(({ id }) => id)
+  );
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
+    if (profileBound.has(controlId)) {
+      throw new Error(
+        `${controlId} is judged per profile from the authority record; attest the authority record instead of a status`
+      );
+    }
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
       throw new Error(`Attestation uses malformed control ID ${controlId}`);
     }
@@ -4543,6 +5374,51 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
 }
 function harnessSessions(evidence) {
   return evidence && "sessions" in evidence ? evidence.sessions : [];
+}
+function collectedAuthority(evidence) {
+  return evidence && "authority" in evidence ? evidence.authority ?? null : null;
+}
+function authorityContext(benchmark, profileId, options) {
+  if (!benchmark.authority_actions) return null;
+  return {
+    actions: benchmark.authority_actions,
+    profiles: benchmark.readiness_profiles,
+    targetProfile: profileId,
+    collected: collectedAuthority(options.agentEvidence ?? null),
+    attested: options.attestations?.authority ?? null
+  };
+}
+function validateAttestedAuthority(benchmark, authority, now) {
+  validateAuthorityRecord(benchmark, "The attested authority record", authority);
+  if (/* @__PURE__ */ new Date(`${authority.reviewed_at}T00:00:00.000Z`) > now) {
+    throw new Error("The attested authority record has a future review date");
+  }
+  if ([authority.owner, authority.evidence].some((value) => /^\s*TODO(?:\b|:)/i.test(value))) {
+    throw new Error("The attested authority record contains unresolved TODO evidence");
+  }
+}
+function validateCollectedAuthority(benchmark, authority, now) {
+  validateAuthorityRecord(benchmark, "The agent-collected authority record", authority);
+  if (new Date(authority.collected_at) > new Date(authority.expires_at)) {
+    throw new Error("The agent-collected authority record expires before it was collected");
+  }
+  if (new Date(authority.collected_at) > now) {
+    throw new Error("The agent-collected authority record has a future collection timestamp");
+  }
+  if (authority.references.some((reference) => reference.startsWith("TODO"))) {
+    throw new Error("The agent-collected authority record contains unresolved TODO evidence");
+  }
+}
+function validateAuthorityRecord(benchmark, label, record2) {
+  const actions = new Set((benchmark.authority_actions ?? []).map(({ id }) => id));
+  if (actions.size === 0) {
+    throw new Error(`ADRB v${benchmark.version} does not define authority actions for ${label}`);
+  }
+  const unknown = Object.keys(record2.actions).find((action) => !actions.has(action));
+  if (unknown) throw new Error(`${label} names unknown authority action ${unknown}`);
+  if (looksLikeCredential(record2.agent_identity)) {
+    throw new Error(`${label} must name the agent identity, never a credential value`);
+  }
 }
 async function validateAgentEvidence(benchmark, catalog, context, evidence, now) {
   if (!evidence) return;
@@ -4566,9 +5442,11 @@ async function validateAgentEvidence(benchmark, catalog, context, evidence, now)
     );
   }
   const controls = new Map(catalog.map((control) => [control.id, control]));
-  if ((Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
+  const authority = collectedAuthority(evidence);
+  if (authority) validateCollectedAuthority(benchmark, authority, now);
+  if ((Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0 || authority !== null) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
     throw new Error(
-      "Agent evidence with claims or sessions must identify the collector name and version"
+      "Agent evidence with claims, sessions or an authority record must identify the collector name and version"
     );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {

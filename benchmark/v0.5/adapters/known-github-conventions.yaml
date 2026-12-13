@@ -25,3 +25,13 @@ extensions:
   - control_id: ADRB-SPC-002
     evidence_index: 0
     files: [.github/ISSUE_TEMPLATE/**]
+  - control_id: ADRB-SEC-008
+    evidence_index: 1
+    action_commands:
+      create-branch: [git push -u origin agent/topic]
+      push-branch: [git push origin agent/topic]
+      open-pull-request: [gh pr create --draft]
+      leave-draft: [gh pr ready 1]
+      request-review: [gh pr edit 1 --add-reviewer maintainer]
+      merge: [gh pr merge 1]
+      bypass-rules: [gh pr merge 1 --admin, git push --force origin main]

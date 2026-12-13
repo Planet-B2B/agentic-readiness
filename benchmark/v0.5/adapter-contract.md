@@ -72,6 +72,33 @@ same event and command ran. A confirmed match scores as `agent-collected`, never
 repository-detected, and counts for session-level outcomes only, never as merge-gate or platform
 enforcement.
 
+### Harness permission rules and the authority matrix in v0.5
+
+The `permission-rules` facet of `harness_config` serves `ADRB-SEC-008` and is judged together with
+that control's `authority_matrix` check; the loader rejects either one anywhere else, and rejects
+`authority_matrix` in v0.1 to v0.4. Two extension kinds feed it:
+
+- `permission_harnesses`: for one harness, the tracked `rule_files` (a glob pattern and a format),
+  with `contract_source` and `contract_reviewed`. Two formats are parsed. `claude-code-settings`
+  reads the `permissions` lists (`deny`, `ask`, `allow`) of a JSON settings file; a command-tool
+  rule matches the command text with `*` as a wildcard, a trailing `:*` reads as a trailing ` *`,
+  and a trailing ` *` that is the only wildcard also matches the bare prefix. `codex-prefix-rules`
+  reads a file made only of `prefix_rule(...)` calls whose keyword arguments are string literals or
+  lists of them (`pattern`, `decision`, `justification`, `match`, `not_match`); list elements in
+  `pattern` are alternatives. Anything else in a rule file, including variables, functions or
+  invalid JSON, fails closed as `unknown`.
+- `action_commands`: for each authority action the benchmark declares, the canonical commands a
+  platform's command-line tool uses to perform it. Hosting-platform tools belong in these adapters,
+  never in the portable control.
+
+For each action, a rule that denies any of its commands blocks it as a needed action, and rules
+that deny every one of its commands, in every harness with tracked rules, deny it as an excluded
+action. `ask` and `allow` rules never deny. Like hooks, a rule is a declared default until an
+unexpired, trusted `sessions` record for the same harness (or with no harness named) lists it among
+its effective rules of the same decision; only then does it decide an action, and the result is
+labelled `harness-enforced`. A harness rule covers the command forms it names, not the platform
+permission behind it, which is why the platform side of the matrix is required.
+
 The portable side of these rules lives in the control: `tool_match_mode: same-workflow` with
 `job_required_tools` and `job_requires_pinned_runtime`, `binding_declarations` for tracked
 control-binding files, and `resolve_computed_exit_codes`. A binding file
@@ -195,6 +222,15 @@ collection and expiry timestamps, whether the committed project settings were tr
 effective hooks as event and command, and optionally the effective permission rules (allow, ask,
 deny) for the harness side of authority controls. A record never carries credential values, prompt
 text or transcript content.
+
+A v0.5 bundle may also carry one `authority` record for `ADRB-SEC-008`: the identity agents act
+under (a name, never a credential; values shaped like tokens are refused), durable references, the
+collection and expiry timestamps, and for each authority action the benchmark declares whether the
+platform `permitted` or `denied` it, or `unknown`. A v0.5 attestation file may carry the same matrix
+as an `authority` record with an owner, evidence, review date and expiry. `ADRB-SEC-008` accepts no
+per-control status claim or attestation, because one matrix is judged separately for every
+readiness profile. When the agent-collected and attested records disagree on an action, that action
+is unresolved.
 
 Agent-collected claims remain visibly distinct from deterministic repository evidence and human
 attestations. A future conformant-adapter class may add signed identity and independent conformance

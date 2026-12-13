@@ -129,6 +129,19 @@ controls:
         scope: platform
         prompt: Show authorization gates, scoped credentials, approval enforcement, audit records, and controlled bypasses for high-impact agent actions.
     remediation: Enforce least-privileged credentials, approval gates, auditability, and restricted exception handling.
+  - id: ADRB-SEC-008
+    level: 3
+    title: Agent authority matches the readiness profile
+    outcome: Every action the assessed profile needs is permitted to the agent identity, and every action it excludes is technically denied, judged per action from current evidence with expiry.
+    risk: Agents stall on an action their profile needs, such as leaving draft, or hold authority their profile excludes, such as merging, bypassing protections, deploying or reading secrets.
+    evidence:
+      - type: authority_matrix
+        scope: platform
+        prompt: Record whether the hosting platform permits or denies each authority action for the identity agents act under, with collection and expiry times. Record identity names and permission scopes only, never credential values.
+      - type: harness_config
+        scope: repository
+        facet: permission-rules
+    remediation: Grant the agent identity exactly the actions its profile needs, deny the excluded ones on the platform, keep harness permission rules from blocking needed actions, and refresh the authority record before it expires.
   - id: ADRB-SEC-004
     level: 4
     title: Agent security outcomes drive improvement

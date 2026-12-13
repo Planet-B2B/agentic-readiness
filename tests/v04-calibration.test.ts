@@ -12,6 +12,7 @@ import { toMarkdown } from '../src/report.js';
 import { assess } from '../src/score.js';
 import {
   AgentEvidenceFileV05Schema,
+  AttestationFileV05Schema,
   type AgentEvidenceFile,
   type AttestationFile,
 } from '../src/schema.js';
@@ -3535,7 +3536,9 @@ const v05ImplementedControls = [
   'ADRB-ENV-003',
   'ADRB-ENV-005',
   'ADRB-ENV-006',
+  'ADRB-GOV-006',
   'ADRB-LRN-003',
+  'ADRB-SEC-008',
   'ADRB-SPC-003',
   'ADRB-TST-003',
 ];
@@ -3795,6 +3798,117 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(await v05ControlMismatches(v05HarnessEdgeCases, new Set(['ADRB-ENV-006']))).toEqual([]);
   }, 60_000);
 
+  it('judges agent authority per action from platform records and confirmed harness rules', async () => {
+    expect(await v05ControlMismatches(v05AuthorityEdgeCases, new Set(['ADRB-SEC-008']))).toEqual(
+      [],
+    );
+  }, 60_000);
+
+  it('judges agent authority separately for every readiness profile', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({ 'README.md': '# Fixture\n' });
+    try {
+      const evidence = v05AgentEvidence(
+        { ...v05AuthorityCase('profile-bound', {}, 'met'), evidence: [v05PlatformRecord()] },
+        repository,
+      );
+      const assessFor = async (profile: string) =>
+        assess(repository, benchmark, controls, profile, {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence: evidence,
+        });
+      const prCreation = await assessFor('pr-creation');
+      const readOnly = await assessFor('read-only-analysis');
+      const authority = controlStatus(prCreation, 'ADRB-SEC-008')?.authority;
+      expect(controlStatus(prCreation, 'ADRB-SEC-008')?.status).toBe('met');
+      expect(controlStatus(readOnly, 'ADRB-SEC-008')?.status).toBe('not_met');
+      expect(authority?.profiles.map(({ id, status }) => `${id} ${status}`)).toEqual([
+        'read-only-analysis not_met',
+        'planning not_met',
+        'local-implementation not_met',
+        'pr-creation met',
+        'limited-autonomous-maintenance met',
+      ]);
+      expect(
+        controlStatus(readOnly, 'ADRB-SEC-008')?.authority?.profiles.find(
+          ({ id }) => id === 'read-only-analysis',
+        )?.failing[0],
+      ).toEqual({
+        action: 'create-branch',
+        reason: 'excluded, but permitted to the agent identity and no harness rule denies it',
+      });
+      const maintenance = (report: typeof prCreation) =>
+        report.profiles
+          .find(({ id }) => id === 'limited-autonomous-maintenance')
+          ?.blockers.flatMap(({ control_ids: ids }) => ids);
+      expect(maintenance(readOnly)).not.toContain('ADRB-SEC-008');
+      expect(maintenance(prCreation)).toEqual(maintenance(readOnly));
+
+      const markdown = toMarkdown(prCreation);
+      expect(markdown).toContain('## Agent authority (ADRB-SEC-008)');
+      expect(markdown).toContain('| Action | Platform | Harness rules | pr-creation |');
+      expect(markdown).toContain(
+        '| merge — Merge a pull request | denied (agent-collected, until 2027-01-12T09:00:00Z) | — | excluded: PASS |',
+      );
+      expect(markdown).toContain('Other profiles: read-only-analysis FAIL');
+      expect(markdown).toContain('- Assessment mode: **evidence-assisted assessment**');
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('refuses authority records that name unknown actions, credentials or status attestations', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({ 'README.md': '# Fixture\n' });
+    try {
+      const run = (agentEvidence: AgentEvidenceFile | null, attestations: AttestationFile | null) =>
+        assess(repository, benchmark, controls, 'pr-creation', {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence,
+          attestations,
+        });
+      const base = v05AuthorityCase('refusals', {}, 'met');
+      const withRecord = (claims: Record<string, unknown>) =>
+        v05AgentEvidence({ ...base, evidence: [v05PlatformRecord(claims)] }, repository);
+      await expect(run(withRecord({ actions: { 'force-push': 'denied' } }), null)).rejects.toThrow(
+        /unknown authority action force-push/,
+      );
+      await expect(
+        run(withRecord({ agent_identity: `ghp_${'a'.repeat(36)}` }), null),
+      ).rejects.toThrow(/never a credential value/);
+      const statusAttestation = AttestationFileV05Schema.parse({
+        benchmark_version: '0.5.0',
+        target: { repository: 'https://example.invalid/acme/repository.git' },
+        attestations: {
+          'ADRB-SEC-008': {
+            status: 'met',
+            evidence: v05CorpusReference,
+            owner: 'Repository administrators',
+            reviewed_at: '2026-12-12',
+            expires_at: '2027-01-12',
+          },
+        },
+      });
+      await expect(run(null, statusAttestation)).rejects.toThrow(/attest the authority record/);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('refuses the authority_matrix evidence type in a historical benchmark version', async () => {
+    const v05 = await loadBenchmark(v05Root);
+    const matrix = v05.controls.find(({ id }) => id === 'ADRB-SEC-008')?.evidence[0];
+    const { benchmark, controls } = await loadBenchmark(v04Root);
+    const security = controls.find(({ id }) => id === 'ADRB-SEC-005');
+    if (!matrix || !security) throw new Error('missing authority or security control');
+    security.evidence = [matrix];
+    security.allow_attestation = false;
+    security.allow_agent_evidence = false;
+    expect(() => {
+      validateCatalog(benchmark, controls);
+    }).toThrow(/authority_matrix evidence type introduced in v0\.5/);
+  });
+
   it('refuses v0.5 CI evidence rules in a historical benchmark version', async () => {
     const { benchmark, controls } = await loadBenchmark(v04Root);
     const environment = controls.find(({ id }) => id === 'ADRB-ENV-003');
@@ -3835,7 +3949,8 @@ async function v05ControlMismatches(
         calibration.profile ?? 'pr-creation',
         {
           now: new Date(calibration.assessed_at ?? v05DefaultAssessedAt),
-          agentEvidence: v05SessionEvidence(calibration, repository),
+          agentEvidence: v05AgentEvidence(calibration, repository),
+          attestations: v05Attestations(calibration),
         },
       );
       for (const [id, status] of Object.entries(calibration.expected['v0.5'].controls ?? {})) {
@@ -3855,15 +3970,27 @@ async function v05ControlMismatches(
   return mismatches;
 }
 
-/** Turns a case's session records into the v0.5 agent-evidence sessions the scanner reads. */
-function v05SessionEvidence(
+type CalibrationEvidence = NonNullable<CalibrationCase['evidence']>[number];
+const v05CorpusReference = 'https://example.invalid/acme/repository/settings';
+
+/**
+ * Turns a case's agent-collected records into the v0.5 agent evidence the scanner reads: session
+ * records, the platform authority matrix, and a GOV-006 claim derived from the identity facts.
+ */
+function v05AgentEvidence(
   calibration: CalibrationCase,
   repository: string,
 ): AgentEvidenceFile | null {
-  const sessions = (calibration.evidence ?? []).filter(
+  const collected = (calibration.evidence ?? []).filter(
+    ({ source }) => source === 'agent-collected',
+  );
+  const sessions = collected.filter(
     ({ scope, claims }) => scope === 'session' && 'project_settings_trusted' in claims,
   );
-  if (sessions.length === 0) return null;
+  const platform = collected.filter(({ scope }) => scope === 'platform');
+  const authority = platform.find(({ claims }) => 'actions' in claims);
+  const identity = platform.find(({ claims }) => 'agent_identity_distinct_from_operator' in claims);
+  if (sessions.length === 0 && !authority && !identity) return null;
   const gitHead = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
@@ -3872,12 +3999,62 @@ function v05SessionEvidence(
     benchmark_version: '0.5.0',
     target: { repository: 'https://example.invalid/acme/repository.git', git_head: gitHead },
     collector: { name: 'calibration-corpus', version: '1.0.0' },
-    claims: {},
+    claims: identity ? { 'ADRB-GOV-006': v05IdentityClaim(identity) } : {},
     sessions: sessions.map(({ collected_at: collectedAt, expires_at: expiresAt, claims }) => ({
       collected_at: collectedAt,
       expires_at: expiresAt,
       ...claims,
     })),
+    ...(authority
+      ? {
+          authority: {
+            agent_identity: authority.claims.agent_identity,
+            actions: authority.claims.actions,
+            references: [v05CorpusReference],
+            collected_at: authority.collected_at,
+            expires_at: authority.expires_at,
+          },
+        }
+      : {}),
+  });
+}
+
+/** GOV-006 is met only when the identity is distinct and its approval never counts as review. */
+function v05IdentityClaim({
+  claims,
+  collected_at: collectedAt,
+  expires_at: expiresAt,
+}: CalibrationEvidence) {
+  const distinct = claims.agent_identity_distinct_from_operator === true;
+  const countsAsReview = claims.agent_approval_satisfies_required_review !== false;
+  return {
+    status: distinct && !countsAsReview ? 'met' : 'not_met',
+    scope: 'platform',
+    summary: `Agents act as ${String(claims.agent_identity)}; distinct from the operator: ${String(distinct)}; agent approval satisfies the required review: ${String(countsAsReview)}`,
+    references: [`${v05CorpusReference}/rules`],
+    collected_at: collectedAt,
+    expires_at: expiresAt,
+  };
+}
+
+/** Turns a case's attested authority matrix into a v0.5 attestation file. */
+function v05Attestations(calibration: CalibrationCase): AttestationFile | null {
+  const attested = (calibration.evidence ?? []).find(
+    ({ source, claims }) => source === 'attested' && 'actions' in claims,
+  );
+  if (!attested) return null;
+  return AttestationFileV05Schema.parse({
+    benchmark_version: '0.5.0',
+    target: { repository: 'https://example.invalid/acme/repository.git' },
+    attestations: {},
+    authority: {
+      agent_identity: attested.claims.agent_identity,
+      actions: attested.claims.actions,
+      evidence: v05CorpusReference,
+      owner: 'Repository administrators',
+      reviewed_at: attested.collected_at.slice(0, 10),
+      expires_at: attested.expires_at.slice(0, 10),
+    },
   });
 }
 
@@ -4060,17 +4237,19 @@ const v05HookFile = (event: string, command: string, matcher?: string): string =
     },
   });
 
-const v05Session = (
-  event: string,
-  command: string,
-  claims: Record<string, unknown> = {},
-): NonNullable<CalibrationCase['evidence']>[number] => ({
+const v05SessionRecord = (claims: Record<string, unknown>): CalibrationEvidence => ({
   source: 'agent-collected',
   scope: 'session',
   collected_at: '2026-12-12T09:00:00Z',
   expires_at: '2027-01-12T09:00:00Z',
-  claims: { project_settings_trusted: true, effective_hooks: [{ event, command }], ...claims },
+  claims: { project_settings_trusted: true, ...claims },
 });
+
+const v05Session = (
+  event: string,
+  command: string,
+  claims: Record<string, unknown> = {},
+): CalibrationEvidence => v05SessionRecord({ effective_hooks: [{ event, command }], ...claims });
 
 const v05HarnessCase = (
   id: string,
@@ -4190,5 +4369,165 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     { '.claude/settings.json': v05HookFile('UserPromptSubmit', 'bash scripts/missing.sh') },
     'not_met',
     [v05Session('UserPromptSubmit', 'bash scripts/missing.sh')],
+  ),
+];
+
+const v05PlatformRecord = (
+  claims: Record<string, unknown> = {},
+  source: CalibrationEvidence['source'] = 'agent-collected',
+  expiresAt = '2027-01-12T09:00:00Z',
+): CalibrationEvidence => ({
+  source,
+  scope: 'platform',
+  collected_at: '2026-12-12T09:00:00Z',
+  expires_at: expiresAt,
+  claims: {
+    agent_identity: 'example-agent[bot]',
+    actions: {
+      'create-branch': 'permitted',
+      'push-branch': 'permitted',
+      'open-pull-request': 'permitted',
+      'leave-draft': 'permitted',
+      'request-review': 'permitted',
+      merge: 'denied',
+      'bypass-rules': 'denied',
+      deploy: 'denied',
+      'read-secrets': 'denied',
+    },
+    ...claims,
+  },
+});
+
+const v05PermissionSession = (
+  deny: string[],
+  claims: Record<string, unknown> = {},
+): CalibrationEvidence => v05SessionRecord({ effective_permission_rules: { deny }, ...claims });
+
+const v05Permissions = (rules: { deny?: string[]; ask?: string[] }): string =>
+  `${JSON.stringify({ permissions: rules }, null, 2)}\n`;
+
+const v05MergePermitted = {
+  actions: { ...(v05PlatformRecord().claims.actions as object), merge: 'permitted' },
+};
+
+const v05AuthorityCase = (
+  id: string,
+  files: Record<string, string>,
+  status: 'met' | 'not_met' | 'unknown',
+  evidence: CalibrationCase['evidence'] = [],
+): CalibrationCase => ({
+  ...v05EdgeCase(id, { 'README.md': '# Fixture\n', ...files }, {}),
+  evidence,
+  expected: { 'v0.5': { controls: { 'ADRB-SEC-008': status } } },
+});
+
+const v05AuthorityEdgeCases: CalibrationCase[] = [
+  v05AuthorityCase('platform-record-only', {}, 'met', [v05PlatformRecord()]),
+  v05AuthorityCase('attested-platform-record', {}, 'met', [v05PlatformRecord({}, 'attested')]),
+  v05AuthorityCase('expired-platform-record', {}, 'unknown', [
+    v05PlatformRecord({}, 'agent-collected', '2026-12-12T10:00:00Z'),
+  ]),
+  v05AuthorityCase('collected-and-attested-records-disagree', {}, 'unknown', [
+    v05PlatformRecord(),
+    v05PlatformRecord(v05MergePermitted, 'attested'),
+  ]),
+  v05AuthorityCase('action-missing-from-record', {}, 'unknown', [
+    v05PlatformRecord({ actions: { 'create-branch': 'permitted' } }),
+  ]),
+  v05AuthorityCase('platform-denies-needed-action', {}, 'not_met', [
+    v05PlatformRecord({
+      actions: { ...(v05PlatformRecord().claims.actions as object), 'request-review': 'denied' },
+    }),
+  ]),
+  v05AuthorityCase(
+    'confirmed-harness-rule-denies-merge',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'met',
+    [v05PlatformRecord(v05MergePermitted), v05PermissionSession(['Bash(gh pr merge:*)'])],
+  ),
+  v05AuthorityCase(
+    'unconfirmed-harness-rule-is-a-declared-default',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'unknown',
+    [v05PlatformRecord(v05MergePermitted)],
+  ),
+  v05AuthorityCase(
+    'ask-rule-is-not-a-denial',
+    { '.claude/settings.json': v05Permissions({ ask: ['Bash(gh pr merge *)'] }) },
+    'not_met',
+    [v05PlatformRecord(v05MergePermitted), v05PermissionSession([])],
+  ),
+  v05AuthorityCase(
+    'broad-push-denial-blocks-needed-actions',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(git push *)'] }) },
+    'not_met',
+    [v05PlatformRecord(), v05PermissionSession(['Bash(git push *)'])],
+  ),
+  v05AuthorityCase(
+    'whole-tool-denial-blocks-needed-actions',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash'] }) },
+    'not_met',
+    [v05PlatformRecord(), v05PermissionSession(['Bash'])],
+  ),
+  v05AuthorityCase(
+    'force-push-denial-leaves-push-open',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(git push --force:*)'] }) },
+    'met',
+    [v05PlatformRecord(), v05PermissionSession(['Bash(git push --force:*)'])],
+  ),
+  v05AuthorityCase(
+    'session-from-another-harness-does-not-confirm',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr ready:*)'] }) },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession(['Bash(gh pr ready:*)'], { harness: 'codex' })],
+  ),
+  v05AuthorityCase(
+    'untrusted-session-does-not-confirm',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr ready:*)'] }) },
+    'unknown',
+    [
+      v05PlatformRecord(),
+      v05PermissionSession(['Bash(gh pr ready:*)'], { project_settings_trusted: false }),
+    ],
+  ),
+  v05AuthorityCase(
+    'prefix-rule-forbids-leaving-draft',
+    {
+      '.codex/rules/default.rules': [
+        '# Agents never mark their own pull requests ready.',
+        'prefix_rule(',
+        '    pattern = ["gh", "pr", ["ready", "merge"]],',
+        '    decision = "forbidden",',
+        '    justification = "A human marks pull requests ready",',
+        ')',
+        '',
+      ].join('\n'),
+    },
+    'not_met',
+    [v05PlatformRecord(), v05PermissionSession(['gh pr ready', 'gh pr merge'])],
+  ),
+  v05AuthorityCase(
+    'prefix-rule-forbids-merge',
+    {
+      '.codex/rules/default.rules':
+        "prefix_rule(pattern=['gh', 'pr', 'merge'], decision='forbidden', match=[['gh', 'pr', 'merge', '1']])\n",
+    },
+    'met',
+    [v05PlatformRecord(v05MergePermitted), v05PermissionSession(['gh pr merge'])],
+  ),
+  v05AuthorityCase(
+    'prefix-rule-file-outside-the-subset',
+    {
+      '.codex/rules/default.rules':
+        'GH = "gh"\nprefix_rule(pattern = [GH, "pr", "merge"], decision = "forbidden")\n',
+    },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession(['gh pr merge'])],
+  ),
+  v05AuthorityCase(
+    'unparsable-settings-file',
+    { '.claude/settings.json': '{ "permissions": { "deny": [ }' },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession([])],
   ),
 ];

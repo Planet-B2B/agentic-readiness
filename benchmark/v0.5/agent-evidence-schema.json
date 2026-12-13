@@ -106,6 +106,33 @@
           }
         }
       }
+    },
+    "authority": {
+      "description": "The per-action authority of the identity agents act under, judged separately for every readiness profile. Names and permission scopes only, never credential values.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_identity", "actions", "references", "collected_at", "expires_at"],
+      "properties": {
+        "agent_identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@/\\[\\] -]*$"
+        },
+        "actions": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^[a-z]+(?:-[a-z]+)*$" },
+          "additionalProperties": { "enum": ["permitted", "denied", "unknown"] }
+        },
+        "references": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "collected_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
     }
   }
 }

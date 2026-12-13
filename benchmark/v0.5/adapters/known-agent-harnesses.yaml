@@ -316,3 +316,20 @@ extensions:
           - executables: [codex]
             arguments: [exec]
           - actions: [openai/codex-action]
+  - control_id: ADRB-SEC-008
+    evidence_index: 1
+    permission_harnesses:
+      - id: claude-code
+        name: Claude Code
+        contract_source: https://code.claude.com/docs/en/permissions
+        contract_reviewed: '2026-12-13'
+        rule_files:
+          - pattern: .claude/settings.json
+            format: claude-code-settings
+      - id: codex
+        name: Codex
+        contract_source: https://developers.openai.com/codex/rules
+        contract_reviewed: '2026-12-13'
+        rule_files:
+          - pattern: .codex/rules/*.rules
+            format: codex-prefix-rules

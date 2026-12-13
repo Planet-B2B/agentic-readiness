@@ -30,6 +30,30 @@
           "expires_at": { "type": "string", "format": "date" }
         }
       }
+    },
+    "authority": {
+      "description": "An attested per-action authority matrix for the identity agents act under, judged separately for every readiness profile. Names and permission scopes only, never credential values.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_identity", "actions", "evidence", "owner", "reviewed_at", "expires_at"],
+      "properties": {
+        "agent_identity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@/\\[\\] -]*$"
+        },
+        "actions": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^[a-z]+(?:-[a-z]+)*$" },
+          "additionalProperties": { "enum": ["permitted", "denied", "unknown"] }
+        },
+        "evidence": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "reviewed_at": { "type": "string", "format": "date" },
+        "expires_at": { "type": "string", "format": "date" }
+      }
     }
   }
 }
