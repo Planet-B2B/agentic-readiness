@@ -3620,15 +3620,6 @@ function countLines(contents) {
 
 // src/cli.ts
 var program = new Command();
-async function assertFileAbsent(candidate) {
-  try {
-    await readFile4(candidate, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return;
-    throw error;
-  }
-  throw new Error(`${candidate} already exists; use --force to replace it`);
-}
 program.name("agentic-scorecard").description("Evidence-backed readiness assessment for agentic software development harnesses").version("0.4.1");
 program.command("validate").description("Validate the bundled benchmark catalog").action(async () => {
   const { benchmark, controls } = await loadBenchmark();
@@ -3713,9 +3704,14 @@ program.command("init-evidence").argument("[repository]", "repository to prepare
       throw new Error("Agent evidence bundle and request paths must be different");
     }
     if (!options.force) {
-      const checks = await Promise.allSettled([path, requestPath].map(assertFileAbsent));
-      const failure = checks.find((check) => check.status === "rejected");
-      if (failure) throw failure.reason;
+      for (const candidate of [path, requestPath]) {
+        try {
+          await readFile4(candidate, "utf8");
+          throw new Error(`${candidate} already exists; use --force to replace it`);
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+        }
+      }
     }
     const { benchmark, controls } = await loadBenchmark();
     const context = await createRepositoryContext(repo, "tracked").catch((error) => {
