@@ -4424,7 +4424,7 @@ const v05EdgeCase = (
 ): CalibrationCase => ({
   id,
   title: `Edge case ${id}`,
-  source: 'AR-7 edge cases',
+  source: 'RFC 004 edge cases',
   files,
   expected: { 'v0.5': { controls } },
   note: 'Inline edge case for the v0.5 CI evidence rules.',
