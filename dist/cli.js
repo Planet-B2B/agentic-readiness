@@ -9413,12 +9413,16 @@ async function undocumentedEnvironments(context, { environments: environments2 }
   const unknown = unread.filter(({ path }) => /\.(?:adoc|mdx?|rst|txt)$/iu.test(path)).map((file) => `${unreadNote(file)}, so it may declare more environments`);
   return [...missing, ...unknown];
 }
+var excludedBefore = [
+  /\b(?:no|without)\s+(?:(?:an?|any)\s+)?$/i,
+  /\bnot\s+(?:(?:from|in|inside|on)\s+)?(?:(?:an?|any|the)\s+)?$/i,
+  /\b(?:cannot|never|not)\s+(?:execute|operate|run|start|use|work)s?\s+(?:[\w'-]+\s+){0,3}$/i
+];
+var excludedAfter = /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
 function namesEnvironment(text, term) {
-  return termOccurrences(text, term).some(({ prefix, suffix }) => {
-    const before = (prefix.split("|").at(-1) ?? "").replaceAll(/\bwithout\b[^,]*,/gi, "");
-    const ruledOut = /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
-    return !hasNegativePrefix(before) && !ruledOut.test(suffix) && !hasPlaceholderQualifier(prefix, suffix);
-  });
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) => !excludedBefore.some((pattern) => pattern.test(prefix)) && !excludedAfter.test(suffix) && !hasPlaceholderQualifier(prefix, suffix)
+  );
 }
 function passageLines(text, {
   groups,

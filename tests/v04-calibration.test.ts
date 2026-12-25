@@ -3896,6 +3896,9 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
       'The CI runner runs the required gates without network access.': 'unknown',
       'Without network access, the hosted sandbox runs the same checks.': 'unknown',
       'Agents also run on CI runners.': 'unknown',
+      'No credential is stored on the CI runner.': 'unknown',
+      'Agents that cannot use the checkout run in a cloud sandbox.': 'unknown',
+      'There is no dev container.': 'met',
       'Agents never run in a dev container.': 'met',
       'The dev container is not supported for agents.': 'met',
     };

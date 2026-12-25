@@ -3311,22 +3311,26 @@ async function undocumentedEnvironments(
   return [...missing, ...unknown];
 }
 
+/** Wording in front of an environment, and behind it, that says agents do not run there. */
+const excludedBefore = [
+  /\b(?:no|without)\s+(?:(?:an?|any)\s+)?$/i,
+  /\bnot\s+(?:(?:from|in|inside|on)\s+)?(?:(?:an?|any|the)\s+)?$/i,
+  /\b(?:cannot|never|not)\s+(?:execute|operate|run|start|use|work)s?\s+(?:[\w'-]+\s+){0,3}$/i,
+];
+const excludedAfter =
+  /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
+
 /**
- * Whether a line names an environment that agents do run in. "Without network access, the CI runner"
- * and "the CI runner never deploys" restrict one; "never in a CI runner" and "the CI runner is not
- * supported" rule it out.
+ * Whether a line names an environment without saying that agents do not run there. Any other
+ * negation counts as a limit: "no credential is stored on the CI runner" still names it.
  */
 function namesEnvironment(text: string, term: string): boolean {
-  return termOccurrences(text, term).some(({ prefix, suffix }) => {
-    const before = (prefix.split('|').at(-1) ?? '').replaceAll(/\bwithout\b[^,]*,/gi, '');
-    const ruledOut =
-      /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
-    return (
-      !hasNegativePrefix(before) &&
-      !ruledOut.test(suffix) &&
-      !hasPlaceholderQualifier(prefix, suffix)
-    );
-  });
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) =>
+      !excludedBefore.some((pattern) => pattern.test(prefix)) &&
+      !excludedAfter.test(suffix) &&
+      !hasPlaceholderQualifier(prefix, suffix),
+  );
 }
 
 /** The lines of every passage that is short enough and matches enough groups. */
