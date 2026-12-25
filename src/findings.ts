@@ -111,9 +111,8 @@ async function observeDraftSkips(
     read.matching(rule.declarations),
     read.matching(rule.ci_files),
   ]);
-  const declared = parseMergeRulesContracts(declarations.files).contracts.flatMap(
-    ({ requiredChecks }) => requiredChecks,
-  );
+  const { contracts, problems } = parseMergeRulesContracts(declarations.files);
+  const declared = contracts.flatMap(({ requiredChecks }) => requiredChecks);
   const recorded = mergeRules.flatMap(({ required_checks: checks }) => checks);
   const required = [...new Set([...declared, ...recorded])];
   const report = draftSkippedChecks(workflows.files, required);
@@ -128,6 +127,7 @@ async function observeDraftSkips(
     references: report.references,
     problems: [
       ...report.problems,
+      ...problems,
       ...undecided,
       ...[...declarations.unread, ...workflows.unread].map(unreadNote),
     ],

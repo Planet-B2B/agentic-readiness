@@ -41,6 +41,12 @@ type Relation = 'runs' | 'maybe' | 'excluded';
 type Status = 'success' | 'failure';
 type Variables = Map<string, string | null>;
 
+interface PathStatus {
+  /** The status so far of the `&&` or `||` list the decision is in, or null after that list. */
+  list: Status | null;
+  last: Status;
+}
+
 /** The ways this step can end once its budget is reached, for every decision it names. */
 export function gateResults(step: GateStep): GateResult[] {
   const commands = inlinedCommands(step.script);
@@ -161,31 +167,35 @@ class Walk {
     const piped = decision.after === '|' || decision.after === '&';
     // A failing test or pipeline part may or may not stop the script, so both ways stay open.
     if (status === 'failure' && (piped || decision.condition)) return ['success', 'failure'];
-    let listStatus: Status | null = decision.negated ? opposite(status) : status;
-    let last: Status = listStatus;
-    for (let position = this.decision; position < this.commands.length; position += 1) {
-      const command = this.commandAt(position);
-      if (position > this.decision) {
-        const inList = command.before === '&&' || command.before === '||';
-        if (!inList) listStatus = null;
-        const relation = this.relationAfter(position, listStatus);
-        if (relation === 'excluded') continue;
-        const exit = exitStatus(command, this.variables);
-        if (exit) {
-          if (relation === 'runs') return exit;
-          exit.forEach((possible) => this.possibleExits.add(possible));
-          continue;
-        }
-        this.apply(position, relation);
-        if (relation === 'runs' && listStatus !== null) listStatus = 'success';
-        if (relation === 'runs') last = 'success';
-      }
-      const failed = position === this.decision && last === 'failure';
-      if (failed && command.after === ';' && failFastAt(this.commands, position, this.failFast)) {
-        return ['failure'];
-      }
+    const initial = decision.negated ? opposite(status) : status;
+    const stops = decision.after === ';' && failFastAt(this.commands, this.decision, this.failFast);
+    if (initial === 'failure' && stops) return ['failure'];
+    const path: PathStatus = { list: initial, last: initial };
+    for (let position = this.decision + 1; position < this.commands.length; position += 1) {
+      const ended = this.follow(position, path);
+      if (ended) return ended;
     }
-    return [last];
+    return [path.last];
+  }
+
+  /** Takes one command after the decision, and returns the script's status if it ends there. */
+  private follow(position: number, path: PathStatus): Status[] | null {
+    const command = this.commandAt(position);
+    if (command.before !== '&&' && command.before !== '||') path.list = null;
+    const relation = this.relationAfter(position, path.list);
+    if (relation === 'excluded') return null;
+    const exit = exitStatus(command, this.variables);
+    if (exit) {
+      if (relation === 'runs') return exit;
+      exit.forEach((possible) => this.possibleExits.add(possible));
+      return null;
+    }
+    this.apply(position, relation);
+    if (relation === 'runs') {
+      path.last = 'success';
+      if (path.list !== null) path.list = 'success';
+    }
+    return null;
   }
 
   private relationAfter(position: number, listStatus: Status | null): Relation {
@@ -328,7 +338,7 @@ function printedLines({ words, hereDocuments }: ShellCommand): string[] | null {
   if (placeholders.some((placeholder) => placeholder !== '%s')) return null;
   if (placeholders.length !== values.length) return null;
   let next = 0;
-  const text = format.replaceAll(/%s/gu, () => {
+  const text = format.replaceAll('%s', () => {
     const value = values[next] ?? '';
     next += 1;
     return value;

@@ -22,6 +22,8 @@ export interface MergeRulesContract {
 
 export interface MergeRulesInput {
   contractFiles: HarnessFile[];
+  /** Notes about contracts too large to read. */
+  unread?: string[];
   records: MergeRulesRecord[];
   now: Date;
 }
@@ -89,6 +91,7 @@ function sortedUnique(values: string[]): string[] {
 
 export function evaluateMergeRules(input: MergeRulesInput): MergeRulesOutcome {
   const { contracts, problems } = parseMergeRulesContracts(input.contractFiles);
+  const unread = input.unread ?? [];
   const references = [...contracts.map(({ path }) => path)];
   if (input.records.length === 0) {
     const declared =
@@ -99,8 +102,19 @@ export function evaluateMergeRules(input: MergeRulesInput): MergeRulesOutcome {
       status: 'unknown',
       summary: withNotes(
         `${declared}, and no active platform record of the live rules was supplied`,
-        problems,
+        [...problems, ...unread],
       ),
+      references,
+    };
+  }
+  const failures = [
+    ...problems,
+    ...contracts.flatMap((contract) => contractFailures(contract, input)),
+  ];
+  if (unread.length > 0 && failures.length === 0) {
+    return {
+      status: 'unknown',
+      summary: withNotes('Not every merge-rules contract could be compared', unread),
       references,
     };
   }
@@ -114,10 +128,6 @@ export function evaluateMergeRules(input: MergeRulesInput): MergeRulesOutcome {
       references,
     };
   }
-  const failures = [
-    ...problems,
-    ...contracts.flatMap((contract) => contractFailures(contract, input)),
-  ];
   return {
     status: failures.length === 0 ? 'met' : 'not_met',
     summary:

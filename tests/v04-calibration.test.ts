@@ -3837,6 +3837,48 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(await v05Mismatches(v05HarnessEdgeCases)).toEqual([]);
   }, 60_000);
 
+  it('counts a preflight claim only beside session records and never against a judged hook', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const preflight = async (files: Record<string, string>, contents: Record<string, unknown>) => {
+      const repository = await gitFixture({ 'scripts/start.sh': v05Preflight, ...files });
+      try {
+        const report = await assess(repository, benchmark, controls, 'pr-creation', {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence: v05EvidenceBundle(repository, contents),
+        });
+        return controlStatus(report, 'ADRB-ENV-006');
+      } finally {
+        await rm(repository, { recursive: true, force: true });
+      }
+    };
+    const collection = { collected_at: '2026-12-13T08:00:00Z', expires_at: '2027-01-13T08:00:00Z' };
+    const claims = {
+      'ADRB-ENV-006': {
+        status: 'met',
+        scope: 'repository',
+        summary: 'The entry command of our harness runs the preflight and stops when it fails',
+        references: ['repo:scripts/start.sh'],
+        ...collection,
+      },
+    };
+    const session = {
+      ...collection,
+      project_settings_trusted: true,
+      effective_hooks: [{ event: 'start', command: 'scripts/start.sh' }],
+    };
+    const alone = await preflight({}, { claims });
+    expect(alone?.status).toBe('not_met');
+    expect(alone?.evidence[0]?.summary).toContain('claim does not count without session records');
+    expect((await preflight({}, { claims, sessions: [session] }))?.status).toBe('met');
+    const untrusted = { ...session, project_settings_trusted: false };
+    expect((await preflight({}, { claims, sessions: [session, untrusted] }))?.status).toBe(
+      'not_met',
+    );
+    const wired = { '.claude/settings.json': v05HookFile('UserPromptSubmit', 'scripts/start.sh') };
+    expect((await preflight(wired, { claims }))?.status).toBe('unknown');
+    expect((await preflight(wired, { claims, sessions: [session] }))?.status).toBe('not_met');
+  }, 60_000);
+
   it('judges CI agent run caps, the decision at a cap and round gates on loop triggers', async () => {
     const { controls } = await loadBenchmark(v05Root);
     const check = controls.find(({ id }) => id === 'ADRB-RES-005')?.evidence[0];
@@ -4128,13 +4170,18 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
         }),
       });
       const control = controlStatus(report, 'ADRB-GOV-003');
+      expect(control?.evidence[0]?.references).toEqual([
+        '.agentic/merge-rules.yaml',
+        ...(collectedRules.length > 0 ? provenance.references : []),
+        ...(attestedRules.length > 0 ? [attested.evidence] : []),
+      ]);
       return [control?.status, control?.confidence, control?.evidence[0]?.confirmed_by];
     };
     const collected = { ...rules, ...provenance };
     const attested = {
       ...rules,
       owner: 'Platform team',
-      evidence: v05CorpusReference,
+      evidence: 'https://example.invalid/acme/repository/settings/rules',
       reviewed_at: '2026-12-13',
       expires_at: '2027-01-13',
     };
@@ -4571,6 +4618,13 @@ const v05EdgeCase = (
 });
 
 const v05EdgeCases: CalibrationCase[] = [
+  ...(['mcp.json', '.ai/agentic.config.yaml'] as const).map((path) =>
+    v05EdgeCase(
+      `unowned-${path}`,
+      { 'AGENTS.md': '# Guide\n', CODEOWNERS: '/AGENTS.md @acme/platform\n', [path]: '{}\n' },
+      { 'ADRB-GOV-005': 'not_met' },
+    ),
+  ),
   v05EdgeCase(
     'restore-action-keyed-on-runtime-file',
     {
@@ -4898,6 +4952,24 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     'payload=\'{"decision":"block","reason":"node is not installed"}\'',
     'command -v node >/dev/null || echo "$payload"',
   ]),
+  ...(
+    [
+      ['stderr-redirect-without-any-output', 'not_met', 'true >&2'],
+      ['stderr-redirect-with-an-empty-message', 'not_met', 'echo "" >&2'],
+      ['stderr-from-a-command-that-may-print-nothing', 'unknown', 'node --version >&2'],
+      ['stderr-from-a-here-document', 'met', "cat >&2 <<'EOF'\nnode is not installed\nEOF"],
+    ] as const
+  ).map(([id, status, reason]) =>
+    v05HarnessCase(
+      id,
+      {
+        '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+        'scripts/agent-preflight.sh': `#!/usr/bin/env bash\n${reason}\nexit 2\n`,
+      },
+      status,
+      [v05Session('UserPromptSubmit', v05PreflightCommand)],
+    ),
+  ),
   v05PreflightScriptCase('preflight-with-unreadable-syntax', 'unknown', [
     'echo "preflight',
     'exit 2',
@@ -4929,6 +5001,44 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       `- run: ${v05AgentRun}`,
     ]),
     'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-preflight-in-a-group-that-hides-its-failure',
+    v05CiPreflight([`- run: '{ ${v05PreflightCommand}; } || true'`, `- run: ${v05AgentRun}`]),
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05PreflightScriptCase('exit-with-a-computed-status', 'unknown', [
+    'command -v node > /dev/null',
+    'status=$?',
+    'echo "node: $status" >&2',
+    'exit "$status"',
+  ]),
+  v05HarnessCase(
+    'ci-preflight-under-a-conditional-fail-fast',
+    v05CiPreflight([
+      '- shell: bash {0}',
+      '  run: |',
+      '    if [ "$STRICT" = yes ]; then set -e; fi',
+      `    ${v05PreflightCommand}`,
+      '    echo "preflight finished"',
+      `- run: ${v05AgentRun}`,
+    ]),
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-preflight-under-its-own-fail-fast',
+    v05CiPreflight([
+      '- shell: bash {0}',
+      '  run: |',
+      '    set -euo pipefail',
+      `    ${v05PreflightCommand}`,
+      '    echo "preflight finished"',
+      `- run: ${v05AgentRun}`,
+    ]),
+    'met',
     [v05Session('UserPromptSubmit', v05PreflightCommand)],
   ),
   v05HarnessCase(
@@ -5283,7 +5393,94 @@ const v05RoundGateCase = (
     },
   );
 
+/** A dispatched run of these agent step lines, then a step that names the decision under `if`. */
+const v05DecisionCase = (
+  id: string,
+  status: RunCapEdgeCase['status'],
+  condition: string,
+  options: { agent?: string[]; summary?: string } = {},
+): RunCapEdgeCase =>
+  v05RunCap(
+    id,
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(options.agent ?? v05Claude(' --max-turns 20'), {
+        after: [
+          '      - name: Hand off',
+          `        if: ${condition}`,
+          '        run: gh pr edit "$PR" --add-label needs-human',
+        ],
+      }),
+    ),
+    status,
+    options.summary ??
+      (status === 'not_met' ? 'no later step that runs when the agent' : undefined),
+  );
+
+const v05AgentAllowedToFail = [
+  ...v05Claude(' --max-turns 20'),
+  '        id: agent',
+  '        continue-on-error: true',
+];
+const v05PipedAgent = [
+  '      - name: Agent',
+  '        run: claude -p "Fix the build" --max-turns 20 | tee agent.log',
+];
+
 const v05RunCapEdgeCases: RunCapEdgeCase[] = [
+  v05DecisionCase('decision-unless-the-run-fails', 'not_met', '${{ !failure() }}'),
+  v05DecisionCase('decision-under-a-false-condition', 'not_met', '${{ failure() && false }}'),
+  v05DecisionCase('decision-only-on-cancellation', 'not_met', 'cancelled()'),
+  v05DecisionCase('decision-under-an-unknown-condition', 'unknown', 'failure() && inputs.label', {
+    summary: 'cannot tell whether step "Hand off" then runs',
+  }),
+  v05DecisionCase('decision-hidden-by-continue-on-error', 'not_met', 'failure()', {
+    agent: v05AgentAllowedToFail,
+  }),
+  v05DecisionCase(
+    'decision-on-the-outcome-of-an-allowed-failure',
+    'met',
+    "steps.agent.outcome == 'failure'",
+    { agent: v05AgentAllowedToFail },
+  ),
+  v05DecisionCase('decision-after-a-pipe-that-hides-the-failure', 'unknown', 'failure()', {
+    agent: v05PipedAgent,
+    summary: 'cannot tell whether step "Hand off" then runs',
+  }),
+  v05DecisionCase('decision-that-always-runs-after-a-pipe', 'met', 'always()', {
+    agent: v05PipedAgent,
+  }),
+  v05DecisionCase('decision-after-a-group-that-hides-the-failure', 'unknown', 'failure()', {
+    agent: [
+      '      - name: Agent',
+      '        run: "{ claude -p Review --max-turns 20; echo done; } || true"',
+    ],
+  }),
+  v05DecisionCase('timeout-around-a-command-that-only-uses-the-output', 'not_met', 'always()', {
+    agent: [
+      '      - name: Agent',
+      `        run: timeout 10m echo "$(codex exec 'Fix the failing build')"`,
+    ],
+    summary: 'starts Codex with no turn, time or spend cap',
+  }),
+  v05DecisionCase('decision-after-a-substitution-that-hides-the-failure', 'unknown', 'failure()', {
+    agent: [
+      '      - name: Agent',
+      '        run: echo "$(claude -p Review --max-turns 20)" > review.md',
+    ],
+    summary: 'cannot tell whether step "Hand off" then runs',
+  }),
+  v05DecisionCase('decision-after-a-substitution-that-keeps-the-failure', 'met', 'failure()', {
+    agent: ['      - name: Agent', '        run: review=$(claude -p Review --max-turns 20)'],
+  }),
+  v05DecisionCase('agent-words-given-to-another-command', 'unknown', 'failure()', {
+    agent: ['      - run: grep -rn claude -p --max-turns 10 docs'],
+    summary: 'in a script it cannot read',
+  }),
+  v05DecisionCase('agent-words-that-are-only-printed', 'not_met', 'failure()', {
+    agent: ['      - run: echo claude -p example --max-turns 10'],
+    summary: 'No tracked CI workflow starts an agent harness',
+  }),
   v05RunCap(
     'dispatch-capped-by-job-timeout',
     v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Codex, { timeout: '30' })),
@@ -5595,6 +5792,11 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
       '# Hand off to a human at the budget.',
       'echo "over_budget=false" >> "$GITHUB_OUTPUT"',
     ],
+    summary: 'without first reading a round count',
+  }),
+  v05RoundGateCase('gate-that-only-prints-the-words', 'not_met', {
+    condition: '',
+    script: ['echo "rounds needs-human exit 1"'],
     summary: 'without first reading a round count',
   }),
   v05RoundGateCase('gate-output-the-scanner-cannot-read', 'unknown', {

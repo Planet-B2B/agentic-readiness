@@ -1,12 +1,12 @@
 import { parse } from 'yaml';
 import { evaluateCondition, type ConditionResult, type ConditionState } from './conditions.js';
-import { githubStepRun } from './githubrun.js';
+import { failureEndsStep, githubStepRun } from './githubrun.js';
 import type { HarnessFile, HarnessProviderFiles } from './harness.js';
 import { lineLaunches, optionWords, stepLaunches, type AgentLaunch } from './launches.js';
 import { asRecord, withNotes } from './records.js';
 import { gateResults, gateState, unreadGate, type GateResult } from './roundgate.js';
 import type { CheckStatus, RunCapHarness } from './schema.js';
-import { liveCommands, parseShell, quotedWords } from './shell.js';
+import { inlinedCommands, liveCommands, parseShell, quotedWords } from './shell.js';
 
 /**
  * Read-only structural analysis for the `run-caps` facet of `harness_config`. It parses tracked CI
@@ -46,7 +46,6 @@ const loopEvents = new Set([
   'workflow_run',
 ]);
 
-const conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
 const durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
 const scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
 const scriptExtensions = ['.sh', '.bash', '.mjs', '.cjs', '.js', '.mts', '.ts', '.py'];
@@ -227,12 +226,7 @@ function judgeLaunch(
   } else if (caps.found.length === 0 && !caps.expression) {
     findings.gaps.push(`${where} starts ${launch.harness.name} with no turn, time or spend cap`);
   }
-  const decision = decisionAtCap(context, launch.stepIndex, input.decisionTerms);
-  if (!decision) {
-    findings.gaps.push(
-      `${where} has no later step that runs when the agent fails or is cancelled and names a decision`,
-    );
-  }
+  const decision = judgeDecision(context, launch, caps, input, findings);
   const gate = context.loop.length > 0 ? judgeRoundGate(context, launch, input, findings) : null;
   if (caps.found.length > 0 && decision && (context.loop.length === 0 || gate)) {
     const rounds = gate ? `, rounds gated by ${gate}` : '';
@@ -240,6 +234,31 @@ function judgeLaunch(
       `${where} caps ${launch.harness.name} by ${caps.found.join(' and ')}${rounds}, and ${decision} names the decision at the cap`,
     );
   }
+}
+
+/** Records the step that names the decision at a launch's cap, or what is wrong when none does. */
+function judgeDecision(
+  context: JobContext,
+  launch: Launch,
+  caps: Caps,
+  input: RunCapInput,
+  findings: Findings,
+): string | null {
+  const where = `${context.workflow.path} job ${context.jobId}, ${launch.label}`;
+  const steps = decisionSteps(context, launch, caps, input.decisionTerms);
+  const found = steps.find(({ atCap }) => atCap === 'runs');
+  if (found) return found.label;
+  const unclear = steps.find(({ atCap }) => atCap === 'unknown');
+  if (unclear) {
+    findings.problems.push(
+      `${where} may end at its cap without a decision, because this check cannot tell whether ${unclear.label} then runs`,
+    );
+    return null;
+  }
+  findings.gaps.push(
+    `${where} has no later step that runs when the agent fails or is cancelled and names a decision`,
+  );
+  return null;
 }
 
 /** Records a loop-triggered launch's round gate, or what is wrong when none stops it. */
@@ -274,10 +293,15 @@ function judgeRoundGate(
   return found.label;
 }
 
-function runCaps(
-  job: Record<string, unknown>,
-  launch: Launch,
-): { found: string[]; expression: boolean } {
+interface Caps {
+  found: string[];
+  /** A timeout comes from an expression this check does not evaluate. */
+  expression: boolean;
+  /** The step's own timeout or the launch command stops the run, and not only a job timeout. */
+  endsStep: boolean;
+}
+
+function runCaps(job: Record<string, unknown>, launch: Launch): Caps {
   const found: string[] = [];
   let expression = false;
   for (const [owner, value] of [
@@ -288,7 +312,8 @@ function runCaps(
     if (typeof value === 'string' && value.includes('${{')) expression = true;
   }
   if (launch.readable) found.push(...launchCaps(launch));
-  return { found, expression };
+  const endsStep = found.some((cap) => !cap.startsWith('job '));
+  return { found, expression, endsStep };
 }
 
 /** Caps the launch itself carries: a `timeout` wrapper or a harness cap argument. */
@@ -313,7 +338,7 @@ function actionCaps(harness: RunCapHarness, step: Record<string, unknown>): stri
   return names.flatMap((name) => {
     const value = inputs.get(name.toLowerCase());
     if (typeof value !== 'string') return [];
-    const uncommented = value.replaceAll(/^\s*#.*$/gmu, '');
+    const uncommented = value.replaceAll(/^[\t ]*#.*$/gmu, '');
     return argumentCaps(optionWords(quotedWords(uncommented) ?? [], 0), harness.cap_arguments);
   });
 }
@@ -330,27 +355,102 @@ function argumentCaps(words: string[], capArguments: string[]): string[] {
   });
 }
 
-/** A later step, or a job that needs this one, that runs on failure or cancellation and names a decision. */
-function decisionAtCap(context: JobContext, launchIndex: number, terms: string[]): string | null {
-  const step = context.steps
-    .slice(launchIndex + 1)
-    .find((candidate) => runsOnFailure(candidate.if) && mentions(liveText(candidate), terms));
-  if (step) return stepLabel(step, context.steps.indexOf(step));
-  for (const [jobId, job] of context.workflow.jobs) {
-    if (!jobNeeds(job).includes(context.jobId) || !runsOnFailure(job.if)) continue;
-    if (jobSteps(job).some((candidate) => mentions(liveText(candidate), terms))) {
-      return `job ${jobId}`;
-    }
-  }
-  return null;
+interface DecisionStep {
+  label: string;
+  /** Whether it runs once the cap has ended the agent's run. */
+  atCap: ConditionResult;
 }
 
-/** Whether a condition names a status function and can run the step after a failure or a cancel. */
-function runsOnFailure(condition: unknown): boolean {
-  if (typeof condition !== 'string' || !conditionalRun.test(condition)) return false;
-  return (['failure', 'cancelled'] as const).some(
-    (outcome) => evaluateCondition(condition, { outcome, value: () => undefined }) !== 'skipped',
+/** One way the job can stand after a cap ended the launch. */
+interface CappedRun {
+  /** What the status functions and `needs.<job>.result` report. */
+  job: 'success' | 'failure' | 'cancelled';
+  outcome: 'success' | 'failure' | 'cancelled';
+  conclusion: 'success' | 'failure' | 'cancelled';
+}
+
+/** Later steps, and jobs that need this one, that name a decision. */
+function decisionSteps(
+  context: JobContext,
+  launch: Launch,
+  caps: Caps,
+  terms: string[],
+): DecisionStep[] {
+  const endings = cappedRuns(context, launch, caps);
+  const names = (step: Record<string, unknown>) => mentions(liveText(step), terms);
+  const later = context.steps.flatMap((step, index) => {
+    if (index <= launch.stepIndex || !names(step)) return [];
+    const atCap = effectAtCap(endings, (run) =>
+      evaluateCondition(step.if, sameJobState(run, launch.step)),
+    );
+    return [{ label: stepLabel(step, index), atCap }];
+  });
+  const dependent = [...context.workflow.jobs].flatMap(([jobId, job]) => {
+    const deciding = jobSteps(job).filter(names);
+    if (!jobNeeds(job).includes(context.jobId) || deciding.length === 0) return [];
+    const result = `needs.${context.jobId.toLowerCase()}.result`;
+    const effects = deciding.map((step) =>
+      effectAtCap(endings, (run) =>
+        neededEffect(job.if, step.if, {
+          outcome: run.job,
+          value: (path) => (path === result ? run.job : undefined),
+        }),
+      ),
+    );
+    return effects.map((atCap) => ({ label: `job ${jobId}`, atCap }));
+  });
+  return [...later, ...dependent];
+}
+
+/**
+ * Every way each cap can leave the job. A job timeout counts as a failure or as a cancellation; a
+ * cap on the launch fails its step, unless the script or `continue-on-error` hides that.
+ */
+function cappedRuns(context: JobContext, launch: Launch, caps: Caps): CappedRun[][] {
+  const failed: CappedRun = { job: 'failure', outcome: 'failure', conclusion: 'failure' };
+  const cancelled: CappedRun = { job: 'cancelled', outcome: 'cancelled', conclusion: 'cancelled' };
+  if (!caps.endsStep) return [[failed], [cancelled]];
+  const allowed: CappedRun = { job: 'success', outcome: 'failure', conclusion: 'success' };
+  const hidden: CappedRun = { job: 'success', outcome: 'success', conclusion: 'success' };
+  const continueOnError = launch.step['continue-on-error'] ?? false;
+  const reported = continueOnError === true ? [allowed] : [failed];
+  if (typeof continueOnError !== 'boolean') reported.push(allowed);
+  if (!launchFailsStep(context, launch)) reported.push(hidden);
+  const jobTimeout = caps.found.some((cap) => cap.startsWith('job '));
+  return jobTimeout ? [reported, [cancelled]] : [reported];
+}
+
+/** Whether the step fails when the harness stops at a cap and reports it by its exit status. */
+function launchFailsStep(context: JobContext, launch: Launch): boolean {
+  if (launch.words === null || 'timeout-minutes' in launch.step) return true;
+  const run = githubStepRun(launch.step, context.job, context.workflow.document);
+  if (!run?.script) return false;
+  const commands = inlinedCommands(run.script);
+  const position = commands.findIndex(({ text }) => text === launch.command);
+  return failureEndsStep(commands, position, run.failFast);
+}
+
+/** Runs when it runs after any of the caps; each cap is judged over every way it can end. */
+function effectAtCap(
+  endings: CappedRun[][],
+  effect: (run: CappedRun) => ConditionResult,
+): ConditionResult {
+  const effects = endings.map((runs) => agreed(runs.map(effect)));
+  if (effects.includes('runs')) return 'runs';
+  return effects.includes('unknown') ? 'unknown' : 'skipped';
+}
+
+function sameJobState(run: CappedRun, step: Record<string, unknown>): ConditionState {
+  const reference = typeof step.id === 'string' ? `steps.${step.id.toLowerCase()}` : null;
+  const values = new Map(
+    reference
+      ? [
+          [`${reference}.outcome`, run.outcome],
+          [`${reference}.conclusion`, run.conclusion],
+        ]
+      : [],
   );
+  return { outcome: run.job, value: (path) => values.get(path) };
 }
 
 interface RoundGate {
@@ -380,7 +480,7 @@ function roundGates(context: JobContext, launch: Launch, input: RunCapInput): Ro
       const outputs = (name: string) => mappedOutput(job, step, name);
       const effects = results.map((result) => {
         const state = gateState(result, `needs.${jobId.toLowerCase()}`, outputs);
-        return neededGateEffect(context.job, launch, state);
+        return neededEffect(context.job.if, launch.step.if, state);
       });
       return [{ label: `job ${jobId}`, step, launch: agreed(effects) }];
     });
@@ -388,15 +488,15 @@ function roundGates(context: JobContext, launch: Launch, input: RunCapInput): Ro
   return [...sameJob, ...needed];
 }
 
-/** A needed job's gate can stop the whole job, or the launching step inside it. */
-function neededGateEffect(
-  job: Record<string, unknown>,
-  launch: Launch,
+/** Whether a step runs when the job it depends on ended in this state: its own job must run too. */
+function neededEffect(
+  jobCondition: unknown,
+  stepCondition: unknown,
   state: ConditionState,
 ): ConditionResult {
-  const jobRuns = evaluateCondition(job.if, state);
+  const jobRuns = evaluateCondition(jobCondition, state);
   if (jobRuns === 'skipped') return 'skipped';
-  const stepRuns = evaluateCondition(launch.step.if, { ...state, outcome: 'success' });
+  const stepRuns = evaluateCondition(stepCondition, { ...state, outcome: 'success' });
   if (stepRuns === 'skipped') return 'skipped';
   return jobRuns === 'runs' && stepRuns === 'runs' ? 'runs' : 'unknown';
 }

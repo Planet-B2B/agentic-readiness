@@ -49,6 +49,8 @@ export interface ShellCommand {
 
 export interface ShellScript {
   commands: ShellCommand[];
+  /** A command substitution, which runs before the command that uses its output. */
+  substitution?: boolean;
 }
 
 type LexToken =
@@ -113,12 +115,12 @@ export function outputTarget({ redirects, after }: ShellCommand): string {
     return target === '2' || target === '/dev/stderr' ? errors : target;
   };
   for (const { operator, target } of redirects) {
-    if (/^&>/u.test(operator)) {
+    if (operator.startsWith('&>')) {
       output = target;
       errors = target;
     } else if (/^1?>/u.test(operator)) {
       output = destination(target);
-    } else if (/^2>/u.test(operator)) {
+    } else if (operator.startsWith('2>')) {
       errors = destination(target);
     }
   }
@@ -746,14 +748,16 @@ class StructureReader {
   }
 
   private nestedScripts(words: WordToken[], own: string[]): ShellScript[] {
-    const sources = words.flatMap(({ substitutions }) => substitutions);
-    const inline = inlineScript(own);
-    if (inline !== null) sources.push(inline);
-    return sources.map((source) => {
+    const read = (source: string): ShellScript => {
       const script = parseShell(source, this.depth + 1);
       if (!script) throw new UnsupportedShell();
       return script;
-    });
+    };
+    const substituted = words
+      .flatMap(({ substitutions }) => substitutions)
+      .map((source) => ({ ...read(source), substitution: true }));
+    const inline = inlineScript(own);
+    return inline === null ? substituted : [...substituted, read(inline)];
   }
 
   private blocks(): ShellBlock[] {

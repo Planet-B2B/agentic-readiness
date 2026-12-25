@@ -101,17 +101,52 @@ export function githubStepRun(
   };
 }
 
-/** Whether a script stops at the first failing command once it reaches this position. */
+/** Whether a script surely stops at the first failing command once it reaches this position. */
 export function failFastAt(commands: ShellCommand[], position: number, initial: boolean): boolean {
+  const target = commands[position]?.blocks ?? [];
   let failFast = initial;
-  for (const { words } of commands.slice(0, position)) {
-    if (words[0] !== 'set') continue;
-    for (const [index, option] of words.entries()) {
-      const names = words[index + 1] === 'errexit' && /^[-+][a-z]*o$/u.test(option);
-      if (names || /^[-+][a-z]*e/u.test(option)) failFast = option.startsWith('-');
-    }
+  for (const command of commands.slice(0, position)) {
+    const setting = failFastSetting(command);
+    if (setting === null) continue;
+    // A function's body runs in the calling shell, so only the other blocks around it matter.
+    const apart = command.blocks.filter(
+      ({ id, kind }) => kind !== 'function' && target.every((block) => block.id !== id),
+    );
+    if (apart.some(({ kind }) => kind === 'subshell')) continue;
+    const certain = apart.length === 0 && runsUnconditionally(command);
+    failFast = certain ? setting : failFast && setting;
   }
   return failFast;
+}
+
+/** What a `set` command does to fail-fast mode, or null when it leaves the mode alone. */
+function failFastSetting({ words }: ShellCommand): boolean | null {
+  if (words[0] !== 'set') return null;
+  let setting: boolean | null = null;
+  for (const [index, option] of words.entries()) {
+    const names = words[index + 1] === 'errexit' && /^[-+][a-z]*o$/u.test(option);
+    if (names || /^[-+][a-z]*e/u.test(option)) setting = option.startsWith('-');
+  }
+  return setting;
+}
+
+/** Whether the script fails when this command runs and fails, wherever it stands in the script. */
+export function failureEndsStep(
+  commands: ShellCommand[],
+  position: number,
+  failFast: boolean,
+): boolean {
+  const command = commands[position];
+  if (!command || command.negated || command.condition || command.after !== ';') return false;
+  // `{ launch; } || true` hides the failure: a later command continues the list the block is in.
+  const handled = commands
+    .slice(position + 1)
+    .some(
+      ({ before }, offset) =>
+        ['&&', '||', '|'].includes(before) && commands[position + offset]?.after === ';',
+    );
+  if (handled) return false;
+  return position === commands.length - 1 || failFastAt(commands, position, failFast);
 }
 
 /** Whether this command always runs and the script fails when it does. */
@@ -121,7 +156,6 @@ export function commandFailsStep(
   failFast: boolean,
 ): boolean {
   const command = commands[position];
-  if (!command || command.blocks.length > 0 || command.negated || command.condition) return false;
-  if (!runsUnconditionally(command) || command.after !== ';') return false;
-  return position === commands.length - 1 || failFastAt(commands, position, failFast);
+  if (!command || command.blocks.length > 0 || !runsUnconditionally(command)) return false;
+  return failureEndsStep(commands, position, failFast);
 }

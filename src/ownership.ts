@@ -13,6 +13,8 @@ export interface OwnershipCoverage {
   /** The files whose rules decided the result. */
   sources: string[];
   unowned: string[];
+  /** Maps too large to read that could change the answer. */
+  undecided: string[];
 }
 
 const namedOwnerRolePattern = /^(.{2,80})\s+(?:team|owners?|reviewers?|maintainers?)$/i;
@@ -395,26 +397,40 @@ type PathOwnership = (path: string) => boolean;
  * in each one because which file is effective depends on the platform. Without them, any ownership
  * document may own the path.
  */
-export function ownershipCoverage(files: OwnershipFile[], paths: string[]): OwnershipCoverage {
+export function ownershipCoverage(
+  files: OwnershipFile[],
+  paths: string[],
+  unread: string[] = [],
+): OwnershipCoverage {
+  const unreadCodeowners = unread.filter(isCodeownersFile);
   const codeowners = files
     .filter(({ path }) => isCodeownersFile(path))
     .map((file) => ({ path: file.path, owns: codeownersOwnership(file.text) }))
     .flatMap(({ path, owns }) => (owns ? [{ path, owns }] : []));
   if (codeowners.length > 0) {
+    const unowned = paths.filter((path) => !codeowners.every(({ owns }) => owns(path)));
     return {
       sources: codeowners.map(({ path }) => path),
-      unowned: paths.filter((path) => !codeowners.every(({ owns }) => owns(path))),
+      unowned,
+      // Another map can only take ownership away here, so a path without an owner stays without one.
+      undecided: unowned.length > 0 ? [] : unreadCodeowners,
     };
   }
   const documents = files
     .filter(({ path }) => !isCodeownersFile(path))
     .map((file) => ({ path: file.path, owns: documentOwnership(file) }))
     .flatMap(({ path, owns }) => (owns ? [{ path, owns }] : []));
+  const unowned = paths.filter((path) => !documents.some(({ owns }) => owns(path)));
+  const unreadDocuments = unowned.length > 0 ? unread.filter((path) => textFile.test(path)) : [];
   return {
     sources: documents.map(({ path }) => path),
-    unowned: paths.filter((path) => !documents.some(({ owns }) => owns(path))),
+    unowned,
+    undecided: unreadCodeowners.length > 0 ? unreadCodeowners : unreadDocuments,
   };
 }
+
+/** Files that can hold an ownership document; an image or archive beside them cannot. */
+const textFile = /(?:^|\/)[^./]+$|\.(?:json|mdx?|txt|ya?ml)$/iu;
 
 function isCodeownersFile(path: string): boolean {
   return basename(path).toLowerCase() === 'codeowners';

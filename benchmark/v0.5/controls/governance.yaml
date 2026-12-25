@@ -133,11 +133,13 @@ controls:
             '**/AGENTS.md',
             '**/Agents.md',
             '**/agents.md',
+            .ai/agentic.config.*,
             .ai/constitution.md,
             .ai/instructions/**,
             .ai/rules/**,
             .ai/skills/**,
             '**/.agents/**',
+            mcp.json,
           ]
     remediation: Assign an accountable owner to every agent-configuration path, or a repository-wide default owner that no later rule removes, and replace placeholder owners.
   - id: ADRB-GOV-003

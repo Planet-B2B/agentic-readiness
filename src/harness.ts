@@ -240,6 +240,21 @@ interface ShellExit {
   code: number | null;
 }
 
+/** Commands that print nothing when they work. */
+const silentCommands = new Set([
+  '',
+  ':',
+  '[',
+  '[[',
+  'cd',
+  'exit',
+  'export',
+  'false',
+  'set',
+  'test',
+  'true',
+]);
+
 type BlockingResult = { method: string } | { reason: string } | { unread: string };
 
 /** Reads a shell preflight's failure paths against one harness event's blocking contract. */
@@ -254,7 +269,7 @@ export function shellScriptBlocking(
   const exits = shellExits(commands);
   const code = harness.blocking_exit_code;
   if (exits.some(({ code: exitCode }) => exitCode === null)) {
-    return { reason: 'exits with a computed status the scanner cannot read' };
+    return { unread: 'exits with a computed status the scanner cannot read' };
   }
   const nonBlocking = exits.find(({ code: exitCode }) => exitCode !== 0 && exitCode !== code);
   if (nonBlocking) {
@@ -273,13 +288,18 @@ export function shellScriptBlocking(
       reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`,
     };
   }
-  if (
-    harness.exit_requires_stderr_reason &&
-    blockingExits.some((exit) => !reasonBefore(commands, exit))
-  ) {
-    return {
-      reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`,
-    };
+  if (harness.exit_requires_stderr_reason) {
+    const reasons = blockingExits.map((exit) => reasonBefore(commands, exit));
+    if (reasons.includes('missing')) {
+      return {
+        reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`,
+      };
+    }
+    if (reasons.includes('unclear')) {
+      return {
+        unread: `exits ${code} after a command that may or may not write the reason to stderr that ${harness.name} needs`,
+      };
+    }
   }
   return { method: `exit ${code}${harness.exit_requires_stderr_reason ? ' with a reason' : ''}` };
 }
@@ -328,15 +348,31 @@ function printsDecision(
   });
 }
 
+type StderrReason = 'written' | 'unclear' | 'missing';
+
 /** Whether a command that always runs before this exit writes a reason to standard error. */
-function reasonBefore(commands: ShellCommand[], { command, position }: ShellExit): boolean {
+function reasonBefore(commands: ShellCommand[], { command, position }: ShellExit): StderrReason {
   const conditional = !runsUnconditionally(command);
   const from = conditional ? listStart(commands, position) : 0;
-  return commands.slice(from, position).some((candidate) => {
-    if (outputTarget(candidate) !== 'stderr') return false;
-    if (conditional) return candidate.after === '&&';
-    return runsUnconditionally(candidate) && sharesPath(candidate, command);
-  });
+  const reasons = commands
+    .slice(from, position)
+    .filter((candidate) => {
+      if (outputTarget(candidate) !== 'stderr') return false;
+      if (conditional) return candidate.after === '&&';
+      return runsUnconditionally(candidate) && sharesPath(candidate, command);
+    })
+    .map(writtenReason);
+  if (reasons.includes('written')) return 'written';
+  return reasons.includes('unclear') ? 'unclear' : 'missing';
+}
+
+/** Whether a command prints something: `true >&2` redirects its output but has none. */
+function writtenReason({ words, hereDocuments }: ShellCommand): StderrReason {
+  const [name = '', ...rest] = words;
+  if (silentCommands.has(name)) return 'missing';
+  if (!['echo', 'printf', 'cat'].includes(name)) return 'unclear';
+  const text = rest.filter((word) => !/^-[a-z]+$/iu.test(word)).concat(hereDocuments);
+  return text.some((part) => part.trim() !== '') ? 'written' : 'missing';
 }
 
 /** The first command of the `&&` and `||` list that the command at this position belongs to. */

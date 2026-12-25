@@ -24,8 +24,16 @@ type Token =
   | { type: 'operator'; value: string };
 
 const statusFunctions = new Set(['always', 'cancelled', 'failure', 'success']);
-const tokenPattern =
-  /\s*(?:('(?:[^']|'')*')|(0x[\da-f]+|[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?)(?![\w.])|([a-z_][\w-]*(?:\.(?:[a-z_][\w-]*|\*))*)|(&&|\|\||[=!<>]=|[!<>()[\],.]))/iy;
+const tokenPatterns: Array<[RegExp, (text: string) => Token]> = [
+  [
+    /'(?:[^']|'')*'/y,
+    (text) => ({ type: 'literal', value: text.slice(1, -1).replaceAll("''", "'") }),
+  ],
+  [/0x[\da-f]+(?![\w.])/iy, numberToken],
+  [/[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?(?![\w.])/iy, numberToken],
+  [/[a-z_][\w-]*(?:\.(?:[a-z_][\w-]*|\*))*/iy, nameToken],
+  [/&&|\|\||[=!<>]=|[!<>()[\],.]/y, (text) => ({ type: 'operator', value: text })],
+];
 
 class UnsupportedCondition extends Error {}
 
@@ -52,35 +60,44 @@ export function evaluateCondition(condition: unknown, state: ConditionState): Co
 }
 
 function unwrapped(condition: string): string {
-  const whole = /^\s*\$\{\{([\s\S]*)\}\}\s*$/u.exec(condition);
-  const expression = whole ? (whole[1] ?? '') : condition;
+  const text = condition.trim();
+  const whole = text.length > 4 && text.startsWith('${{') && text.endsWith('}}');
+  const expression = whole ? text.slice(3, -2) : text;
   // Text around an embedded expression turns the condition into a string, which is always true.
   if (expression.includes('${{') || expression.includes('}}')) throw new UnsupportedCondition();
-  return expression;
+  return expression.trim();
 }
 
 function tokenize(text: string): Token[] {
   const tokens: Token[] = [];
-  const pattern = new RegExp(tokenPattern);
-  const end = text.trimEnd().length;
-  while (pattern.lastIndex < end) {
-    const match = pattern.exec(text);
-    if (!match) throw new UnsupportedCondition();
-    const [, quoted, number, name, operator] = match;
-    if (quoted !== undefined) {
-      tokens.push({ type: 'literal', value: quoted.slice(1, -1).replaceAll("''", "'") });
-    } else if (number !== undefined) {
-      tokens.push({ type: 'literal', value: Number(number) });
-    } else if (name !== undefined) {
-      tokens.push(nameToken(name.toLowerCase()));
-    } else {
-      tokens.push({ type: 'operator', value: operator ?? '' });
+  let position = 0;
+  while (position < text.length) {
+    if (/\s/u.test(text.charAt(position))) {
+      position += 1;
+      continue;
     }
+    const { token, end } = tokenAt(text, position);
+    tokens.push(token);
+    position = end;
   }
   return tokens;
 }
 
-function nameToken(name: string): Token {
+function tokenAt(text: string, position: number): { token: Token; end: number } {
+  for (const [pattern, read] of tokenPatterns) {
+    pattern.lastIndex = position;
+    const match = pattern.exec(text)?.[0];
+    if (match !== undefined) return { token: read(match), end: position + match.length };
+  }
+  throw new UnsupportedCondition();
+}
+
+function numberToken(text: string): Token {
+  return { type: 'literal', value: Number(text) };
+}
+
+function nameToken(text: string): Token {
+  const name = text.toLowerCase();
   if (name === 'true' || name === 'false') return { type: 'literal', value: name === 'true' };
   if (name === 'null') return { type: 'literal', value: null };
   return { type: 'path', value: name };
@@ -159,24 +176,30 @@ class ConditionReader {
   }
 
   private contextValue(path: string): Value {
-    let name = path;
-    let fixed = true;
+    let name: string | null = path;
     for (;;) {
-      if (this.accept('[')) {
-        const key = this.disjunction();
-        this.require(']');
-        if (key && 'known' in key) name += `.${String(key.known).toLowerCase()}`;
-        else fixed = false;
-      } else if (this.accept('.')) {
-        const next = this.tokens[this.index];
-        if (next?.type !== 'path') throw new UnsupportedCondition();
-        this.index += 1;
-        name += `.${next.value}`;
-      } else {
-        const known = fixed ? this.state.value(name) : undefined;
-        return known === undefined ? null : { known };
-      }
+      let key: string | null;
+      if (this.accept('[')) key = this.indexKey();
+      else if (this.accept('.')) key = this.propertyKey();
+      else break;
+      name = name === null || key === null ? null : `${name}.${key}`;
     }
+    const known = name === null ? undefined : this.state.value(name);
+    return known === undefined ? null : { known };
+  }
+
+  /** The key inside `[...]`, or null when the state does not fix it. */
+  private indexKey(): string | null {
+    const key = this.disjunction();
+    this.require(']');
+    return key && 'known' in key ? String(key.known).toLowerCase() : null;
+  }
+
+  private propertyKey(): string {
+    const token = this.tokens[this.index];
+    if (token?.type !== 'path') throw new UnsupportedCondition();
+    this.index += 1;
+    return token.value;
   }
 
   private accept(operator: string): boolean {

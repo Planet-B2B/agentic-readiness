@@ -100,37 +100,44 @@ export function proseOnlyPointers(
   const directories = [...new Set(files.map(({ path }) => posix.dirname(path)))].sort(
     (left, right) => left.localeCompare(right),
   );
+  const inside = (directory: string, paths: string[]) =>
+    paths.map((path) => posix.join(directory, path)).filter((path) => byPath.has(path));
   for (const entry of entries) {
+    const issues = new Map<string, string>();
     for (const directory of directories) {
-      const canonical = canonicalGuidance
-        .map((path) => posix.join(directory, path))
-        .filter((path) => byPath.has(path));
-      const present = entry.entry_files.flatMap(
-        (path) => byPath.get(posix.join(directory, path)) ?? [],
-      );
+      // An agent working here has also loaded the entry files of every directory above.
+      const chain = ancestorDirectories(directory);
+      const canonical = chain.flatMap((ancestor) => inside(ancestor, canonicalGuidance));
       const loaded = new Set(
-        present.flatMap((file) => [...importedPaths(file, byPath, entry.max_import_depth)]),
+        chain
+          .flatMap((ancestor) => inside(ancestor, entry.entry_files))
+          .flatMap((path) => byPath.get(path) ?? [])
+          .flatMap((file) => [...importedPaths(file, byPath, entry.max_import_depth)]),
       );
-      for (const file of present) {
-        const unloaded = canonical.filter(
-          (path) => path !== file.path && !loaded.has(path) && namesPath(file, path),
-        );
-        for (const path of unloaded) {
-          observation.issues.push(
-            `${file.path} names ${path} without importing it, so ${entry.name} does not load it`,
+      for (const path of inside(directory, entry.entry_files)) {
+        const file = byPath.get(path);
+        if (!file) continue;
+        for (const target of canonical) {
+          if (target === path || loaded.has(target) || !namesPath(file, target, byPath)) continue;
+          issues.set(
+            `${path} names ${target} without importing it, so ${entry.name} does not load it`,
+            path,
           );
-          observation.references.push(file.path);
         }
       }
     }
+    observation.issues.push(...issues.keys());
+    observation.references.push(...issues.values());
   }
   return observation;
 }
 
-/** Looks for the path as written from the entry file or from the repository root. */
-function namesPath(file: GuidanceFile, target: string): boolean {
-  const relative = posix.relative(posix.dirname(file.path), target);
-  return [relative, target].some((name) => {
+/** Looks for the path as written from the entry file or, if that names no file, from the root. */
+function namesPath(file: GuidanceFile, target: string, files: Map<string, GuidanceFile>): boolean {
+  const directory = posix.dirname(file.path);
+  const names = [posix.relative(directory, target)];
+  if (!files.has(posix.join(directory, target))) names.push(target);
+  return names.some((name) => {
     let index = file.text.indexOf(name);
     while (index >= 0) {
       const before = file.text.slice(0, index).replace(/\.\/$/, '');
@@ -173,10 +180,36 @@ function importedPaths(
 
 /** `@path` references outside code spans, fenced blocks and comments. */
 export function importTargets(text: string): string[] {
-  const visible = withoutComments(withoutFences(text)).replace(/(`+)[^`]+\1/g, ' ');
+  const visible = withoutCodeSpans(withoutComments(withoutFences(text)));
   return [...visible.matchAll(/(?:^|\s)@((?:\\ |[^\s\\])+)/g)]
     .map((match) => withoutTrailingPunctuation((match[1] ?? '').replaceAll(String.raw`\ `, ' ')))
     .filter((target) => target !== '' && !target.startsWith('/') && !target.startsWith('~'));
+}
+
+/** A run of backticks opens a code span only if a later run of the same length closes it. */
+function withoutCodeSpans(text: string): string {
+  const runs = [...text.matchAll(/`+/g)].map(({ 0: run, index }) => ({
+    length: run.length,
+    index,
+  }));
+  const closing = new Map<number, number>();
+  const later = new Map<number, number>();
+  for (let run = runs.length - 1; run >= 0; run -= 1) {
+    const length = runs[run]?.length ?? 0;
+    const match = later.get(length);
+    if (match !== undefined) closing.set(run, match);
+    later.set(length, run);
+  }
+  const kept: string[] = [];
+  let position = 0;
+  for (let run = 0; run < runs.length; run += 1) {
+    const match = closing.get(run);
+    if (match === undefined) continue;
+    kept.push(text.slice(position, runs[run]?.index));
+    position = (runs[match]?.index ?? 0) + (runs[match]?.length ?? 0);
+    run = match;
+  }
+  return [...kept, text.slice(position)].join(' ');
 }
 
 function withoutComments(text: string): string {

@@ -123,7 +123,9 @@ declared default until unexpired agent-collected session evidence confirms the s
 and the hook ran; a confirmed match scores with `agent-collected` confidence and never raises the
 repository-detected score. A preflight that cannot block, a hook that discards its exit status, a
 session record showing the hook did not run, or an automated job that starts an agent without the
-preflight, or after it failed, leaves `ADRB-ENV-006` unmet.
+preflight, or after it failed, leaves `ADRB-ENV-006` unmet. A status claim counts only beside session
+records that show trusted settings and effective hooks, and never against what the scanner judged
+unmet.
 
 `ADRB-SEC-008` is profile-bound. The benchmark declares nine authority actions, and each profile
 declares the ones it needs and the ones it excludes: the analysis, planning and local profiles need
@@ -134,7 +136,7 @@ secrets. Each action's platform permission comes once from an unexpired authorit
 passes when the platform permits it and no confirmed harness rule denies it; an excluded action
 passes when the platform denies it, or when the platform permits it and confirmed harness rules deny
 every command for it in every harness with tracked rules, a session-level denial labelled
-`harness-enforced`. An action whose platform permission is unknown stays unresolved. One failing
+`harness-enforced`. An excluded action whose platform permission is unknown stays unresolved. One failing
 action leaves the profile unmet; otherwise one unresolved action leaves it unknown. Every profile's
 floor check uses the Security level computed with its own result, so a pass for one profile never
 carries over to another; the headline score, dimension table and control list use the target

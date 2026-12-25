@@ -231,7 +231,7 @@ function namesSecret(key: string): boolean {
 function isLiteral(value: string): boolean {
   const text = value.trim();
   if (text === '') return false;
-  if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^>]+>|\$\(|op:\/\//i.test(text)) return false;
+  if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^<>]+>|\$\(|op:\/\//i.test(text)) return false;
   return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change).*)$/i.test(text);
 }
 

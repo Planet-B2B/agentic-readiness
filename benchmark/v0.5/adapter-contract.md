@@ -58,7 +58,8 @@ operators, redirection or unresolved variables. The collector reads the commands
 reach: comments, functions nothing calls, branches that never run and code after the script has ended
 do not count. A shell script blocks when every non-zero `exit` uses the blocking code or, without such
 an exit, when it prints a structured decision the event accepts to standard output. Where the harness
-requires a reason, a command that always runs before the exit must write it to stderr. Computed exit
+requires a reason, a command that always runs before the exit must print it to stderr; a redirect
+without output is not a reason. Computed exit
 statuses, other script languages and shell syntax the collector does not read fail closed as
 `unknown`.
 
@@ -73,9 +74,13 @@ A match is labelled `harness-enforced`. Committed settings take effect only afte
 and can be overridden on the machine, so a match is a declared default (`unknown`) until an
 unexpired `sessions` record in the agent evidence bundle shows the settings were trusted and the
 same event and command ran. Every unexpired record must show it, so one session that ran without the
-hook leaves the control unmet; leave superseded records out of the bundle. A confirmed match scores as `agent-collected`, never as
-repository-detected, and counts for session-level outcomes only, never as merge-gate or platform
-enforcement.
+hook leaves the control unmet; leave superseded records out of the bundle. A confirmed match scores
+as `agent-collected`, never as repository-detected, and counts for session-level outcomes only, never
+as merge-gate or platform enforcement.
+
+A status claim for `ADRB-ENV-006` is meant for a harness no adapter describes. It counts only when the
+same bundle carries unexpired `sessions` records that all show trusted settings and effective hooks,
+and never against a hook file or workflow the collector has judged unmet.
 
 ### Harness permission rules and the authority matrix in v0.5
 
@@ -103,8 +108,9 @@ unexpired, trusted `sessions` record for the same harness (or with no harness na
 its effective rules of the same decision; only then does it decide an action, and the result is
 labelled `harness-enforced`. One such record is enough for a rule to block a needed action, while a
 denial of an excluded action needs the rule in every unexpired record for that harness. A harness rule
-covers the command forms it names, not the platform permission behind it, so an action whose platform
-permission is `unknown` stays unresolved whatever the rules deny. When an agent-collected and an
+covers the command forms it names, not the platform permission behind it, so an excluded action
+whose platform permission is `unknown` stays unresolved whatever the rules deny. A needed action that
+a confirmed rule blocks fails either way. When an agent-collected and an
 attested record name different identities, neither is used.
 
 ### Run caps on unattended agent runs in v0.5
@@ -115,7 +121,8 @@ term lists, `round_terms` and `decision_terms`; two extension kinds supply the r
 - `run_cap_harnesses`: for one harness, the `launchers` that start a non-interactive run (as for
   `blocking-preflight`) and the `cap_arguments` that cap a run's turns or spend, with
   `contract_source` and `contract_reviewed`. A cap argument counts as an option of the launch command,
-  with a value and before any `--`; the same text inside a prompt does not count. For a launching
+  with a value and before any `--`; the same text inside a prompt does not count. A launch behind a
+  command this version does not know as a wrapper is `unknown`. For a launching
   action, a launcher's `argument_inputs` names the inputs the action passes on as command-line
   arguments, and only those are read.
 - `ci_providers`: the CI files searched for agent runs. Only GitHub Actions workflows are parsed; an
@@ -126,9 +133,12 @@ Each launch of an agent through a launcher needs three things, also when one ste
 1. A cap: a numeric `timeout-minutes` on the job or the step, a `timeout <duration>` wrapper in
    front of the launcher, or a cap argument. The CI platform's default job timeout is not a declared
    cap, and a `timeout-minutes` expression fails closed as `unknown`.
-2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose `if` runs it
-   on `failure()`, `cancelled()` or `always()`, and whose command or inputs contain a decision term
-   outside comments.
+2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose command or
+   inputs contain a decision term outside comments, and whose `if` runs it once the cap has ended the
+   agent. A cap on the step or the launch ends as a failure, so `if: failure()` or `if: always()` runs
+   and `if: cancelled()` does not; a job timeout may end either way. A pipe, a `|| true` or
+   `continue-on-error` can hide that failure from `failure()`. When the collector cannot tell whether
+   the step runs, the result is `unknown`.
    Prefer a step timeout shorter than the job's: it ends only that step, while the platform may stop
    the whole job, the decision step included, at a job timeout.
 3. A round gate, when an event that review or check activity raises can start the workflow
@@ -165,6 +175,9 @@ The loader rejects each of these in v0.1 to v0.4.
   the keys that describe filesystem scope, network egress and credential placement
   (`ADRB-SEC-007`), with `contract_source` and `contract_reviewed`. The report says which keys are
   set, never their values, and always as declared defaults.
+
+An ownership map or a merge-rules contract that is too large to read leaves its control `unknown` when
+it could change the result.
 
 ### Report-only findings in v0.5
 
@@ -335,7 +348,8 @@ evidence, review date and expiry instead of references and collection times:
 
 A record whose names (identity, environment, branch, required check or entry path) are shaped like a
 credential is refused, and the error never repeats the value. A result that rests on any attested
-record is labelled `attested`, also when agent-collected records agree with it.
+record is labelled `attested`, also when agent-collected records agree with it. The result cites the
+references and evidence of the records behind it.
 
 A claim or attestation for a Level 4 control may carry a `method` with the fields the scoring policy
 lists. A method holds references and definitions, never pull-request text, prompts or log content.

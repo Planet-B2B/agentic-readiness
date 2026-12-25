@@ -25,6 +25,7 @@ import {
   evaluateControl,
   repositoryFileReader,
   type AuthorityContext,
+  type ActiveRecords,
   type PlatformRecords,
 } from './evidence.js';
 import { evaluateFindings } from './findings.js';
@@ -182,6 +183,32 @@ function assessProfiles(benchmark: Benchmark, allControls: ControlResult[]): Pro
   });
 }
 
+interface Baseline {
+  controls: ControlResult[];
+  authority: AuthorityContext | null;
+  records: PlatformRecords;
+}
+
+/** What limits how far the result can be reproduced or read as a whole. */
+function evidenceWarnings(
+  context: RepositoryContext,
+  scope: AssessmentScope,
+  { controls, authority, records }: Baseline,
+): string[] {
+  const warnings: string[] = [];
+  if (scope === 'tracked' && context.metadata.tracked_tree_dirty) {
+    warnings.push(
+      'Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence.',
+    );
+  }
+  if (isRepositoryOnlyBaseline(controls, authority, records)) {
+    warnings.push(
+      'Repository-only baseline: no active agent-collected or human-attested evidence was supplied. Platform, organization, and outcome evidence remains unresolved until authorized evidence is collected with init-evidence or supplied by accountable owners.',
+    );
+  }
+  return warnings;
+}
+
 export async function assess(
   repo: string,
   benchmark: Benchmark,
@@ -234,16 +261,7 @@ export async function assess(
     : undefined;
   const warnings = [...(options.warnings ?? [])];
   if (modernEvidence) {
-    if (scope === 'tracked' && context.metadata.tracked_tree_dirty) {
-      warnings.push(
-        'Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence.',
-      );
-    }
-    if (isRepositoryOnlyBaseline(controls, authority, records)) {
-      warnings.push(
-        'Repository-only baseline: no active agent-collected or human-attested evidence was supplied. Platform, organization, and outcome evidence remains unresolved until authorized evidence is collected with init-evidence or supplied by accountable owners.',
-      );
-    }
+    warnings.push(...evidenceWarnings(context, scope, { controls, authority, records }));
   }
   const dimensions: DimensionResult[] = benchmark.dimensions.map(({ id, title }) => {
     const dimensionControls = controls.filter((control) => control.dimension === id);
@@ -424,23 +442,24 @@ function authorityContext(
   };
 }
 
-type PlatformRecordSource = Exclude<PlatformRecords['mergeRules']['source'], null>;
-
 /** Active records of one kind: every one must agree, whichever side it came from. */
-function activeRecords<Entry extends { expires_at: string }>(
-  collected: Entry[] | undefined,
-  attested: Entry[] | undefined,
+function activeRecords<Entry>(
+  collected: (Entry & { expires_at: string; references: string[] })[] | undefined,
+  attested: (Entry & { expires_at: string; evidence: string })[] | undefined,
   now: Date,
-): { records: Entry[]; source: PlatformRecordSource | null } {
-  const active = (entries: Entry[] | undefined) =>
-    (entries ?? []).filter(({ expires_at: expiry }) => new Date(expiry) >= now);
-  const fromCollector = active(collected);
-  const fromOwner = active(attested);
+): ActiveRecords<Entry> {
+  const active = ({ expires_at: expiry }: { expires_at: string }) => new Date(expiry) >= now;
+  const fromCollector = (collected ?? []).filter(active);
+  const fromOwner = (attested ?? []).filter(active);
   const collectedOnly = fromCollector.length > 0 ? 'agent-collected' : null;
   return {
     records: [...fromCollector, ...fromOwner],
     // A result that rests partly on an owner's statement is no stronger than that statement.
     source: fromOwner.length > 0 ? 'attested' : collectedOnly,
+    references: [
+      ...fromCollector.flatMap(({ references }) => references),
+      ...fromOwner.map(({ evidence }) => evidence),
+    ],
   };
 }
 
@@ -451,12 +470,12 @@ function platformRecords(
   const evidence = options.agentEvidence ?? null;
   const collected = evidence && 'sessions' in evidence ? evidence : null;
   return {
-    mergeRules: activeRecords<MergeRulesRecord & { expires_at: string }>(
+    mergeRules: activeRecords<MergeRulesRecord>(
       collected?.merge_rules,
       options.attestations?.merge_rules,
       now,
     ),
-    containment: activeRecords<ContainmentRecord & { expires_at: string }>(
+    containment: activeRecords<ContainmentRecord>(
       collected?.containment,
       options.attestations?.containment,
       now,

@@ -17,12 +17,37 @@ export interface AgentLaunch<Entry extends Launchable> {
   index: number;
   /** The words in front of the executable, and those of the commands that run this one. */
   wrappers: string[];
-  /** False when the step's shell syntax could not be read, so the words are only a guess. */
+  /** False when the words are only a guess, or may be data for a command this check does not know. */
   readable: boolean;
+  /** The text of the step's own command that runs the launch, or null when that is not known. */
+  command: string | null;
 }
 
 /** Commands that print their arguments instead of running them. */
 const printers = new Set(['echo', 'printf']);
+
+/** Commands that run the command named in their arguments. */
+const commandWrappers = new Set([
+  'bun',
+  'bunx',
+  'command',
+  'env',
+  'exec',
+  'nice',
+  'nohup',
+  'npm',
+  'npx',
+  'pnpm',
+  'pnpx',
+  'stdbuf',
+  'sudo',
+  'time',
+  'timeout',
+  'uv',
+  'uvx',
+  'xargs',
+  'yarn',
+]);
 
 /** Every agent launch in one CI step. */
 export function stepLaunches<Entry extends Launchable>(
@@ -30,7 +55,11 @@ export function stepLaunches<Entry extends Launchable>(
   harnesses: Entry[],
 ): AgentLaunch<Entry>[] {
   const action = actionLaunch(step, harnesses);
-  if (action) return [{ harness: action, words: null, index: 0, wrappers: [], readable: true }];
+  if (action) {
+    return [
+      { harness: action, words: null, index: 0, wrappers: [], readable: true, command: null },
+    ];
+  }
   return typeof step.run === 'string' ? commandLaunches(step.run, harnesses) : [];
 }
 
@@ -53,7 +82,7 @@ export function lineLaunches<Entry extends Launchable>(
       .split(/\s+/u)
       .map((token) => token.replace(/^['"]|['"]$/gu, ''));
     const match = launchPosition(words, harnesses);
-    return match ? [{ ...match, words, wrappers: [], readable: false }] : [];
+    return match ? [{ ...match, words, wrappers: [], readable: false, command: null }] : [];
   });
 }
 
@@ -66,27 +95,45 @@ function scriptLaunches<Entry extends Launchable>(
     .filter(({ live }) => live)
     .flatMap((command) => {
       const own = ownLaunch(command, harnesses, outer);
-      // A substitution runs before the command that uses it, so only `sh -c` strings are wrapped.
-      const nested = command.nested.flatMap((inner) =>
-        scriptLaunches(inner, harnesses, [...outer, ...command.words]),
-      );
+      const nested = command.nested.flatMap((inner) => {
+        // A substitution runs before the command that uses it, so only `sh -c` strings are wrapped.
+        const wrappers = inner.substitution ? outer : [...outer, ...command.words];
+        return scriptLaunches(inner, harnesses, wrappers).map((launch) => ({
+          ...launch,
+          command: passesFailureOn(command, inner, launch.command) ? command.text : null,
+        }));
+      });
       return own ? [own, ...nested] : nested;
     });
 }
 
+/** Whether a command fails when the launch in its nested script does. */
+function passesFailureOn(
+  command: ShellCommand,
+  inner: ShellScript,
+  launch: string | null,
+): boolean {
+  // The status of a substitution is lost unless the command only assigns its output.
+  if (inner.substitution && command.words.length > 0) return false;
+  const last = inner.commands.at(-1);
+  return last !== undefined && last.text === launch && !last.negated && last.blocks.length === 0;
+}
+
 function ownLaunch<Entry extends Launchable>(
-  { words }: ShellCommand,
+  { words, text }: ShellCommand,
   harnesses: Entry[],
   outer: string[],
 ): AgentLaunch<Entry> | null {
-  if (printers.has(words[0] ?? '')) return null;
+  const first = words[0]?.split('/').at(-1) ?? '';
+  if (printers.has(first)) return null;
   const match = launchPosition(words, harnesses);
   if (!match) return null;
   return {
     ...match,
     words,
     wrappers: [...outer, ...words.slice(0, match.index)],
-    readable: true,
+    readable: match.index === 0 || commandWrappers.has(first),
+    command: text,
   };
 }
 

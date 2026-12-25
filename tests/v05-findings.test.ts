@@ -223,6 +223,24 @@ describe('prose-only guidance pointers', () => {
     ]);
   });
 
+  it('reports a nested entry file that names guidance from a directory above', () => {
+    const nested = { 'packages/api/ENTRY.md': 'Read ../../AGENTS.md first.' };
+    expect(issues(nested)).toEqual([
+      'packages/api/ENTRY.md names AGENTS.md without importing it, so Example harness does not load it',
+    ]);
+    expect(issues({ ...nested, 'ENTRY.md': '@AGENTS.md' })).toEqual([]);
+  });
+
+  it('reads a bare name as the nearest file with that name', () => {
+    const files = {
+      'packages/api/ENTRY.md': 'Read AGENTS.md first.',
+      'packages/api/AGENTS.md': '# API guide',
+    };
+    expect(issues(files)).toEqual([
+      'packages/api/ENTRY.md names packages/api/AGENTS.md without importing it, so Example harness does not load it',
+    ]);
+  });
+
   it('reads escaped spaces and ignores absolute and home paths and e-mail addresses', () => {
     expect(
       importTargets('@docs/My\\ Guide.md, @/etc/hosts @~/private.md owner@example.invalid'),
@@ -392,6 +410,24 @@ describe('finding results', () => {
     expect(finding).toMatchObject({
       status: 'unknown',
       details: [expect.stringContaining('No required checks are declared or recorded')],
+    });
+  });
+
+  it('is not clear while a contract that may name another check cannot be parsed', async () => {
+    const declarations = ['.agentic/merge-rules.yaml', '.agentic/release-rules.yaml'];
+    const [finding] = await evaluateFindings(
+      [rule({ declarations })],
+      reader({
+        '.agentic/merge-rules.yaml':
+          'branch: main\nrequired_checks: [verify]\nrequired_approvals: 1\n',
+        '.agentic/release-rules.yaml': 'branch: release\nrequired_checks: lint\n',
+        '.github/workflows/ci.yml': skipping,
+      }),
+      [],
+    );
+    expect(finding).toMatchObject({
+      status: 'unknown',
+      details: [expect.stringContaining('.agentic/release-rules.yaml lists no required checks')],
     });
   });
 

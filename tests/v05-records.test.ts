@@ -61,7 +61,20 @@ describe('ownership coverage', () => {
     expect(ownershipCoverage(files, ['AGENTS.md'])).toEqual({
       sources: ['.github/CODEOWNERS', 'CODEOWNERS'],
       unowned: ['AGENTS.md'],
+      undecided: [],
     });
+  });
+
+  it('says which unread map could change the answer', () => {
+    const undecided = (text: string, path: string, unread: string[]) =>
+      ownershipCoverage([{ path, text }], ['AGENTS.md'], unread).undecided;
+    const second = '.github/CODEOWNERS';
+    expect(undecided('* @acme/platform\n', 'CODEOWNERS', [second])).toEqual([second]);
+    expect(undecided('/docs/ @acme/docs\n', 'CODEOWNERS', [second])).toEqual([]);
+    const document = '| Path | Owner |\n| --- | --- |\n| docs/ | @acme/docs |';
+    const beside = ['docs/governance/owners.md', 'docs/governance/chart.png'];
+    expect(undecided(document, 'OWNERS.md', beside)).toEqual(['docs/governance/owners.md']);
+    expect(undecided(document, 'OWNERS.md', [second])).toEqual([second]);
   });
 
   it('accepts ownership documents when no code-owner file declares a rule', () => {
@@ -97,6 +110,16 @@ describe('merge rules compared with the declared contract', () => {
     expect(judge([record()]).status).toBe('met');
     const edge = record({ drift_check: { enabled: true, last_success: '2026-12-18T12:00:00Z' } });
     expect(judge([edge]).status).toBe('met');
+  });
+
+  it('stays unknown while a contract is unread, unless a readable one already fails', () => {
+    const unread = ['.agentic/merge-rules.yaml is too large to read'];
+    const compare = (contractFiles: typeof declared, live = record()) =>
+      evaluateMergeRules({ contractFiles, unread, records: [live], now });
+    expect(compare([])).toMatchObject({ status: 'unknown' });
+    expect(compare(declared).summary).toContain('too large to read');
+    expect(compare(declared).status).toBe('unknown');
+    expect(compare(declared, record({ required_checks: ['lint'] })).status).toBe('not_met');
   });
 
   it('stays unknown without a record, whatever the contract says', () => {

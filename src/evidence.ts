@@ -249,10 +249,24 @@ async function evaluateOwnershipCoverage(
       [],
     );
   }
-  const files = await readSearchableFiles(context, check.patterns, undefined, true);
-  const { sources, unowned } = ownershipCoverage(files, covered);
+  const { files, unread } = await trackedFiles(context, check.patterns);
+  const { sources, unowned, undecided } = ownershipCoverage(
+    files,
+    covered,
+    unread.map(({ path }) => path),
+  );
   const decidedBy = sources.length > 0 ? ` under ${sources.join(', ')}` : '';
   const owned = `${covered.length - unowned.length}/${covered.length} tracked agent-configuration path(s) have a named owner${decidedBy}`;
+  if (undecided.length > 0) {
+    const notes = unread.filter(({ path }) => undecided.includes(path)).map(unreadNote);
+    return result(
+      check.type,
+      check.scope,
+      'unknown',
+      `${owned}, but not every ownership map was read: ${notes.join('; ')}`,
+      undecided,
+    );
+  }
   return result(
     check.type,
     check.scope,
@@ -3150,15 +3164,23 @@ interface CheckSupplement {
 
 type RecordSource = 'agent-collected' | 'attested' | null;
 
-/** Active platform records and the weakest provenance behind each kind. */
+export interface ActiveRecords<Entry> {
+  records: Entry[];
+  /** The weakest provenance behind the records. */
+  source: RecordSource;
+  /** What the records cite: a collector's references or an owner's evidence. */
+  references: string[];
+}
+
+/** Active platform records of each kind. */
 export interface PlatformRecords {
-  mergeRules: { records: MergeRulesRecord[]; source: RecordSource };
-  containment: { records: ContainmentRecord[]; source: RecordSource };
+  mergeRules: ActiveRecords<MergeRulesRecord>;
+  containment: ActiveRecords<ContainmentRecord>;
 }
 
 export const noPlatformRecords: PlatformRecords = {
-  mergeRules: { records: [], source: null },
-  containment: { records: [], source: null },
+  mergeRules: { records: [], source: null, references: [] },
+  containment: { records: [], source: null, references: [] },
 };
 
 async function evaluateMergeRulesCheck(
@@ -3166,12 +3188,14 @@ async function evaluateMergeRulesCheck(
   check: Extract<EvidenceCheck, { type: 'merge_rules' }>,
   { records, now }: CheckSupplement,
 ): Promise<EvidenceResult> {
+  const { files, unread } = await trackedFiles(context, check.declarations);
   const outcome = evaluateMergeRules({
-    contractFiles: await readSearchableFiles(context, check.declarations, undefined, true),
+    contractFiles: files,
+    unread: unread.map(unreadNote),
     records: records.mergeRules.records,
     now,
   });
-  return recordResult(check, outcome, records.mergeRules.source);
+  return recordResult(check, outcome, records.mergeRules);
 }
 
 async function evaluateContainmentCheck(
@@ -3188,19 +3212,20 @@ async function evaluateContainmentCheck(
     settingsFiles:
       paths.length > 0 ? await readSearchableFiles(context, paths, undefined, true) : [],
   });
-  return recordResult(check, outcome, records.containment.source);
+  return recordResult(check, outcome, records.containment);
 }
 
 /** An unresolved check names what to collect; a resolved one names where its record came from. */
 function recordResult(
   check: Extract<EvidenceCheck, { type: 'merge_rules' | 'containment' }>,
   outcome: { status: EvidenceResult['status']; summary: string; references: string[] },
-  source: 'agent-collected' | 'attested' | null,
+  { source, references }: Pick<ActiveRecords<unknown>, 'source' | 'references'>,
 ): EvidenceResult {
   const summary =
     outcome.status === 'unknown' ? `${outcome.summary}. ${check.prompt}` : outcome.summary;
+  const cited = [...new Set([...outcome.references, ...references])];
   return {
-    ...result(check.type, check.scope, outcome.status, summary, outcome.references),
+    ...result(check.type, check.scope, outcome.status, summary, cited),
     ...(source && outcome.status !== 'unknown' ? { confirmed_by: source } : {}),
   };
 }
@@ -3428,6 +3453,37 @@ function measuredClaim<Claim extends Attestation | AgentEvidenceClaim>(
   claim: Claim | null,
 ): Claim | null {
   return claim && lacksMethod(control, claim) ? { ...claim, status: 'unknown' } : claim;
+}
+
+/**
+ * A blocking preflight is a session-level outcome. A claim that one exists counts only beside
+ * session records that show it, and never against a hook or workflow the scanner has judged itself.
+ */
+function lacksSession(
+  control: Control,
+  evidence: EvidenceResult[],
+  claim: AgentEvidenceClaim | null,
+  { sessions, now }: CheckSupplement,
+): boolean {
+  const preflight = control.evidence.findIndex(
+    (check) => check.type === 'harness_config' && check.facet === 'blocking-preflight',
+  );
+  const judged = evidence[preflight];
+  if (!judged || claim?.status !== 'met') return false;
+  const active = sessions.filter(({ expires_at: expiry }) => new Date(expiry) >= now);
+  const shown = active.every(
+    ({ project_settings_trusted: trusted, effective_hooks: hooks }) => trusted && hooks.length > 0,
+  );
+  const refuted = judged.status === 'not_met' && judged.references.length > 0;
+  return active.length === 0 || !shown || refuted;
+}
+
+function withMissingSessionNote(evidence: EvidenceResult): EvidenceResult {
+  if (evidence.type !== 'harness_config') return evidence;
+  return {
+    ...evidence,
+    summary: `The supplied claim does not count without session records that show a trusted, blocking preflight. ${evidence.summary}`,
+  };
 }
 
 function withMissingMethodNote(evidence: EvidenceResult): EvidenceResult {
@@ -3687,12 +3743,14 @@ export async function evaluateControl(
   const checked = await Promise.all(
     control.evidence.map(async (check) => evaluateCheck(context, check, control.id, supplement)),
   );
-  const evidence = unmeasured ? checked.map(withMissingMethodNote) : checked;
+  const unshown = lacksSession(control, checked, agentEvidence, supplement);
+  const noted = unshown ? checked.map(withMissingSessionNote) : checked;
+  const evidence = unmeasured ? noted.map(withMissingMethodNote) : noted;
   const { confidence, status } = resolveControl(
     control,
     evidence,
     measuredClaim(control, attestation),
-    measuredClaim(control, agentEvidence),
+    unshown ? null : measuredClaim(control, agentEvidence),
   );
 
   return {
