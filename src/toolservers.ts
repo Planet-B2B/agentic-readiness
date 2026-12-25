@@ -65,7 +65,8 @@ export function inspectToolServers(
         (command) => unpinnedPackage(command, launchers) ?? [],
       );
       for (const unpinned of new Set(packages)) report.issues.push(`${label} runs ${unpinned}`);
-      for (const key of new Set(inlineSecretKeys(server))) {
+      const secrets = [...inlineSecretKeys(server), ...scriptSecretKeys(commandTokens(server))];
+      for (const key of new Set(secrets)) {
         report.issues.push(`${label} carries an inline secret in ${key}`);
       }
     }
@@ -199,6 +200,17 @@ function inlineSecretKeys(server: Record<string, unknown>): string[] {
   return keys;
 }
 
+/** Secrets in the commands of a script given to `sh -c`, which are one argument of the server. */
+function scriptSecretKeys(tokens: string[]): string[] {
+  const shell = tokens.findIndex((token) => inlineShells.test(executableName(token)));
+  const flag = tokens.findIndex((token, index) => index > shell && /^-[a-z]*c$/.test(token));
+  const script = shell < 0 || flag < 0 ? null : parseShell(tokens[flag + 1] ?? '');
+  if (!script) return [];
+  return liveCommands(script).flatMap(({ assignments, words }) =>
+    argumentSecretKeys('args', [...assignments, ...words]),
+  );
+}
+
 function nestedSecretKeys(key: string, settings: Record<string, unknown>): string[] {
   return Object.entries(settings)
     .filter(
@@ -248,12 +260,16 @@ function namesSecret(key: string): boolean {
   return last === 'key' && keyQualifiers.has(words.at(-2) ?? '');
 }
 
+/** Words that only ask for a value, such as `your-api-key`, `changeme` or `replace_with_token`. */
+const placeholder =
+  /^(?:your|my|insert|replace|change)(?:(?:[-_ ][a-z]+)+|(?:api|auth|here|it|key|me|password|secret|token|this|value|with)+)$/i;
+
 /** A reference or a template marker is resolved outside the file, so it is not an inline value. */
 function isLiteral(value: string): boolean {
   const text = value.trim();
   if (text === '') return false;
   if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^<>]+>|\$\(|op:\/\//i.test(text)) return false;
-  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change).*)$/i.test(text);
+  return !/^(?:x+|\*+|\.{3})$/i.test(text) && !placeholder.test(text);
 }
 
 function urlCarriesSecret(value: string): boolean {

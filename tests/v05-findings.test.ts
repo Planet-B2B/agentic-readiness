@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import type * as FileSystem from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { draftSkippedChecks } from '../src/draftchecks.js';
+import { repositoryFileReader } from '../src/evidence.js';
 import { evaluateFindings, type FileReader } from '../src/findings.js';
 import { guidanceOverLimit, importTargets, proseOnlyPointers } from '../src/guidance.js';
 import type {
@@ -11,6 +14,17 @@ import type {
 } from '../src/schema.js';
 import { parseToml } from '../src/toml.js';
 import { inspectToolServers } from '../src/toolservers.js';
+
+const unreadable = vi.hoisted(() => new Map<string, string>());
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const original = await importOriginal<typeof FileSystem>();
+  const readFile = (path: string, encoding: 'utf8') => {
+    const code = unreadable.get(path);
+    if (code === undefined) return original.readFile(path, encoding);
+    return Promise.reject(Object.assign(new Error(`${code}: ${path}`), { code }));
+  };
+  return { ...original, readFile };
+});
 
 const guidance = (files: Record<string, string>) =>
   Object.entries(files).map(([path, text]) => ({ path, text, bytes: Buffer.byteLength(text) }));
@@ -388,13 +402,28 @@ describe('tool-server definitions', () => {
     ],
     ['an option', { command: 'server', args: ['--api-key', 'abcdefgh1234'] }, '--api-key'],
     ['an inline option', { command: 'server', args: ['--token=abcdefgh1234'] }, '--token'],
+    [
+      'a shell command',
+      { command: 'sh', args: ['-c', 'exec server --token abcdefgh1234'] },
+      '--token',
+    ],
+    [
+      'a shell assignment',
+      { command: 'env', args: ['bash', '-lc', 'API_TOKEN=abcdefgh1234 server'] },
+      'API_TOKEN',
+    ],
+    [
+      'a value that starts like a hint',
+      { env: { API_TOKEN: 'myStrongPassword123' } },
+      'env.API_TOKEN',
+    ],
     ['an assignment', { command: 'env', args: ['DB_PASSWORD=abcdefgh1234', 'x'] }, 'DB_PASSWORD'],
     ['a URL parameter', { url: 'https://example.invalid/mcp?api_key=abcdefgh1234' }, 'url'],
     ['a URL password', { url: 'https://user:abcdefgh1234@example.invalid/mcp' }, 'url'],
   ])('reports an inline secret in %s without its value', (_name, server, key) => {
     const found = inspect(server);
     expect(found).toEqual([`carries an inline secret in ${key}`]);
-    expect(found.join()).not.toContain('abcdefgh1234');
+    expect(found.join()).not.toMatch(/abcdefgh1234|myStrongPassword123/);
   });
 
   it.each([
@@ -402,6 +431,9 @@ describe('tool-server definitions', () => {
     ['a reference with a default', { headers: { Authorization: 'Bearer ${API_TOKEN:-none}' } }],
     ['an input prompt', { env: { API_TOKEN: '${input:api-token}' } }],
     ['a template value', { env: { API_TOKEN: '<your-token>' } }],
+    ['a hint with dashes', { env: { API_TOKEN: 'your-github-token' } }],
+    ['a hint in one word', { env: { API_TOKEN: 'changeme' } }],
+    ['a hint in camel case', { env: { API_TOKEN: 'yourApiKeyHere' } }],
     ['a variable name', { bearer_token_env_var: 'EXAMPLE_API_TOKEN' }],
     [
       'a setting that is no secret',
@@ -546,6 +578,29 @@ describe('finding results', () => {
       status: 'unknown',
       details: [expect.stringContaining('past the scanner')],
     });
+  });
+
+  it('is not clear while a tracked file fails to read', async () => {
+    const root = resolve('tests/fixtures/mature-v0.5');
+    const context = {
+      metadata: { root },
+      includedPaths: null,
+      excludedPaths: new Set<string>(),
+    } as unknown as Parameters<typeof repositoryFileReader>[0];
+    const definition = { pattern: 'AGENTS.md', format: 'json', servers_key: 'mcpServers' } as const;
+    const servers = rule({ type: 'tool_server_definitions', tool_server_files: [definition] });
+    const observed = async (code: string) => {
+      unreadable.set(resolve(root, 'AGENTS.md'), code);
+      const [finding] = await evaluateFindings([servers], repositoryFileReader({ ...context }), []);
+      unreadable.clear();
+      return finding;
+    };
+    expect(await observed('EACCES')).toMatchObject({
+      status: 'unknown',
+      details: ['AGENTS.md could not be read, so it was not checked'],
+    });
+    // A file that is gone by the time it is read is not there to check.
+    expect(await observed('ENOENT')).toMatchObject({ status: 'absent' });
   });
 
   it('is absent when nothing was found and everything was read', async () => {

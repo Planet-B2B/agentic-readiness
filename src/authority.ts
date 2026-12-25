@@ -28,7 +28,7 @@ export interface PermissionRuleFile {
   harness: PermissionHarness;
   format: RuleFormat;
   path: string;
-  /** Null when the file is too large to read. */
+  /** Null when the file is too large or cannot be read. */
   text: string | null;
 }
 
@@ -365,7 +365,7 @@ export function parsePermissionHarnesses(files: PermissionRuleFile[]): ParsedHar
 }
 
 function ruleFileRules(file: PermissionRuleFile): PermissionRule[] | string {
-  if (file.text === null) return 'is too large to read';
+  if (file.text === null) return 'is too large or cannot be read';
   return file.format === 'claude-code-settings'
     ? settingsRules(file, file.text)
     : prefixRuleFileRules(file, file.text);

@@ -46,7 +46,7 @@ export interface HarnessPreflightInput {
   unsupportedFiles: HarnessFile[];
   scripts: Map<string, string>;
   providers: HarnessProviderFiles[];
-  /** Tracked hook files and scripts too large to read, and notes about such CI files. */
+  /** Tracked hook files and scripts that were not read, and notes about such CI files. */
   unread?: Set<string>;
   unreadEntryPaths?: string[];
   sessions: HarnessSession[];
@@ -64,10 +64,13 @@ export interface HarnessPreflightResult {
 interface WiredPreflight {
   hook: HarnessHook;
   script: string;
+  args: string[];
   method: string;
 }
 
-type ScriptResolution = { script: string; shell: boolean } | { reason: string };
+type ScriptResolution =
+  | { script: string; shell: boolean; /** The words after the script. */ args: string[] }
+  | { reason: string };
 
 /** Something the scanner could not read about one harness. */
 interface HarnessProblem {
@@ -185,7 +188,7 @@ export function hookCommandScript(harness: Harness, command: string): ScriptReso
   if (otherInterpreter) {
     const script = (tokens[1] ?? '').replace(/^\.\//, '');
     return isRepositoryRelativePath(script) && !script.startsWith('-')
-      ? { script, shell: false }
+      ? { script, shell: false, args: tokens.slice(2) }
       : { reason: 'does not name a script file' };
   }
   const path = interpreter ? tokens[1] : tokens[0];
@@ -194,7 +197,8 @@ export function hookCommandScript(harness: Harness, command: string): ScriptReso
   if (!isRepositoryRelativePath(script) || (!interpreter && !path.includes('/'))) {
     return { reason: 'does not run a repository-relative script' };
   }
-  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script) };
+  const args = tokens.slice(interpreter ? 2 : 1);
+  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script), args };
 }
 
 function stripProjectDirPrefix(command: string, variables: string[]): string {
@@ -358,12 +362,12 @@ function sharesPath(first: ShellCommand, second: ShellCommand): boolean {
 function entryPathGaps(
   providers: HarnessProviderFiles[],
   harnesses: Harness[],
-  preflightScripts: Set<string>,
+  wired: WiredPreflight[],
 ): EntryPathResult {
   const results = providers.flatMap((provider) =>
     provider.files.map((file): EntryPathResult => {
       if (provider.id === 'github-actions') {
-        return githubEntryPathGaps(file, harnesses, preflightScripts);
+        return githubEntryPathGaps(file, harnesses, wired);
       }
       const problem = `${file.path} starts an agent through a CI provider this check does not parse`;
       const starts = lineLaunches(file.text, harnesses).length > 0;
@@ -384,7 +388,7 @@ interface EntryPathResult {
 function githubEntryPathGaps(
   file: HarnessFile,
   harnesses: Harness[],
-  preflightScripts: Set<string>,
+  wired: WiredPreflight[],
 ): EntryPathResult {
   let document: unknown;
   try {
@@ -398,7 +402,7 @@ function githubEntryPathGaps(
   for (const [jobId, jobValue] of Object.entries(asRecord(workflow.jobs) ?? {})) {
     const job = asRecord(jobValue) ?? {};
     const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
-    const preflights: Record<string, unknown>[] = [];
+    const preflights: PreflightStep[] = [];
     steps.forEach((step, index) => {
       const [launch] = stepLaunches(step, harnesses);
       if (launch && invalid) {
@@ -409,12 +413,18 @@ function githubEntryPathGaps(
         const where = `${file.path} job ${jobId}, ${label}`;
         judgeEntryStep(where, launch.harness.name, step, preflights, result);
       }
-      if (githubStepRunsPreflight(step, job, workflow, harnesses, preflightScripts)) {
-        preflights.push(step);
-      }
+      const sameArguments = githubStepPreflight(step, job, workflow, harnesses, wired);
+      if (sameArguments !== null) preflights.push({ step, sameArguments });
     });
   }
   return result;
+}
+
+/** An earlier step that runs the script of a wired preflight and fails when it fails. */
+interface PreflightStep {
+  step: Record<string, unknown>;
+  /** Whether it passes the script the arguments that a hook does; others may switch its checks off. */
+  sameArguments: boolean;
 }
 
 /** Records why a step that starts an agent is not stopped when an earlier preflight step fails. */
@@ -422,14 +432,21 @@ function judgeEntryStep(
   where: string,
   harness: string,
   step: Record<string, unknown>,
-  preflights: Record<string, unknown>[],
+  preflights: PreflightStep[],
   result: EntryPathResult,
 ): void {
   if (preflights.length === 0) {
     result.gaps.push(`${where} starts ${harness} without running the preflight first`);
     return;
   }
-  const afterFailure = preflights.map((preflight) => conditionAfterFailure(step.if, preflight));
+  const same = preflights.filter(({ sameArguments }) => sameArguments);
+  if (same.length === 0) {
+    result.problems.push(
+      `${where} starts ${harness} after the preflight ran with other arguments than in the hook`,
+    );
+    return;
+  }
+  const afterFailure = same.map((preflight) => conditionAfterFailure(step.if, preflight.step));
   if (afterFailure.includes('skipped')) return;
   if (afterFailure.includes('unknown')) {
     result.problems.push(
@@ -449,27 +466,34 @@ function conditionAfterFailure(condition: unknown, failed: Record<string, unknow
   });
 }
 
-/** Whether a step always runs a wired preflight and fails when that preflight fails. */
-function githubStepRunsPreflight(
+/**
+ * Whether a step that always runs a wired preflight, and fails when that preflight fails, gives it
+ * the same arguments as a hook; null when the step runs none.
+ */
+function githubStepPreflight(
   step: Record<string, unknown>,
   job: Record<string, unknown>,
   workflow: Record<string, unknown>,
   harnesses: Harness[],
-  preflightScripts: Set<string>,
-): boolean {
-  if (step.if !== undefined) return false;
-  if (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false) return false;
+  wired: WiredPreflight[],
+): boolean | null {
+  if (step.if !== undefined) return null;
+  if (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false) return null;
   const run = githubStepRun(step, job, workflow);
-  if (!run?.script || !run.atRoot) return false;
+  if (!run?.script || !run.atRoot) return null;
   const commands = inlinedCommands(run.script);
-  return commands.some(
-    (command, position) =>
-      commandFailsStep(commands, position, run.failFast) &&
-      harnesses.some((harness) => {
-        const resolution = hookCommandScript(harness, command.text.replaceAll('\\\n', ' '));
-        return 'script' in resolution && preflightScripts.has(resolution.script);
-      }),
-  );
+  const matches = commands.flatMap((command, position) => {
+    if (!commandFailsStep(commands, position, run.failFast)) return [];
+    return harnesses.flatMap((harness) => {
+      const resolution = hookCommandScript(harness, command.text.replaceAll('\\\n', ' '));
+      if (!('script' in resolution)) return [];
+      const { script, args } = resolution;
+      return wired
+        .filter((preflight) => preflight.script === script)
+        .map((preflight) => preflight.args.join('\n') === args.join('\n'));
+    });
+  });
+  return matches.length === 0 ? null : matches.includes(true);
 }
 
 /** Whether a session trusted the project settings and ran a wired hook of its harness. */
@@ -510,7 +534,10 @@ function wirePreflights(
     }
     const text = scripts.get(resolution.script);
     if (unread.has(resolution.script)) {
-      unsupported.push({ harness: hook.harness.id, text: `${where}, which is too large to read` });
+      unsupported.push({
+        harness: hook.harness.id,
+        text: `${where}, which is too large or cannot be read`,
+      });
       continue;
     }
     if (text === undefined) {
@@ -533,7 +560,8 @@ function wirePreflights(
       notes.push(`${where}, which ${blocking.reason}`);
       continue;
     }
-    wired.push({ hook, script: resolution.script, method: blocking.method });
+    const { script, args } = resolution;
+    wired.push({ hook, script, args, method: blocking.method });
   }
   return { wired, notes, unsupported };
 }
@@ -550,7 +578,7 @@ function unreadHookFiles({ harnesses, unread }: HarnessPreflightInput): HarnessP
   return harnesses.flatMap(({ id, hook_files: files, unsupported_hook_files: unsupported }) =>
     [...files, ...unsupported]
       .filter(({ path }) => unread?.has(path))
-      .map(({ path }) => ({ harness: id, text: `${path} is too large to read` })),
+      .map(({ path }) => ({ harness: id, text: `${path} is too large or cannot be read` })),
   );
 }
 
@@ -582,11 +610,7 @@ export function evaluateHarnessPreflight(input: HarnessPreflightInput): HarnessP
     };
   }
   const wiredSummary = describeWired(wired);
-  const entry = entryPathGaps(
-    input.providers,
-    input.harnesses,
-    new Set(wired.map(({ script }) => script)),
-  );
+  const entry = entryPathGaps(input.providers, input.harnesses, wired);
   entry.problems.push(...(input.unreadEntryPaths ?? []));
   if (entry.gaps.length > 0 || entry.problems.length > 0) {
     return {

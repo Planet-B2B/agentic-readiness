@@ -11,10 +11,11 @@ import { inspectToolServers, type ToolServerSource } from './toolservers.js';
 
 type TrackedText = Array<{ path: string; text: string }>;
 
-/** A tracked file that a size or count limit kept from being read. */
+/** A tracked file that was not read, because of a size or count limit or a failure. */
 export interface UnreadFile {
   path: string;
-  bytes: number;
+  /** Null when reading failed. */
+  bytes: number | null;
 }
 
 export interface TrackedFiles {
@@ -29,6 +30,7 @@ export interface FileReader {
 }
 
 export function unreadNote({ path, bytes }: UnreadFile): string {
+  if (bytes === null) return `${path} could not be read, so it was not checked`;
   return `${path} (${bytes} bytes) is past the scanner's reading limits, so it was not checked`;
 }
 
@@ -145,15 +147,18 @@ async function observeGuidanceLimits(rule: FindingRule, read: FileReader): Promi
     read.exactly(settingPaths),
   ]);
   // The size alone decides this finding, so guidance too large to read still counts.
-  const unread = guidance.unread.map(({ path, bytes }) => ({ path, bytes, text: '' }));
+  const tooLarge = guidance.unread.flatMap(({ path, bytes }) =>
+    bytes === null ? [] : [{ path, bytes, text: '' }],
+  );
+  const failed = guidance.unread.filter(({ bytes }) => bytes === null);
   const observation = guidanceOverLimit(
     rule.guidance_limits,
-    [...guidance.files, ...unread],
+    [...guidance.files, ...tooLarge],
     new Map(settings.files.map(({ path, text }) => [path, text])),
   );
   return {
     ...observation,
-    problems: [...observation.problems, ...settings.unread.map(unreadNote)],
+    problems: [...observation.problems, ...[...settings.unread, ...failed].map(unreadNote)],
     clear: 'No always-loaded guidance exceeds a load limit declared by an adapter',
   };
 }

@@ -191,18 +191,20 @@ export function outputTarget({ redirects, after, blocks }: ShellCommand): string
   const piped = after === '|' || blocks.some(({ followedBy }) => followedBy === '|');
   let output = piped ? 'pipe' : 'stdout';
   let errors = 'stderr';
-  const destination = (target: string): string => {
-    if (target === '1' || target === '/dev/stdout') return output;
-    return target === '2' || target === '/dev/stderr' ? errors : target;
+  // A number names a descriptor only after `>&`; `> 1` writes to a file with that name.
+  const destination = (operator: string, target: string): string => {
+    const descriptor = operator.endsWith('>&') ? target : null;
+    if (descriptor === '1' || target === '/dev/stdout') return output;
+    return descriptor === '2' || target === '/dev/stderr' ? errors : `file ${target}`;
   };
   for (const { operator, target } of redirects) {
     if (operator.startsWith('&>')) {
-      output = target;
-      errors = target;
+      output = destination(operator, target);
+      errors = output;
     } else if (/^1?>/u.test(operator)) {
-      output = destination(target);
+      output = destination(operator, target);
     } else if (operator.startsWith('2>')) {
-      errors = destination(target);
+      errors = destination(operator, target);
     }
   }
   return output;
@@ -217,17 +219,26 @@ export function printedText({ words, hereDocuments }: ShellCommand): string | nu
   if (name === 'cat' && rest.every((word) => word === '-')) return hereDocuments.at(-1) ?? null;
   if (name === 'echo') {
     const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
-    return from < 0 ? '' : rest.slice(from).join(' ');
+    if (from < 0) return '';
+    const text = rest.slice(from).join(' ');
+    // The escapes that `-e` switches on are not worked out here.
+    return rest.slice(0, from).some((word) => word.includes('e')) && text.includes('\\')
+      ? null
+      : text;
   }
   if (name !== 'printf') return null;
   const [format = '', ...values] = rest[0] === '--' ? rest.slice(1) : rest;
   return format.startsWith('-') ? null : formattedText(format, values);
 }
 
-/** What `printf` makes of plain `%s` and `%b`; it repeats the format while values are left. */
+/**
+ * What `printf` makes of plain `%s` and `%b`; it repeats the format while values are left. Null for
+ * other conversions, and for the escapes that `%b` reads in its values.
+ */
 function formattedText(format: string, values: string[]): string | null {
-  const conversions = format.match(/%./gu) ?? [];
+  const conversions: string[] = format.match(/%./gu) ?? [];
   if (conversions.some((conversion) => !['%%', '%s', '%b'].includes(conversion))) return null;
+  if (conversions.includes('%b') && values.some((value) => value.includes('\\'))) return null;
   const perPass = conversions.filter((conversion) => conversion !== '%%').length;
   const passes = perPass === 0 ? 1 : Math.max(1, Math.ceil(values.length / perPass));
   const text = format.replace(/\\([\\"nt])/gu, (_match, escaped: string) => {
@@ -548,6 +559,7 @@ class StructureReader {
   private blockCount = 0;
   private connector: ShellConnector = '';
   private pendingFunction: string | null = null;
+  private readonly functions = new Set<string>();
   private negated = false;
   /** The fixed result of the `&&`/`||` list read so far, if it has one. */
   private listResult: boolean | null = null;
@@ -823,7 +835,9 @@ class StructureReader {
     const opens =
       (token?.type === 'word' && token.value === '{') ||
       (token?.type === 'operator' && token.value === '(');
-    if (!opens) throw new UnsupportedShell();
+    // Which of two definitions a call runs depends on the path the script takes.
+    if (!opens || this.functions.has(name)) throw new UnsupportedShell();
+    this.functions.add(name);
     this.pendingFunction = name;
   }
 
@@ -989,30 +1003,19 @@ function endsScript({ words }: ShellCommand, exiting: ReadonlySet<string>): bool
   return name === 'exit' || (name === 'exec' && words.length > 1) || exiting.has(name);
 }
 
-/** The functions that end the script whenever they are called, in every definition of the name. */
+/** The functions that end the script whenever they are called. */
 function exitingFunctions(commands: ShellCommand[], known: ReadonlySet<string>): Set<string> {
-  const definitions = new Map<number, { name: string; exits: boolean; returns: boolean }>();
-  for (const command of commands) {
+  const exiting = new Set<string>();
+  const returning = new Set<string>();
+  for (const command of commands.filter(({ live }) => live)) {
     const block = command.blocks.filter(({ kind }) => kind === 'function').at(-1);
     if (!block?.name) continue;
-    const definition = definitions.get(block.id) ?? {
-      name: block.name,
-      exits: false,
-      returns: false,
-    };
-    definitions.set(block.id, definition);
-    if (!command.live) continue;
     // A `return` that may run first leaves the function without ending the script.
-    definition.returns ||= command.words[0] === 'return' && !definition.exits;
+    if (command.words[0] === 'return') returning.add(block.name);
     const direct = command.blocks.at(-1) === block && runsUnconditionally(command);
-    definition.exits ||= direct && !definition.returns && endsScript(command, known);
+    if (direct && !returning.has(block.name) && endsScript(command, known)) exiting.add(block.name);
   }
-  const all = [...definitions.values()];
-  return new Set(
-    all
-      .map(({ name }) => name)
-      .filter((name) => all.every((other) => other.name !== name || other.exits)),
-  );
+  return exiting;
 }
 
 function enclosingFunction({ blocks }: ShellCommand): string | null {

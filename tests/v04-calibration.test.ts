@@ -5051,6 +5051,7 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     [
       ['stderr-redirect-without-any-output', 'not_met', 'true >&2'],
       ['stderr-redirect-with-an-empty-message', 'not_met', 'echo "" >&2'],
+      ['stderr-file-named-like-its-descriptor', 'not_met', 'echo "node is not installed" >2'],
       ['stderr-from-a-command-that-may-print-nothing', 'unknown', 'node --version >&2'],
       ['stderr-from-a-here-document', 'met', "cat >&2 <<'EOF'\nnode is not installed\nEOF"],
     ] as const
@@ -5086,6 +5087,17 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
   ...(
     [
       ['printed-before-its-assignment', 'not_met', ['echo "$payload"', 'payload=$block']],
+      ['written-to-a-file-named-like-a-descriptor', 'not_met', ['echo "$block" >1']],
+      ['sent-to-its-own-descriptor', 'met', ['echo "$block" >&1']],
+      ['with-an-escape-that-echo-reads', 'unknown', ['echo -e "$escaped"']],
+      ['with-an-escape-that-echo-keeps', 'met', ['echo "$escaped"']],
+      ['with-an-escape-that-printf-reads', 'unknown', ['printf \'%b\' "$escaped"']],
+      ['with-an-escape-that-printf-keeps', 'met', ['printf \'%s\' "$escaped"']],
+      [
+        'in-a-function-that-is-replaced',
+        'unknown',
+        ['fail() { echo "$block"; }', 'fail() { :; }', 'fail'],
+      ],
       [
         'overwritten-by-another',
         'not_met',
@@ -5162,6 +5174,7 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     v05PreflightScriptCase(`decision-${id}`, status, [
       'block=\'{"decision":"block","reason":"node is not installed"}\'',
       'allow=\'{"decision":"allow"}\'',
+      'escaped=\'{"decision":"block","reason":"node\\nis missing"}\'',
       ...lines,
     ]),
   ),
@@ -5325,6 +5338,19 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     ]),
     'met',
     [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  ...(
+    [
+      ['other-arguments', 'unknown', `${v05PreflightCommand} --skip`],
+      ['the-same-arguments', 'met', `./${v05PreflightCommand.replace(/^\S+ /u, '')}`],
+    ] as const
+  ).map(([id, status, run]) =>
+    v05HarnessCase(
+      `ci-preflight-with-${id}`,
+      v05CiPreflight([`- run: ${run}`, `- run: ${v05AgentRun}`]),
+      status,
+      [v05Session('UserPromptSubmit', v05PreflightCommand)],
+    ),
   ),
   v05HarnessCase(
     'ci-preflight-in-a-shell-that-continues',

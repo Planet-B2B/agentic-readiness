@@ -123,7 +123,7 @@ interface SearchableFile {
 
 interface SearchableFiles {
   files: SearchableFile[];
-  tooLarge: UnreadFile[];
+  unread: UnreadFile[];
   /** Paths past the limit on the number of files. */
   overCount: string[];
 }
@@ -320,17 +320,21 @@ async function searchableFiles(
   return read;
 }
 
-/** Files with their letter case, and the matching ones a size or count limit left unread. */
+/** Files with their letter case, and the matching ones that a limit or a failure left unread. */
 async function trackedFiles(context: RepositoryContext, patterns: string[]): Promise<TrackedFiles> {
   if (patterns.length === 0) return { files: [], unread: [] };
-  const { files, tooLarge, overCount } = await searchableFiles(context, patterns, undefined, true);
+  const { files, unread, overCount } = await searchableFiles(context, patterns, undefined, true);
   const sizes = await Promise.all(
-    overCount.map(async (path) => {
-      const file = await readableFile(context.metadata.root, path).catch(() => null);
-      return file ? [{ path, bytes: file.size }] : [];
+    overCount.map(async (path): Promise<UnreadFile[]> => {
+      try {
+        const file = await readableFile(context.metadata.root, path);
+        return file ? [{ path, bytes: file.size }] : [];
+      } catch (error) {
+        return isMissing(error) ? [] : [{ path, bytes: null }];
+      }
     }),
   );
-  return { files, unread: [...tooLarge, ...sizes.flat()] };
+  return { files, unread: [...unread, ...sizes.flat()] };
 }
 
 function trackedFilesAt(context: RepositoryContext, paths: string[]): Promise<TrackedFiles> {
@@ -359,7 +363,7 @@ async function readSearchableFilesUncached(
     ? await prioritizedMatches(context, patterns, maxFilesPerPattern)
     : await matches(context, patterns);
   const files: SearchableFile[] = [];
-  const tooLarge: UnreadFile[] = [];
+  const unread: UnreadFile[] = [];
   const seenCanonicalPaths = new Set<string>();
   const readCandidate = (path: string, remainingBytes: number) =>
     readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
@@ -369,13 +373,13 @@ async function readSearchableFilesUncached(
     const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes); // NOSONAR
     if (!candidate) continue;
     if (candidate.text === null) {
-      tooLarge.push({ path, bytes: candidate.size });
+      unread.push({ path, bytes: candidate.size });
       continue;
     }
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
   }
-  return { files, tooLarge, overCount: matched.slice(maxContentFiles) };
+  return { files, unread, overCount: matched.slice(maxContentFiles) };
 }
 
 /** A regular, non-empty file inside the root; null for links and for anything else. */
@@ -392,14 +396,18 @@ async function readableFile(
   return { canonicalPath, size: metadata.size };
 }
 
-/** The text is null when a size limit keeps the file from being read. */
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+/** The text is null when the file was not read: past a size limit, or without a size on a failure. */
 async function readSearchableFile(
   root: string,
   path: string,
   preserveCase: boolean,
   seenCanonicalPaths: Set<string>,
   remainingBytes: number,
-): Promise<{ size: number; text: string | null } | null> {
+): Promise<{ size: number; text: string } | { size: number | null; text: null } | null> {
   try {
     const file = await readableFile(root, path);
     if (!file || seenCanonicalPaths.has(file.canonicalPath)) return null;
@@ -409,9 +417,9 @@ async function readSearchableFile(
     if (isGeneratedAssessment(rawText)) return null;
     seenCanonicalPaths.add(canonicalPath);
     return { size, text: preserveCase ? rawText : rawText.toLowerCase() };
-  } catch {
-    // Races, unreadable files, and binary content are unavailable evidence.
-    return null;
+  } catch (error) {
+    // A file that is gone by now is no evidence; one that cannot be read is unavailable evidence.
+    return isMissing(error) ? null : { size: null, text: null };
   }
 }
 

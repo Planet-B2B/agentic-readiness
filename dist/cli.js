@@ -2112,7 +2112,7 @@ function parsePermissionHarnesses(files) {
   return [...byHarness.values()];
 }
 function ruleFileRules(file) {
-  if (file.text === null) return "is too large to read";
+  if (file.text === null) return "is too large or cannot be read";
   return file.format === "claude-code-settings" ? settingsRules(file, file.text) : prefixRuleFileRules(file, file.text);
 }
 function settingsRules(file, text) {
@@ -3261,18 +3261,19 @@ function outputTarget({ redirects, after, blocks }) {
   const piped = after === "|" || blocks.some(({ followedBy }) => followedBy === "|");
   let output = piped ? "pipe" : "stdout";
   let errors = "stderr";
-  const destination = (target) => {
-    if (target === "1" || target === "/dev/stdout") return output;
-    return target === "2" || target === "/dev/stderr" ? errors : target;
+  const destination = (operator, target) => {
+    const descriptor = operator.endsWith(">&") ? target : null;
+    if (descriptor === "1" || target === "/dev/stdout") return output;
+    return descriptor === "2" || target === "/dev/stderr" ? errors : `file ${target}`;
   };
   for (const { operator, target } of redirects) {
     if (operator.startsWith("&>")) {
-      output = target;
-      errors = target;
+      output = destination(operator, target);
+      errors = output;
     } else if (/^1?>/u.test(operator)) {
-      output = destination(target);
+      output = destination(operator, target);
     } else if (operator.startsWith("2>")) {
-      errors = destination(target);
+      errors = destination(operator, target);
     }
   }
   return output;
@@ -3282,7 +3283,9 @@ function printedText({ words, hereDocuments }) {
   if (name === "cat" && rest.every((word) => word === "-")) return hereDocuments.at(-1) ?? null;
   if (name === "echo") {
     const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
-    return from < 0 ? "" : rest.slice(from).join(" ");
+    if (from < 0) return "";
+    const text = rest.slice(from).join(" ");
+    return rest.slice(0, from).some((word) => word.includes("e")) && text.includes("\\") ? null : text;
   }
   if (name !== "printf") return null;
   const [format = "", ...values] = rest[0] === "--" ? rest.slice(1) : rest;
@@ -3291,6 +3294,7 @@ function printedText({ words, hereDocuments }) {
 function formattedText(format, values) {
   const conversions = format.match(/%./gu) ?? [];
   if (conversions.some((conversion) => !["%%", "%s", "%b"].includes(conversion))) return null;
+  if (conversions.includes("%b") && values.some((value) => value.includes("\\"))) return null;
   const perPass = conversions.filter((conversion) => conversion !== "%%").length;
   const passes = perPass === 0 ? 1 : Math.max(1, Math.ceil(values.length / perPass));
   const text = format.replace(/\\([\\"nt])/gu, (_match, escaped) => {
@@ -3571,6 +3575,7 @@ var StructureReader = class {
   blockCount = 0;
   connector = "";
   pendingFunction = null;
+  functions = /* @__PURE__ */ new Set();
   negated = false;
   /** The fixed result of the `&&`/`||` list read so far, if it has one. */
   listResult = null;
@@ -3804,7 +3809,8 @@ var StructureReader = class {
       token = this.tokens[this.position];
     }
     const opens = token?.type === "word" && token.value === "{" || token?.type === "operator" && token.value === "(";
-    if (!opens) throw new UnsupportedShell();
+    if (!opens || this.functions.has(name)) throw new UnsupportedShell();
+    this.functions.add(name);
     this.pendingFunction = name;
   }
   simpleCommand() {
@@ -3942,25 +3948,16 @@ function endsScript({ words }, exiting) {
   return name === "exit" || name === "exec" && words.length > 1 || exiting.has(name);
 }
 function exitingFunctions(commands, known) {
-  const definitions = /* @__PURE__ */ new Map();
-  for (const command of commands) {
+  const exiting = /* @__PURE__ */ new Set();
+  const returning = /* @__PURE__ */ new Set();
+  for (const command of commands.filter(({ live }) => live)) {
     const block = command.blocks.filter(({ kind }) => kind === "function").at(-1);
     if (!block?.name) continue;
-    const definition = definitions.get(block.id) ?? {
-      name: block.name,
-      exits: false,
-      returns: false
-    };
-    definitions.set(block.id, definition);
-    if (!command.live) continue;
-    definition.returns ||= command.words[0] === "return" && !definition.exits;
+    if (command.words[0] === "return") returning.add(block.name);
     const direct = command.blocks.at(-1) === block && runsUnconditionally(command);
-    definition.exits ||= direct && !definition.returns && endsScript(command, known);
+    if (direct && !returning.has(block.name) && endsScript(command, known)) exiting.add(block.name);
   }
-  const all = [...definitions.values()];
-  return new Set(
-    all.map(({ name }) => name).filter((name) => all.every((other) => other.name !== name || other.exits))
-  );
+  return exiting;
 }
 function enclosingFunction({ blocks }) {
   return blocks.filter(({ kind }) => kind === "function").at(-1)?.name ?? null;
@@ -5455,7 +5452,8 @@ function inspectToolServers(sources, launchers) {
         (command) => unpinnedPackage(command, launchers) ?? []
       );
       for (const unpinned of new Set(packages)) report.issues.push(`${label} runs ${unpinned}`);
-      for (const key of new Set(inlineSecretKeys(server))) {
+      const secrets = [...inlineSecretKeys(server), ...scriptSecretKeys(commandTokens(server))];
+      for (const key of new Set(secrets)) {
         report.issues.push(`${label} carries an inline secret in ${key}`);
       }
     }
@@ -5564,6 +5562,15 @@ function inlineSecretKeys(server) {
   }
   return keys;
 }
+function scriptSecretKeys(tokens) {
+  const shell = tokens.findIndex((token) => inlineShells.test(executableName(token)));
+  const flag = tokens.findIndex((token, index) => index > shell && /^-[a-z]*c$/.test(token));
+  const script = shell < 0 || flag < 0 ? null : parseShell(tokens[flag + 1] ?? "");
+  if (!script) return [];
+  return liveCommands(script).flatMap(
+    ({ assignments, words }) => argumentSecretKeys("args", [...assignments, ...words])
+  );
+}
 function nestedSecretKeys(key, settings) {
   return Object.entries(settings).filter(
     ([name, entry]) => typeof entry === "string" && (isInlineSecret(name, entry) || urlCarriesSecret(entry))
@@ -5599,11 +5606,12 @@ function namesSecret(key) {
   if (secretWords.has(last)) return true;
   return last === "key" && keyQualifiers.has(words.at(-2) ?? "");
 }
+var placeholder = /^(?:your|my|insert|replace|change)(?:(?:[-_ ][a-z]+)+|(?:api|auth|here|it|key|me|password|secret|token|this|value|with)+)$/i;
 function isLiteral(value) {
   const text = value.trim();
   if (text === "") return false;
   if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^<>]+>|\$\(|op:\/\//i.test(text)) return false;
-  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change).*)$/i.test(text);
+  return !/^(?:x+|\*+|\.{3})$/i.test(text) && !placeholder.test(text);
 }
 function urlCarriesSecret(value) {
   let url;
@@ -5626,6 +5634,7 @@ function decodeSafely(value) {
 
 // src/findings.ts
 function unreadNote({ path, bytes }) {
+  if (bytes === null) return `${path} could not be read, so it was not checked`;
   return `${path} (${bytes} bytes) is past the scanner's reading limits, so it was not checked`;
 }
 var detailLimit = 20;
@@ -5708,15 +5717,18 @@ async function observeGuidanceLimits(rule, read) {
     readGuidance(read, names),
     read.exactly(settingPaths)
   ]);
-  const unread = guidance.unread.map(({ path, bytes }) => ({ path, bytes, text: "" }));
+  const tooLarge = guidance.unread.flatMap(
+    ({ path, bytes }) => bytes === null ? [] : [{ path, bytes, text: "" }]
+  );
+  const failed = guidance.unread.filter(({ bytes }) => bytes === null);
   const observation = guidanceOverLimit(
     rule.guidance_limits,
-    [...guidance.files, ...unread],
+    [...guidance.files, ...tooLarge],
     new Map(settings.files.map(({ path, text }) => [path, text]))
   );
   return {
     ...observation,
-    problems: [...observation.problems, ...settings.unread.map(unreadNote)],
+    problems: [...observation.problems, ...[...settings.unread, ...failed].map(unreadNote)],
     clear: "No always-loaded guidance exceeds a load limit declared by an adapter"
   };
 }
@@ -6064,7 +6076,7 @@ function hookCommandScript(harness, command) {
   const otherInterpreter = /^(?:python3?|node|tsx|ruby|perl|pwsh|deno|bun)$/.test(tokens[0] ?? "");
   if (otherInterpreter) {
     const script2 = (tokens[1] ?? "").replace(/^\.\//, "");
-    return isRepositoryRelativePath(script2) && !script2.startsWith("-") ? { script: script2, shell: false } : { reason: "does not name a script file" };
+    return isRepositoryRelativePath(script2) && !script2.startsWith("-") ? { script: script2, shell: false, args: tokens.slice(2) } : { reason: "does not name a script file" };
   }
   const path = interpreter ? tokens[1] : tokens[0];
   if (!path || path.startsWith("-")) return { reason: "does not name a script file" };
@@ -6072,7 +6084,8 @@ function hookCommandScript(harness, command) {
   if (!isRepositoryRelativePath(script) || !interpreter && !path.includes("/")) {
     return { reason: "does not run a repository-relative script" };
   }
-  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script) };
+  const args = tokens.slice(interpreter ? 2 : 1);
+  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script), args };
 }
 function stripProjectDirPrefix(command, variables) {
   let result2 = command;
@@ -6185,11 +6198,11 @@ function sharesPath(first, second) {
   const inFunction = first.blocks.some(({ kind }) => kind === "function");
   return inFunction || first.blocks.length === second.blocks.length;
 }
-function entryPathGaps(providers, harnesses, preflightScripts) {
+function entryPathGaps(providers, harnesses, wired) {
   const results = providers.flatMap(
     (provider) => provider.files.map((file) => {
       if (provider.id === "github-actions") {
-        return githubEntryPathGaps(file, harnesses, preflightScripts);
+        return githubEntryPathGaps(file, harnesses, wired);
       }
       const problem = `${file.path} starts an agent through a CI provider this check does not parse`;
       const starts = lineLaunches(file.text, harnesses).length > 0;
@@ -6201,7 +6214,7 @@ function entryPathGaps(providers, harnesses, preflightScripts) {
     problems: results.flatMap(({ problems }) => problems)
   };
 }
-function githubEntryPathGaps(file, harnesses, preflightScripts) {
+function githubEntryPathGaps(file, harnesses, wired) {
   let document;
   try {
     document = parse4(file.text, { maxAliasCount: 50 });
@@ -6224,9 +6237,8 @@ function githubEntryPathGaps(file, harnesses, preflightScripts) {
         const where = `${file.path} job ${jobId}, ${label}`;
         judgeEntryStep(where, launch.harness.name, step, preflights, result2);
       }
-      if (githubStepRunsPreflight(step, job, workflow, harnesses, preflightScripts)) {
-        preflights.push(step);
-      }
+      const sameArguments = githubStepPreflight(step, job, workflow, harnesses, wired);
+      if (sameArguments !== null) preflights.push({ step, sameArguments });
     });
   }
   return result2;
@@ -6236,7 +6248,14 @@ function judgeEntryStep(where, harness, step, preflights, result2) {
     result2.gaps.push(`${where} starts ${harness} without running the preflight first`);
     return;
   }
-  const afterFailure = preflights.map((preflight) => conditionAfterFailure(step.if, preflight));
+  const same = preflights.filter(({ sameArguments }) => sameArguments);
+  if (same.length === 0) {
+    result2.problems.push(
+      `${where} starts ${harness} after the preflight ran with other arguments than in the hook`
+    );
+    return;
+  }
+  const afterFailure = same.map((preflight) => conditionAfterFailure(step.if, preflight.step));
   if (afterFailure.includes("skipped")) return;
   if (afterFailure.includes("unknown")) {
     result2.problems.push(
@@ -6254,18 +6273,22 @@ function conditionAfterFailure(condition, failed) {
     value: (path) => results.has(path) ? "failure" : void 0
   });
 }
-function githubStepRunsPreflight(step, job, workflow, harnesses, preflightScripts) {
-  if (step.if !== void 0) return false;
-  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return false;
+function githubStepPreflight(step, job, workflow, harnesses, wired) {
+  if (step.if !== void 0) return null;
+  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return null;
   const run = githubStepRun(step, job, workflow);
-  if (!run?.script || !run.atRoot) return false;
+  if (!run?.script || !run.atRoot) return null;
   const commands = inlinedCommands(run.script);
-  return commands.some(
-    (command, position) => commandFailsStep(commands, position, run.failFast) && harnesses.some((harness) => {
+  const matches3 = commands.flatMap((command, position) => {
+    if (!commandFailsStep(commands, position, run.failFast)) return [];
+    return harnesses.flatMap((harness) => {
       const resolution = hookCommandScript(harness, command.text.replaceAll("\\\n", " "));
-      return "script" in resolution && preflightScripts.has(resolution.script);
-    })
-  );
+      if (!("script" in resolution)) return [];
+      const { script, args } = resolution;
+      return wired.filter((preflight) => preflight.script === script).map((preflight) => preflight.args.join("\n") === args.join("\n"));
+    });
+  });
+  return matches3.length === 0 ? null : matches3.includes(true);
 }
 function sessionConfirms(session, wired) {
   return session.project_settings_trusted && wired.some(
@@ -6292,7 +6315,10 @@ function wirePreflights(hooks, scripts, unread) {
     }
     const text = scripts.get(resolution.script);
     if (unread.has(resolution.script)) {
-      unsupported.push({ harness: hook.harness.id, text: `${where}, which is too large to read` });
+      unsupported.push({
+        harness: hook.harness.id,
+        text: `${where}, which is too large or cannot be read`
+      });
       continue;
     }
     if (text === void 0) {
@@ -6315,7 +6341,8 @@ function wirePreflights(hooks, scripts, unread) {
       notes.push(`${where}, which ${blocking.reason}`);
       continue;
     }
-    wired.push({ hook, script: resolution.script, method: blocking.method });
+    const { script, args } = resolution;
+    wired.push({ hook, script, args, method: blocking.method });
   }
   return { wired, notes, unsupported };
 }
@@ -6328,7 +6355,7 @@ function neutralisedHookNotes(hooks) {
 }
 function unreadHookFiles({ harnesses, unread }) {
   return harnesses.flatMap(
-    ({ id, hook_files: files, unsupported_hook_files: unsupported }) => [...files, ...unsupported].filter(({ path }) => unread?.has(path)).map(({ path }) => ({ harness: id, text: `${path} is too large to read` }))
+    ({ id, hook_files: files, unsupported_hook_files: unsupported }) => [...files, ...unsupported].filter(({ path }) => unread?.has(path)).map(({ path }) => ({ harness: id, text: `${path} is too large or cannot be read` }))
   );
 }
 function evaluateHarnessPreflight(input) {
@@ -6358,11 +6385,7 @@ function evaluateHarnessPreflight(input) {
     };
   }
   const wiredSummary = describeWired(wired);
-  const entry = entryPathGaps(
-    input.providers,
-    input.harnesses,
-    new Set(wired.map(({ script }) => script))
-  );
+  const entry = entryPathGaps(input.providers, input.harnesses, wired);
   entry.problems.push(...input.unreadEntryPaths ?? []);
   if (entry.gaps.length > 0 || entry.problems.length > 0) {
     return {
@@ -7126,14 +7149,18 @@ async function searchableFiles(context, patterns, maxFilesPerPattern, preserveCa
 }
 async function trackedFiles(context, patterns) {
   if (patterns.length === 0) return { files: [], unread: [] };
-  const { files, tooLarge, overCount } = await searchableFiles(context, patterns, void 0, true);
+  const { files, unread, overCount } = await searchableFiles(context, patterns, void 0, true);
   const sizes = await Promise.all(
     overCount.map(async (path) => {
-      const file = await readableFile(context.metadata.root, path).catch(() => null);
-      return file ? [{ path, bytes: file.size }] : [];
+      try {
+        const file = await readableFile(context.metadata.root, path);
+        return file ? [{ path, bytes: file.size }] : [];
+      } catch (error) {
+        return isMissing(error) ? [] : [{ path, bytes: null }];
+      }
     })
   );
-  return { files, unread: [...tooLarge, ...sizes.flat()] };
+  return { files, unread: [...unread, ...sizes.flat()] };
 }
 function trackedFilesAt(context, paths) {
   return trackedFiles(
@@ -7151,7 +7178,7 @@ async function readSearchableFilesUncached(context, patterns, maxFilesPerPattern
   const root = context.metadata.root;
   const matched = maxFilesPerPattern ? await prioritizedMatches(context, patterns, maxFilesPerPattern) : await matches2(context, patterns);
   const files = [];
-  const tooLarge = [];
+  const unread = [];
   const seenCanonicalPaths = /* @__PURE__ */ new Set();
   const readCandidate = (path, remainingBytes) => readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
@@ -7159,13 +7186,13 @@ async function readSearchableFilesUncached(context, patterns, maxFilesPerPattern
     const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes);
     if (!candidate) continue;
     if (candidate.text === null) {
-      tooLarge.push({ path, bytes: candidate.size });
+      unread.push({ path, bytes: candidate.size });
       continue;
     }
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
   }
-  return { files, tooLarge, overCount: matched.slice(maxContentFiles) };
+  return { files, unread, overCount: matched.slice(maxContentFiles) };
 }
 async function readableFile(root, path) {
   const requestedPath = resolve3(root, path);
@@ -7175,6 +7202,9 @@ async function readableFile(root, path) {
   const metadata = await stat(canonicalPath);
   if (!metadata.isFile() || metadata.size === 0) return null;
   return { canonicalPath, size: metadata.size };
+}
+function isMissing(error) {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 async function readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes) {
   try {
@@ -7186,8 +7216,8 @@ async function readSearchableFile(root, path, preserveCase, seenCanonicalPaths, 
     if (isGeneratedAssessment(rawText)) return null;
     seenCanonicalPaths.add(canonicalPath);
     return { size, text: preserveCase ? rawText : rawText.toLowerCase() };
-  } catch {
-    return null;
+  } catch (error) {
+    return isMissing(error) ? null : { size: null, text: null };
   }
 }
 async function prioritizedMatches(context, patterns, maxFilesPerPattern) {
@@ -9051,12 +9081,12 @@ function normalizedQualifierPhrase(value) {
 }
 function hasPrecedingPlaceholder(prefix) {
   const normalized = normalizedQualifierPhrase(prefix);
-  for (const placeholder of semanticPlaceholderQualifiers) {
-    const index = normalized.lastIndexOf(placeholder);
+  for (const placeholder2 of semanticPlaceholderQualifiers) {
+    const index = normalized.lastIndexOf(placeholder2);
     if (index < 0) continue;
     const preceding = normalized[index - 1] ?? "";
     if (/[a-z0-9_]/i.test(preceding)) continue;
-    const trailingWords = normalized.slice(index + placeholder.length).trim().split(/\s+/);
+    const trailingWords = normalized.slice(index + placeholder2.length).trim().split(/\s+/);
     if (trailingWords.length <= 2 && trailingWords.every(isQualifierBridgeWord)) return true;
   }
   return false;
@@ -9084,7 +9114,7 @@ function hasFollowingPlaceholder(suffix) {
   }
   if (normalized.startsWith("explicitly ")) normalized = normalized.slice("explicitly ".length);
   return semanticPlaceholderQualifiers.some(
-    (placeholder) => normalized === placeholder || normalized.startsWith(`${placeholder} `)
+    (placeholder2) => normalized === placeholder2 || normalized.startsWith(`${placeholder2} `)
   );
 }
 function hasNonHumanAuthorityPrefix(prefix, term) {

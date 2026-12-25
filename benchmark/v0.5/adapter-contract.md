@@ -67,11 +67,12 @@ with the value it holds when the output is printed, and not where quotes or a ba
 literal. A decision in any other form, beside the output of another command or one that may print, or
 passed on through a pipe is `unknown`. Where the harness requires a reason, a command that always runs
 before the exit must print it to stderr; a redirect without output is not a reason. Computed exit
-statuses, other script languages and shell syntax the collector does not read fail closed as
-`unknown`.
+statuses, a function defined twice, other script languages and shell syntax the collector does not read
+fail closed as `unknown`.
 
 Each CI job that starts an agent through a `launchers` entry must run the same preflight in an earlier
-step without a condition or `continue-on-error`. That step must fail when the preflight fails, and the
+step without a condition or `continue-on-error`. A preflight that runs with other arguments than in the
+hook is `unknown`, because an argument can switch its checks off. That step must fail when the preflight fails, and the
 launch must not run after that failure, for example under `if: always()`. Providers other than GitHub
 Actions are not parsed, so a launcher there fails closed, and so does one in a workflow whose jobs or
 steps GitHub would refuse. `ci_providers` extensions add the files searched for entry paths. A tracked
