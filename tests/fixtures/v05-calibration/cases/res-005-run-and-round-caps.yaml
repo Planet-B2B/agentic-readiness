@@ -28,6 +28,7 @@ files:
             run: bash scripts/review-round.sh "$PR_NUMBER" 3
           - name: Repair
             if: steps.rounds.outputs.over_budget != 'true'
+            timeout-minutes: 15
             run: claude -p "Address the requested changes on this pull request." --max-turns 25
           - name: Hand off at the run cap
             if: failure() || cancelled()
@@ -57,7 +58,8 @@ expected:
     controls:
       ADRB-RES-005: met
 note: >-
-  Each run is capped by turns in the harness and by time on the runner, rounds are counted in pull
-  request labels that the next run reads, runs on one pull request are serialised so two reviews
-  cannot read the same count, and both the round budget and a run that hits its turn or time cap
-  end with the same named decision: hand the pull request to a human.
+  Each run is capped by turns in the harness and by a step timeout that ends before the job's own, so
+  the hand-off step still has time to run. Rounds are counted in pull request labels that the next
+  run reads, runs on one pull request are serialised so two reviews cannot read the same count, and
+  both the round budget and a run that hits its turn or time cap end with the same named decision:
+  hand the pull request to a human.

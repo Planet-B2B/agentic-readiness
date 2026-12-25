@@ -118,6 +118,8 @@ Each step that starts an agent through a launcher needs three things:
    cap, and a `timeout-minutes` expression fails closed as `unknown`.
 2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose `if` runs it
    on `failure()`, `cancelled()` or `always()`, and whose command or inputs contain a decision term.
+   Prefer a step timeout shorter than the job's: it ends only that step, while the platform may stop
+   the whole job, the decision step included, at a job timeout.
 3. A round gate, when an event that review or check activity raises can start the workflow
    (`check_run`, `check_suite`, `issue_comment`, `pull_request_review`,
    `pull_request_review_comment`, `workflow_run`): an earlier step without a condition or
