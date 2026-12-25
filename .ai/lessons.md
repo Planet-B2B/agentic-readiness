@@ -471,7 +471,7 @@ explicit evidence inputs continue to fail closed with a clear version-specific e
 
 ## 2026-07-17 — Measure the harness, not the model label
 
-**Context.** Constellation's cross-model review results changed materially with checkout fidelity,
+**Context.** In a pilot, cross-model review results changed materially with checkout fidelity,
 repository grounding, sandbox policy, deduplication, and bounded tool use even when the underlying
 model family stayed constant.
 
