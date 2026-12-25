@@ -28,7 +28,8 @@ These additions exist only in v0.5 and later catalogs; the loader rejects them i
   runtime pin files its key may hash. A step guarded by `steps.<id>.<hit output> != 'true'` keeps
   its place only when `<id>` is an earlier, unconditional step of that action that restores an
   installed path, is not lookup-only, and has a key that hashes a listed lockfile and also hashes a
-  runtime pin file or references a version output of an earlier runtime setup step. Any other
+  runtime pin file or references a version output of an earlier runtime setup step. Only what the
+  key's `${{ }}` expressions always evaluate counts, not the same text outside them. Any other
   cache-miss guard excludes the step, with its own reason in the report.
 
 ### Harness configuration evidence in v0.5
@@ -56,8 +57,11 @@ agent-harness settings and CI workflows structurally and executes nothing. Its f
 A hook counts only when its command runs one repository-relative, tracked script with no compound
 operators, redirection or unresolved variables. The collector reads the commands a shell script can
 reach: comments, functions nothing calls, branches that never run and code after the script has ended
-do not count. A shell script blocks when every non-zero `exit` uses the blocking code or, without such
-an exit, when it prints a structured decision the event accepts to standard output. Where the harness
+do not count, and an `exit` in a subshell, pipeline or background list does not end the script. A shell
+script blocks when every non-zero `exit` uses the blocking code or, without such an exit, when it prints
+a structured decision the event accepts to standard output: one JSON object from `echo`, `printf`, a
+here-document or `jq -n`. A decision in any other form, or passed on through a pipe, is `unknown`. Where
+the harness
 requires a reason, a command that always runs before the exit must print it to stderr; a redirect
 without output is not a reason. Computed exit
 statuses, other script languages and shell syntax the collector does not read fail closed as
@@ -66,9 +70,10 @@ statuses, other script languages and shell syntax the collector does not read fa
 Each CI job that starts an agent through a `launchers` entry must run the same preflight in an earlier
 step without a condition or `continue-on-error`. That step must fail when the preflight fails, and the
 launch must not run after that failure, for example under `if: always()`. Providers other than GitHub
-Actions are not parsed, so a launcher there fails closed. `ci_providers` extensions add the files
-searched for entry paths. A tracked hook or CI file that is too large or cannot be read leaves the
-result `unknown` instead of being passed over.
+Actions are not parsed, so a launcher there fails closed, and so does one in a workflow whose jobs or
+steps GitHub would refuse. `ci_providers` extensions add the files searched for entry paths. A tracked
+hook or CI file that is too large or cannot be read leaves the result `unknown` instead of being passed
+over, also when another hook of the same harness is wired.
 
 A match is labelled `harness-enforced`. Committed settings take effect only after a local trust step
 and can be overridden on the machine, so a match is a declared default (`unknown`) until an
@@ -121,8 +126,9 @@ term lists, `round_terms` and `decision_terms`; two extension kinds supply the r
 - `run_cap_harnesses`: for one harness, the `launchers` that start a non-interactive run (as for
   `blocking-preflight`) and the `cap_arguments` that cap a run's turns or spend, with
   `contract_source` and `contract_reviewed`. A cap argument counts as an option of the launch command,
-  with a value and before any `--`; the same text inside a prompt does not count. A launch behind a
-  command this version does not know as a wrapper is `unknown`. For a launching
+  with a value and before any `--`; the same text inside a prompt does not count. Wrappers such as
+  `env`, `timeout`, `nice` or `npx` are followed to the command they run: words that `echo` prints are
+  no launch, and one behind a command or option this version does not know is `unknown`. For a launching
   action, a launcher's `argument_inputs` names the inputs the action passes on as command-line
   arguments, and only those are read.
 - `ci_providers`: the CI files searched for agent runs. Only GitHub Actions workflows are parsed; an
@@ -131,8 +137,8 @@ term lists, `round_terms` and `decision_terms`; two extension kinds supply the r
 Each launch of an agent through a launcher needs three things, also when one step starts several:
 
 1. A cap: a numeric `timeout-minutes` on the job or the step, a `timeout <duration>` wrapper in
-   front of the launcher, or a cap argument. The CI platform's default job timeout is not a declared
-   cap, and a `timeout-minutes` expression fails closed as `unknown`.
+   front of the launcher, or a cap argument. A duration of zero or from a variable is not a cap, nor is
+   the CI platform's default job timeout, and a `timeout-minutes` expression fails closed as `unknown`.
 2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose command or
    inputs contain a decision term outside comments, and whose `if` runs it once the cap has ended the
    agent. A cap on the step or the launch ends as a failure, so `if: failure()` or `if: always()` runs
@@ -154,7 +160,8 @@ Each launch of an agent through a launcher needs three things, also when one ste
    never satisfy this, because every round starts a fresh run.
 
 A reusable workflow inherits the events of the tracked workflows that call it; one that no tracked
-workflow calls fails closed as `unknown`. A met result notes a loop workflow whose runs are not
+workflow calls fails closed as `unknown`, and so does a workflow whose jobs or steps GitHub would refuse,
+such as a job without a runner. A met result notes a loop workflow whose runs are not
 serialised (no `concurrency` on the workflow or job), because two rounds can then read the same
 count. A repository with no CI agent run does not meet the facet; managed caps and round records on
 the platform are the control's alternative, through agent-collected or attested evidence. Results

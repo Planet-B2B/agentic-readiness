@@ -701,7 +701,8 @@ function excludedVerdict(row: AuthorityActionRow): Verdict {
   if (row.platform === 'unknown') {
     return { unresolved: 'excluded, with no current platform evidence that it is denied' };
   }
-  if (row.harness_denies === 'confirmed') return { ok: 'agent-collected' };
+  // The platform's answer is part of this result, so an attested record keeps it attested.
+  if (row.harness_denies === 'confirmed') return { ok: row.platform_source ?? 'agent-collected' };
   if (row.harness_denies !== 'none') {
     return {
       unresolved: `excluded and permitted on the platform; only ${harnessReasons[row.harness_denies]} denies it`,

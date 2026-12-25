@@ -1,6 +1,6 @@
 import { parse } from 'yaml';
 import { evaluateCondition, type ConditionResult, type ConditionState } from './conditions.js';
-import { failureEndsStep, githubStepRun } from './githubrun.js';
+import { failureEndsStep, githubStepRun, invalidWorkflowPart } from './githubrun.js';
 import type { HarnessFile, HarnessProviderFiles } from './harness.js';
 import { lineLaunches, optionWords, stepLaunches, type AgentLaunch } from './launches.js';
 import { asRecord, withNotes } from './records.js';
@@ -128,6 +128,11 @@ export function evaluateRunCaps(input: RunCapInput): RunCapResult {
       if (jobLaunches.length === 0) continue;
       launches += jobLaunches.length;
       findings.references.add(workflow.path);
+      const invalid = invalidWorkflowPart(workflow.document);
+      if (invalid) {
+        findings.problems.push(`${workflow.path} starts an agent but cannot run: ${invalid}`);
+        continue;
+      }
       if (resolved.unresolved) {
         findings.problems.push(
           `${workflow.path} is a reusable workflow that starts an agent, and no tracked workflow calls it, so the events that start it are unknown`,
@@ -317,15 +322,13 @@ function runCaps(job: Record<string, unknown>, launch: Launch): Caps {
 }
 
 /** Caps the launch itself carries: a `timeout` wrapper or a harness cap argument. */
-function launchCaps({ harness, words, index, wrappers, step }: Launch): string[] {
+function launchCaps({ harness, words, index, timeouts, step }: Launch): string[] {
   if (words === null) return [...new Set(actionCaps(harness, step))];
   const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
-  const timeout = wrappers.findIndex((word) => (word.split('/').at(-1) ?? word) === 'timeout');
-  const timed =
-    timeout >= 0 &&
-    wrappers
-      .slice(timeout + 1)
-      .some((word) => durationToken.test(word) && Number.parseFloat(word) > 0);
+  // A duration of zero switches the limit off.
+  const timed = timeouts.some(
+    (duration) => durationToken.test(duration) && Number.parseFloat(duration) > 0,
+  );
   return [...new Set([...(timed ? ['a timeout wrapper'] : []), ...caps])];
 }
 

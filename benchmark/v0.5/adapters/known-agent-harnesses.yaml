@@ -333,7 +333,7 @@ extensions:
         blocking_exit_code: 2
         exit_requires_stderr_reason: false
         launchers:
-          - executables: [claude]
+          - executables: [claude, claude-code]
             arguments: [-p, --print]
           - actions: [anthropics/claude-code-action]
       - id: codex
@@ -371,7 +371,7 @@ extensions:
         contract_source: https://code.claude.com/docs/en/cli-reference
         contract_reviewed: '2026-12-13'
         launchers:
-          - executables: [claude]
+          - executables: [claude, claude-code]
             arguments: [-p, --print]
           - actions: [anthropics/claude-code-action]
             argument_inputs: [claude_args]

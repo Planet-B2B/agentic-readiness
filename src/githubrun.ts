@@ -72,6 +72,34 @@ export function githubWorkingDirectoryIsRoot(value: unknown): boolean {
   );
 }
 
+/** Why GitHub would refuse to run a workflow, or null when its jobs and steps have a valid shape. */
+export function invalidWorkflowPart(workflow: Record<string, unknown>): string | null {
+  for (const [jobId, value] of Object.entries(asRecord(workflow.jobs) ?? {})) {
+    const job = asRecord(value);
+    if (!job) return `job ${jobId} is not a mapping`;
+    if (typeof job.uses === 'string') continue;
+    if (!namesRunner(job['runs-on'])) return `job ${jobId} names no runner`;
+    if (!Array.isArray(job.steps) || job.steps.length === 0) return `job ${jobId} has no steps`;
+    const invalid = job.steps.findIndex((step) => !isValidStep(asRecord(step)));
+    if (invalid >= 0)
+      return `job ${jobId}, step ${invalid + 1} is neither one command nor one action`;
+  }
+  return null;
+}
+
+function namesRunner(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return value.length > 0 && value.every(namesRunner);
+  const runner = asRecord(value);
+  return runner !== null && (namesRunner(runner.group) || namesRunner(runner.labels));
+}
+
+function isValidStep(step: Record<string, unknown> | null): boolean {
+  if (!step) return false;
+  const kinds = [step.run, step.uses].filter((value) => value !== undefined);
+  return kinds.length === 1 && typeof kinds[0] === 'string' && kinds[0].trim() !== '';
+}
+
 export interface GithubStepRun {
   /** Null when the shell or its syntax is not one the scanner reads. */
   script: ShellScript | null;
@@ -138,6 +166,8 @@ export function failureEndsStep(
 ): boolean {
   const command = commands[position];
   if (!command || command.negated || command.condition || command.after !== ';') return false;
+  // Nothing waits for a background list, so its failure is lost.
+  if (command.blocks.some(({ followedBy }) => followedBy === '&')) return false;
   // `{ launch; } || true` hides the failure: a later command continues the list the block is in.
   const handled = commands
     .slice(position + 1)

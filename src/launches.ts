@@ -1,5 +1,12 @@
 import type { HarnessLauncher } from './schema.js';
-import { parseShell, type ShellCommand, type ShellScript } from './shell.js';
+import {
+  inlineShells,
+  parseShell,
+  printers,
+  type ShellCommand,
+  type ShellScript,
+} from './shell.js';
+import { baseName, wrappedCommand } from './wrappers.js';
 
 /** Finds the commands and CI actions that start an agent harness without a person watching. */
 
@@ -15,39 +22,13 @@ export interface AgentLaunch<Entry extends Launchable> {
   words: string[] | null;
   /** The position of the harness executable in `words`. */
   index: number;
-  /** The words in front of the executable, and those of the commands that run this one. */
-  wrappers: string[];
+  /** The durations of the `timeout` commands around the launch. */
+  timeouts: string[];
   /** False when the words are only a guess, or may be data for a command this check does not know. */
   readable: boolean;
   /** The text of the step's own command that runs the launch, or null when that is not known. */
   command: string | null;
 }
-
-/** Commands that print their arguments instead of running them. */
-const printers = new Set(['echo', 'printf']);
-
-/** Commands that run the command named in their arguments. */
-const commandWrappers = new Set([
-  'bun',
-  'bunx',
-  'command',
-  'env',
-  'exec',
-  'nice',
-  'nohup',
-  'npm',
-  'npx',
-  'pnpm',
-  'pnpx',
-  'stdbuf',
-  'sudo',
-  'time',
-  'timeout',
-  'uv',
-  'uvx',
-  'xargs',
-  'yarn',
-]);
 
 /** Every agent launch in one CI step. */
 export function stepLaunches<Entry extends Launchable>(
@@ -57,7 +38,7 @@ export function stepLaunches<Entry extends Launchable>(
   const action = actionLaunch(step, harnesses);
   if (action) {
     return [
-      { harness: action, words: null, index: 0, wrappers: [], readable: true, command: null },
+      { harness: action, words: null, index: 0, timeouts: [], readable: true, command: null },
     ];
   }
   return typeof step.run === 'string' ? commandLaunches(step.run, harnesses) : [];
@@ -82,24 +63,28 @@ export function lineLaunches<Entry extends Launchable>(
       .split(/\s+/u)
       .map((token) => token.replace(/^['"]|['"]$/gu, ''));
     const match = launchPosition(words, harnesses);
-    return match ? [{ ...match, words, wrappers: [], readable: false, command: null }] : [];
+    return match ? [{ ...match, words, timeouts: [], readable: false, command: null }] : [];
   });
 }
 
 function scriptLaunches<Entry extends Launchable>(
   script: ShellScript,
   harnesses: Entry[],
-  outer: string[],
+  timeouts: string[],
 ): AgentLaunch<Entry>[] {
   return script.commands
     .filter(({ live }) => live)
     .flatMap((command) => {
-      const own = ownLaunch(command, harnesses, outer);
+      const run = wrappedCommand(command.words);
+      const inside = [...timeouts, ...run.durations];
+      const own = ownLaunch(command, run.index, harnesses, inside);
       const nested = command.nested.flatMap((inner) => {
         // A substitution runs before the command that uses it, so only `sh -c` strings are wrapped.
-        const wrappers = inner.substitution ? outer : [...outer, ...command.words];
-        return scriptLaunches(inner, harnesses, wrappers).map((launch) => ({
+        const limits = inner.substitution ? timeouts : inside;
+        const known = inner.substitution === true || runsInlineScript(command.words[run.index]);
+        return scriptLaunches(inner, harnesses, limits).map((launch) => ({
           ...launch,
+          readable: launch.readable && known,
           command: passesFailureOn(command, inner, launch.command) ? command.text : null,
         }));
       });
@@ -119,22 +104,21 @@ function passesFailureOn(
   return last !== undefined && last.text === launch && !last.negated && last.blocks.length === 0;
 }
 
+/** A launch in a command's own words, where `run` is the position of the command that runs. */
 function ownLaunch<Entry extends Launchable>(
   { words, text }: ShellCommand,
+  run: number,
   harnesses: Entry[],
-  outer: string[],
+  timeouts: string[],
 ): AgentLaunch<Entry> | null {
-  const first = words[0]?.split('/').at(-1) ?? '';
-  if (printers.has(first)) return null;
+  if (printers.has(baseName(words[run] ?? ''))) return null;
   const match = launchPosition(words, harnesses);
   if (!match) return null;
-  return {
-    ...match,
-    words,
-    wrappers: [...outer, ...words.slice(0, match.index)],
-    readable: match.index === 0 || commandWrappers.has(first),
-    command: text,
-  };
+  return { ...match, words, timeouts, readable: match.index === run, command: text };
+}
+
+function runsInlineScript(word = ''): boolean {
+  return word === 'eval' || inlineShells.test(baseName(word));
 }
 
 function launchPosition<Entry extends Launchable>(
@@ -145,7 +129,7 @@ function launchPosition<Entry extends Launchable>(
     for (const { executables, arguments: launchArguments } of harness.launchers) {
       const index = words.findIndex(
         (word, position) =>
-          executables.includes(word.split('/').at(-1) ?? word) &&
+          executables.includes(baseName(word).replace(/@[^@]*$/u, '')) &&
           (launchArguments.length === 0 ||
             optionWords(words, position + 1).some((option) => launchArguments.includes(option))),
       );

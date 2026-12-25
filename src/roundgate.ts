@@ -1,6 +1,12 @@
 import type { ConditionState } from './conditions.js';
 import { failFastAt } from './githubrun.js';
-import { inlinedCommands, parseShell, type ShellCommand, type ShellScript } from './shell.js';
+import {
+  inlinedCommands,
+  parseShell,
+  printedText,
+  type ShellCommand,
+  type ShellScript,
+} from './shell.js';
 
 /**
  * Follows a round gate from the command that names the decision to the end of its step, and says how
@@ -252,20 +258,20 @@ class Walk {
   private write(position: number, relation: Relation): void {
     const command = this.commandAt(position);
     const source = command.words[0] === 'tee' ? this.commands[position - 1] : command;
-    const lines = source ? printedLines(source) : null;
-    if (!lines) {
+    const text = source ? printedText(source) : null;
+    if (text === null) {
       this.opaque = true;
       return;
     }
-    for (const line of lines) {
-      const text = expand(line, this.variables);
-      const split = text.indexOf('=');
-      const name = text.slice(0, split).trim().toLowerCase();
+    for (const line of nonEmptyLines(text)) {
+      const output = expand(line, this.variables);
+      const split = output.indexOf('=');
+      const name = output.slice(0, split).trim().toLowerCase();
       if (split < 1 || !/^[\w-]+$/u.test(name)) {
         this.opaque = true;
         continue;
       }
-      const value = text.slice(split + 1);
+      const value = output.slice(split + 1);
       const fixed = /[$`]/u.test(value) ? null : value;
       const certain = relation === 'runs' && this.possibleExits.size === 0;
       this.outputs.set(name, certain || this.outputs.get(name) === fixed ? fixed : null);
@@ -320,30 +326,6 @@ function expand(text: string, variables: ReadonlyMap<string, string | null>): st
     const value = variables.get(braced ?? plain ?? '');
     return value ?? reference;
   });
-}
-
-/** The lines a command prints, or null when they do not come from its own text. */
-function printedLines({ words, hereDocuments }: ShellCommand): string[] | null {
-  const [name, ...rest] = words;
-  if (name === 'cat' && rest.length === 0 && hereDocuments.length > 0) {
-    return nonEmptyLines(hereDocuments.at(-1) ?? '');
-  }
-  if (name === 'echo') {
-    const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
-    return nonEmptyLines(from < 0 ? '' : rest.slice(from).join(' '));
-  }
-  if (name !== 'printf') return null;
-  const [format = '', ...values] = rest;
-  const placeholders = format.match(/%[^%]/gu) ?? [];
-  if (placeholders.some((placeholder) => placeholder !== '%s')) return null;
-  if (placeholders.length !== values.length) return null;
-  let next = 0;
-  const text = format.replaceAll('%s', () => {
-    const value = values[next] ?? '';
-    next += 1;
-    return value;
-  });
-  return nonEmptyLines(text.replaceAll(String.raw`\n`, '\n'));
 }
 
 function nonEmptyLines(text: string): string[] {

@@ -2384,7 +2384,7 @@ function excludedVerdict(row) {
   if (row.platform === "unknown") {
     return { unresolved: "excluded, with no current platform evidence that it is denied" };
   }
-  if (row.harness_denies === "confirmed") return { ok: "agent-collected" };
+  if (row.harness_denies === "confirmed") return { ok: row.platform_source ?? "agent-collected" };
   if (row.harness_denies !== "none") {
     return {
       unresolved: `excluded and permitted on the platform; only ${harnessReasons[row.harness_denies]} denies it`
@@ -2485,6 +2485,19 @@ var basicEscapes = {
   t: "	"
 };
 var maxNesting = 32;
+var tomlNumbers = [
+  /^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?$/,
+  /^0x[\da-fA-F](?:_?[\da-fA-F])*$/,
+  /^0o[0-7](?:_?[0-7])*$/,
+  /^0b[01](?:_?[01])*$/
+];
+var tomlDate = String.raw`\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])`;
+var tomlTime = String.raw`(?:[01]\d|2[0-3]):[0-5]\d(?::(?:[0-5]\d|60)(?:\.\d+)?)?`;
+var tomlDates = [
+  new RegExp(`^${tomlDate}$`),
+  new RegExp(`^${tomlTime}$`),
+  new RegExp(String.raw`^${tomlDate}[Tt ]${tomlTime}(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$`)
+];
 var TomlReader = class {
   constructor(text) {
     this.text = text;
@@ -2659,13 +2672,12 @@ var TomlReader = class {
     return table;
   }
   scalar() {
-    const match = /^[A-Za-z0-9+\-.:_]+/.exec(this.text.slice(this.index, this.index + 200));
-    if (!match) throw new Error("Unsupported TOML value");
-    this.index += match[0].length;
-    if (match[0] === "true" || match[0] === "false") return match[0] === "true";
-    const number = Number(match[0].replaceAll("_", ""));
-    if (!Number.isNaN(number)) return number;
-    if (/^\d/.test(match[0])) return match[0];
+    const rest = this.text.slice(this.index, this.index + 200);
+    const text = /^(?:\d{4}-\d\d-\d\d \d)?[A-Za-z0-9+\-.:_]+/.exec(rest)?.[0] ?? "";
+    this.index += text.length;
+    if (text === "true" || text === "false") return text === "true";
+    if (tomlNumbers.some((pattern) => pattern.test(text))) return Number(text.replaceAll("_", ""));
+    if (tomlDates.some((pattern) => pattern.test(text))) return text;
     throw new Error("Unsupported TOML value");
   }
   descend(table, path) {
@@ -3012,9 +3024,149 @@ function comparable(left, right) {
 // src/runcaps.ts
 import { parse as parse2 } from "yaml";
 
+// src/wrappers.ts
+var npmRunner = {
+  flags: ["-y", "--yes", "--no", "-q", "--quiet", "-s", "--silent"],
+  values: ["-p", "--package", "-w", "--workspace", "--prefix", "--registry"]
+};
+var uvRunner = {
+  flags: ["-q", "--quiet", "--isolated", "--no-project", "--no-sync", "--frozen", "--locked"],
+  values: [
+    "--from",
+    "--with",
+    "-p",
+    "--python",
+    "--extra",
+    "--group",
+    "--package",
+    "--project",
+    "--directory",
+    "--env-file"
+  ]
+};
+var commandWrappers = /* @__PURE__ */ new Map([
+  ["bun", { subcommands: [["x"]] }],
+  ["bunx", { flags: ["--bun"], values: ["-p", "--package"] }],
+  ["command", { flags: ["-p"] }],
+  [
+    "env",
+    {
+      flags: ["-", "-i", "--ignore-environment", "-v", "--debug"],
+      values: ["-u", "--unset", "-C", "--chdir"],
+      assignments: true
+    }
+  ],
+  ["exec", { flags: ["-c", "-l"], values: ["-a"] }],
+  ["nice", { values: ["-n", "--adjustment"] }],
+  ["nohup", {}],
+  ["npm", { ...npmRunner, subcommands: [["exec"], ["x"]] }],
+  ["npx", npmRunner],
+  [
+    "pnpm",
+    {
+      flags: ["-s", "--silent", "-r", "--recursive"],
+      values: ["-C", "--dir", "-F", "--filter", "--package"],
+      subcommands: [["dlx"], ["exec"]]
+    }
+  ],
+  ["pnpx", { flags: ["-s", "--silent"], values: ["--package"] }],
+  [
+    "stdbuf",
+    {
+      values: ["-i", "--input", "-o", "--output", "-e", "--error"]
+    }
+  ],
+  [
+    "sudo",
+    {
+      flags: ["-E", "--preserve-env", "-H", "--set-home", "-n", "--non-interactive", "-S", "-k"],
+      values: ["-u", "--user", "-g", "--group", "-h", "--host", "-D", "--chdir", "-p", "--prompt"],
+      assignments: true
+    }
+  ],
+  ["time", { flags: ["-p", "-v", "-a"], values: ["-f", "-o"] }],
+  [
+    "timeout",
+    {
+      flags: ["-f", "--foreground", "-p", "--preserve-status", "-v", "--verbose"],
+      values: ["-s", "--signal", "-k", "--kill-after"],
+      duration: true
+    }
+  ],
+  ["uv", { ...uvRunner, subcommands: [["run"], ["tool", "run"]] }],
+  ["uvx", uvRunner],
+  [
+    "xargs",
+    {
+      flags: ["-0", "--null", "-r", "--no-run-if-empty", "-t", "--verbose"],
+      values: [
+        "-n",
+        "--max-args",
+        "-L",
+        "-P",
+        "--max-procs",
+        "-I",
+        "-d",
+        "--delimiter",
+        "-a",
+        "-s"
+      ]
+    }
+  ],
+  ["yarn", { flags: ["-s", "--silent"], subcommands: [["dlx"], ["exec"]] }]
+]);
+function baseName(word) {
+  return word.split("/").at(-1) ?? word;
+}
+function wrappedCommand(words) {
+  const found = { index: 0, durations: [] };
+  for (; ; ) {
+    const name = baseName(words[found.index] ?? "");
+    const wrapper = commandWrappers.get(name);
+    if (!wrapper) return found;
+    const next = afterWrapper(words, found.index + 1, wrapper);
+    if (next === null || next.index >= words.length) return found;
+    found.index = next.index;
+    if (next.duration !== null) found.durations.push(next.duration);
+  }
+}
+function afterWrapper(words, from, wrapper) {
+  let index = afterOptions(words, from, wrapper);
+  if (index !== null && wrapper.subcommands) {
+    const start = index;
+    const subcommand = wrapper.subcommands.find(
+      (names) => names.every((name, offset) => words[start + offset] === name)
+    );
+    index = subcommand ? afterOptions(words, start + subcommand.length, wrapper) : null;
+  }
+  if (index === null) return null;
+  if (!wrapper.duration) return { index, duration: null };
+  const duration = words[index] ?? "";
+  return /^\.?\d|\$/u.test(duration) ? { index: index + 1, duration } : { index, duration: null };
+}
+function afterOptions(words, from, { flags = [], values = [], assignments = false }) {
+  let index = from;
+  while (index < words.length) {
+    const word = words[index] ?? "";
+    if (word === "--") return index + 1;
+    if (flags.includes(word)) index += 1;
+    else if (values.includes(word)) index += 2;
+    else if (joinsValue(word, values)) index += 1;
+    else if (assignments && /^[A-Za-z_]\w*=/u.test(word)) index += 1;
+    else return word.startsWith("-") ? null : index;
+  }
+  return index;
+}
+function joinsValue(word, values) {
+  if (word.startsWith("--")) return values.includes(word.split("=")[0] ?? "") && word.includes("=");
+  return word.length > 2 && values.includes(word.slice(0, 2));
+}
+
 // src/shell.ts
 var UnsupportedShell = class extends Error {
 };
+var printers = /* @__PURE__ */ new Set(["echo", "printf"]);
+var inlineShells = /^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u;
 var maxNestedScripts = 8;
 var assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
 var operators = ["&&", "||", ";;&", ";;", ";&", "|&", ";", "&", "|", "(", ")", "\n"];
@@ -3037,8 +3189,9 @@ function liveCommands(script) {
 function runsUnconditionally(command) {
   return command.before !== "&&" && command.before !== "||" && command.before !== "|" && command.after !== "|" && command.after !== "&";
 }
-function outputTarget({ redirects, after }) {
-  let output = after === "|" ? "pipe" : "stdout";
+function outputTarget({ redirects, after, blocks }) {
+  const piped = after === "|" || blocks.some(({ followedBy }) => followedBy === "|");
+  let output = piped ? "pipe" : "stdout";
   let errors = "stderr";
   const destination = (target) => {
     if (target === "1" || target === "/dev/stdout") return output;
@@ -3055,6 +3208,32 @@ function outputTarget({ redirects, after }) {
     }
   }
   return output;
+}
+function printedText({ words, hereDocuments }) {
+  const [name, ...rest] = words;
+  if (name === "cat" && rest.every((word) => word === "-")) return hereDocuments.at(-1) ?? null;
+  if (name === "echo") {
+    const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
+    return from < 0 ? "" : rest.slice(from).join(" ");
+  }
+  if (name !== "printf") return null;
+  const [format = "", ...values] = rest[0] === "--" ? rest.slice(1) : rest;
+  return format.startsWith("-") ? null : formattedText(format, values);
+}
+function formattedText(format, values) {
+  const conversions = format.match(/%./gu) ?? [];
+  if (conversions.some((conversion) => !["%%", "%s", "%b"].includes(conversion))) return null;
+  const perPass = conversions.filter((conversion) => conversion !== "%%").length;
+  const passes = perPass === 0 ? 1 : Math.max(1, Math.ceil(values.length / perPass));
+  const text = format.replace(/\\([\\"nt])/gu, (_match, escaped) => {
+    return { n: "\n", t: "	" }[escaped] ?? escaped;
+  });
+  let next = 0;
+  return text.repeat(passes).replace(/%./gu, (conversion) => {
+    if (conversion === "%%") return "%";
+    next += 1;
+    return values[next - 1] ?? "";
+  });
 }
 function quotedWords(text) {
   const words = text.match(/(?:[^\s'"\\]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|['"])+/gu) ?? [];
@@ -3326,6 +3505,8 @@ var StructureReader = class {
   listResult = null;
   lastCommand = null;
   lastCompound = null;
+  /** Where the commands of the current list start. */
+  listFrom = 0;
   frames = [];
   found = [];
   commands() {
@@ -3356,14 +3537,17 @@ var StructureReader = class {
   }
   connect(connector) {
     if (this.lastCommand) this.lastCommand.after = connector;
-    if (this.lastCompound && connector === "|") {
-      const { from, level } = this.lastCompound;
-      const process2 = this.block("subshell");
-      for (const { blocks } of this.found.slice(from)) blocks.splice(level, 0, process2);
-    }
+    if (this.lastCompound && connector === "|") this.separateProcess(this.lastCompound.from, "|");
+    if (connector === "&") this.separateProcess(this.listFrom, "&");
+    if (connector === "&" || connector === ";") this.listFrom = this.found.length;
     this.lastCommand = null;
     this.lastCompound = null;
     this.connector = connector;
+  }
+  separateProcess(from, followedBy) {
+    const process2 = this.block("subshell", { followedBy });
+    const level = this.blocks().length;
+    for (const { blocks } of this.found.slice(from)) blocks.splice(level, 0, process2);
   }
   /** Handles a reserved word in command position; returns false for an ordinary command. */
   keyword(token) {
@@ -3428,6 +3612,7 @@ var StructureReader = class {
       branch: null,
       conditionFrom: from,
       from,
+      listFrom: this.listFrom,
       choice: this.blockCount
     });
     this.startList();
@@ -3437,13 +3622,15 @@ var StructureReader = class {
     const frame = this.frames.pop();
     if (frame?.closes !== closer) throw new UnsupportedShell();
     this.startList();
-    this.lastCompound = { from: frame.from, level: this.blocks().length };
+    this.listFrom = frame.listFrom;
+    this.lastCompound = { from: frame.from };
   }
   startList() {
     this.connector = ";";
     this.listResult = null;
     this.lastCommand = null;
     this.lastCompound = null;
+    this.listFrom = this.found.length;
   }
   enterBranch(word) {
     const frame = this.frames.at(-1);
@@ -3627,10 +3814,11 @@ function constantResult({ words, negated }) {
   return negated ? !result2 : result2;
 }
 function inlineScript(words) {
-  if (words[0] === "eval") return words.slice(1).join(" ");
+  const first = wrappedCommand(words).index;
+  if (words[first] === "eval") return words.slice(first + 1).join(" ");
+  if (printers.has(baseName(words[first] ?? ""))) return null;
   for (const [index, word] of words.entries()) {
-    const executable = word.split("/").at(-1) ?? word;
-    if (!/^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u.test(executable)) continue;
+    if (index < first || !inlineShells.test(baseName(word))) continue;
     const flag = words.findIndex((candidate, at) => at > index && /^-[a-z]*c$/u.test(candidate));
     if (flag > index) return words[flag + 1] ?? null;
   }
@@ -3713,12 +3901,13 @@ function inlinedCommands(script) {
 }
 function callerBlocks(call, fresh) {
   const blocks = [...call.blocks];
-  const add = (kind, key) => {
+  const add = (kind, key, settings = {}) => {
     const id = fresh(key);
-    blocks.push({ id, kind, choice: id, name: null, dead: false });
+    blocks.push({ id, kind, choice: id, name: null, dead: false, ...settings });
   };
   if (call.before === "&&" || call.before === "||") add("branch", -1);
-  if (call.before === "|" || call.after === "|" || call.after === "&") add("subshell", -2);
+  if (call.after === "|" || call.after === "&") add("subshell", -2, { followedBy: call.after });
+  else if (call.before === "|") add("subshell", -2);
   return blocks;
 }
 
@@ -3771,6 +3960,30 @@ function githubWorkingDirectoryIsRoot(value) {
     normalized
   );
 }
+function invalidWorkflowPart(workflow) {
+  for (const [jobId, value] of Object.entries(asRecord(workflow.jobs) ?? {})) {
+    const job = asRecord(value);
+    if (!job) return `job ${jobId} is not a mapping`;
+    if (typeof job.uses === "string") continue;
+    if (!namesRunner(job["runs-on"])) return `job ${jobId} names no runner`;
+    if (!Array.isArray(job.steps) || job.steps.length === 0) return `job ${jobId} has no steps`;
+    const invalid = job.steps.findIndex((step) => !isValidStep(asRecord(step)));
+    if (invalid >= 0)
+      return `job ${jobId}, step ${invalid + 1} is neither one command nor one action`;
+  }
+  return null;
+}
+function namesRunner(value) {
+  if (typeof value === "string") return value.trim() !== "";
+  if (Array.isArray(value)) return value.length > 0 && value.every(namesRunner);
+  const runner = asRecord(value);
+  return runner !== null && (namesRunner(runner.group) || namesRunner(runner.labels));
+}
+function isValidStep(step) {
+  if (!step) return false;
+  const kinds = [step.run, step.uses].filter((value) => value !== void 0);
+  return kinds.length === 1 && typeof kinds[0] === "string" && kinds[0].trim() !== "";
+}
 function githubStepRun(step, job, workflow) {
   if (typeof step.run !== "string") return null;
   const defaults = mergeGithubRunDefaults(
@@ -3812,6 +4025,7 @@ function failFastSetting({ words }) {
 function failureEndsStep(commands, position, failFast) {
   const command = commands[position];
   if (!command || command.negated || command.condition || command.after !== ";") return false;
+  if (command.blocks.some(({ followedBy }) => followedBy === "&")) return false;
   const handled = commands.slice(position + 1).some(
     ({ before }, offset) => ["&&", "||", "|"].includes(before) && commands[position + offset]?.after === ";"
   );
@@ -3825,33 +4039,11 @@ function commandFailsStep(commands, position, failFast) {
 }
 
 // src/launches.ts
-var printers = /* @__PURE__ */ new Set(["echo", "printf"]);
-var commandWrappers = /* @__PURE__ */ new Set([
-  "bun",
-  "bunx",
-  "command",
-  "env",
-  "exec",
-  "nice",
-  "nohup",
-  "npm",
-  "npx",
-  "pnpm",
-  "pnpx",
-  "stdbuf",
-  "sudo",
-  "time",
-  "timeout",
-  "uv",
-  "uvx",
-  "xargs",
-  "yarn"
-]);
 function stepLaunches(step, harnesses) {
   const action = actionLaunch(step, harnesses);
   if (action) {
     return [
-      { harness: action, words: null, index: 0, wrappers: [], readable: true, command: null }
+      { harness: action, words: null, index: 0, timeouts: [], readable: true, command: null }
     ];
   }
   return typeof step.run === "string" ? commandLaunches(step.run, harnesses) : [];
@@ -3864,16 +4056,20 @@ function lineLaunches(text, harnesses) {
   return joinedLines(text).flatMap((line) => {
     const words = line.trim().split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/gu, ""));
     const match = launchPosition(words, harnesses);
-    return match ? [{ ...match, words, wrappers: [], readable: false, command: null }] : [];
+    return match ? [{ ...match, words, timeouts: [], readable: false, command: null }] : [];
   });
 }
-function scriptLaunches(script, harnesses, outer) {
+function scriptLaunches(script, harnesses, timeouts) {
   return script.commands.filter(({ live }) => live).flatMap((command) => {
-    const own = ownLaunch(command, harnesses, outer);
+    const run = wrappedCommand(command.words);
+    const inside = [...timeouts, ...run.durations];
+    const own = ownLaunch(command, run.index, harnesses, inside);
     const nested = command.nested.flatMap((inner) => {
-      const wrappers = inner.substitution ? outer : [...outer, ...command.words];
-      return scriptLaunches(inner, harnesses, wrappers).map((launch) => ({
+      const limits = inner.substitution ? timeouts : inside;
+      const known = inner.substitution === true || runsInlineScript(command.words[run.index]);
+      return scriptLaunches(inner, harnesses, limits).map((launch) => ({
         ...launch,
+        readable: launch.readable && known,
         command: passesFailureOn(command, inner, launch.command) ? command.text : null
       }));
     });
@@ -3885,24 +4081,20 @@ function passesFailureOn(command, inner, launch) {
   const last = inner.commands.at(-1);
   return last !== void 0 && last.text === launch && !last.negated && last.blocks.length === 0;
 }
-function ownLaunch({ words, text }, harnesses, outer) {
-  const first = words[0]?.split("/").at(-1) ?? "";
-  if (printers.has(first)) return null;
+function ownLaunch({ words, text }, run, harnesses, timeouts) {
+  if (printers.has(baseName(words[run] ?? ""))) return null;
   const match = launchPosition(words, harnesses);
   if (!match) return null;
-  return {
-    ...match,
-    words,
-    wrappers: [...outer, ...words.slice(0, match.index)],
-    readable: match.index === 0 || commandWrappers.has(first),
-    command: text
-  };
+  return { ...match, words, timeouts, readable: match.index === run, command: text };
+}
+function runsInlineScript(word = "") {
+  return word === "eval" || inlineShells.test(baseName(word));
 }
 function launchPosition(words, harnesses) {
   for (const harness of harnesses) {
     for (const { executables, arguments: launchArguments } of harness.launchers) {
       const index = words.findIndex(
-        (word, position) => executables.includes(word.split("/").at(-1) ?? word) && (launchArguments.length === 0 || optionWords(words, position + 1).some((option) => launchArguments.includes(option)))
+        (word, position) => executables.includes(baseName(word).replace(/@[^@]*$/u, "")) && (launchArguments.length === 0 || optionWords(words, position + 1).some((option) => launchArguments.includes(option)))
       );
       if (index >= 0) return { harness, index };
     }
@@ -4106,20 +4298,20 @@ var Walk = class {
   write(position, relation) {
     const command = this.commandAt(position);
     const source = command.words[0] === "tee" ? this.commands[position - 1] : command;
-    const lines = source ? printedLines(source) : null;
-    if (!lines) {
+    const text = source ? printedText(source) : null;
+    if (text === null) {
       this.opaque = true;
       return;
     }
-    for (const line of lines) {
-      const text = expand(line, this.variables);
-      const split = text.indexOf("=");
-      const name = text.slice(0, split).trim().toLowerCase();
+    for (const line of nonEmptyLines(text)) {
+      const output = expand(line, this.variables);
+      const split = output.indexOf("=");
+      const name = output.slice(0, split).trim().toLowerCase();
       if (split < 1 || !/^[\w-]+$/u.test(name)) {
         this.opaque = true;
         continue;
       }
-      const value = text.slice(split + 1);
+      const value = output.slice(split + 1);
       const fixed = /[$`]/u.test(value) ? null : value;
       const certain = relation === "runs" && this.possibleExits.size === 0;
       this.outputs.set(name, certain || this.outputs.get(name) === fixed ? fixed : null);
@@ -4164,28 +4356,6 @@ function expand(text, variables) {
     const value = variables.get(braced ?? plain ?? "");
     return value ?? reference;
   });
-}
-function printedLines({ words, hereDocuments }) {
-  const [name, ...rest] = words;
-  if (name === "cat" && rest.length === 0 && hereDocuments.length > 0) {
-    return nonEmptyLines(hereDocuments.at(-1) ?? "");
-  }
-  if (name === "echo") {
-    const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
-    return nonEmptyLines(from < 0 ? "" : rest.slice(from).join(" "));
-  }
-  if (name !== "printf") return null;
-  const [format = "", ...values] = rest;
-  const placeholders = format.match(/%[^%]/gu) ?? [];
-  if (placeholders.some((placeholder) => placeholder !== "%s")) return null;
-  if (placeholders.length !== values.length) return null;
-  let next = 0;
-  const text = format.replaceAll("%s", () => {
-    const value = values[next] ?? "";
-    next += 1;
-    return value;
-  });
-  return nonEmptyLines(text.replaceAll(String.raw`\n`, "\n"));
 }
 function nonEmptyLines(text) {
   return text.split("\n").filter((line) => line.trim() !== "");
@@ -4251,6 +4421,11 @@ function evaluateRunCaps(input) {
       if (jobLaunches.length === 0) continue;
       launches += jobLaunches.length;
       findings.references.add(workflow.path);
+      const invalid = invalidWorkflowPart(workflow.document);
+      if (invalid) {
+        findings.problems.push(`${workflow.path} starts an agent but cannot run: ${invalid}`);
+        continue;
+      }
       if (resolved.unresolved) {
         findings.problems.push(
           `${workflow.path} is a reusable workflow that starts an agent, and no tracked workflow calls it, so the events that start it are unknown`
@@ -4395,11 +4570,12 @@ function runCaps(job, launch) {
   const endsStep = found.some((cap) => !cap.startsWith("job "));
   return { found, expression, endsStep };
 }
-function launchCaps({ harness, words, index, wrappers, step }) {
+function launchCaps({ harness, words, index, timeouts, step }) {
   if (words === null) return [...new Set(actionCaps(harness, step))];
   const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
-  const timeout = wrappers.findIndex((word) => (word.split("/").at(-1) ?? word) === "timeout");
-  const timed = timeout >= 0 && wrappers.slice(timeout + 1).some((word) => durationToken.test(word) && Number.parseFloat(word) > 0);
+  const timed = timeouts.some(
+    (duration) => durationToken.test(duration) && Number.parseFloat(duration) > 0
+  );
   return [.../* @__PURE__ */ new Set([...timed ? ["a timeout wrapper"] : [], ...caps])];
 }
 function actionCaps(harness, step) {
@@ -4697,6 +4873,7 @@ function unparsedProviderLaunches(input) {
 var pullRequestEvents = ["pull_request", "pull_request_target"];
 var defaultActivityTypes = ["opened", "reopened", "synchronize"];
 var draftActivity = ["opened", "synchronize"];
+var draftState = "github.event.pull_request.draft";
 function draftSkippedChecks(files, requiredChecks) {
   const report = { issues: [], others: [], references: [], problems: [] };
   for (const file of files) {
@@ -4765,23 +4942,33 @@ function draftSkip(workflow, jobId, types, visiting) {
   return own === "unknown" ? undecided : null;
 }
 function conditionOnDrafts(condition, states, skippedJob) {
-  const results = states.map(({ event, action }) => {
-    const evaluate = (draft, afterSkip) => {
+  const neededResult = skippedJob === null ? null : `needs.${skippedJob.toLowerCase()}.result`;
+  const decisive = [draftState, ...neededResult === null ? [] : [neededResult]];
+  let readsDraft = typeof condition === "string" && /draft/iu.test(condition);
+  const results = states.flatMap(({ event, action }) => {
+    const evaluate = (draft) => {
+      const skipped = draft && neededResult !== null;
       const values = new Map([
         ["github.event_name", event],
         ["github.event.action", action],
-        ["github.event.pull_request.draft", draft],
-        ...afterSkip === null ? [] : [[`needs.${afterSkip.toLowerCase()}.result`, "skipped"]]
+        [draftState, draft],
+        ...skipped ? [[neededResult, "skipped"]] : []
       ]);
       return evaluateCondition(condition, {
-        outcome: afterSkip === null ? "success" : "skipped",
-        value: (path) => values.get(path)
+        outcome: skipped ? "skipped" : "success",
+        value: (path) => {
+          readsDraft ||= decisive.some((name) => name === path || name.startsWith(`${path}.`));
+          return values.get(path);
+        }
       });
     };
-    const onDraft = evaluate(true, skippedJob);
-    return onDraft === evaluate(false, null) ? "runs" : onDraft;
+    const onDraft = evaluate(true);
+    const otherwise = evaluate(false);
+    if (onDraft === "skipped" && otherwise === "skipped") return [];
+    if (onDraft === "unknown" && otherwise === "unknown") return [readsDraft ? "unknown" : "runs"];
+    return [onDraft];
   });
-  if (results.includes("runs")) return "runs";
+  if (results.length === 0 || results.includes("runs")) return "runs";
   return results.includes("unknown") ? "unknown" : "skipped";
 }
 function producesCheck(jobId, job, check) {
@@ -5579,9 +5766,12 @@ var silentCommands = /* @__PURE__ */ new Set([
   "[",
   "[[",
   "cd",
+  "declare",
   "exit",
   "export",
   "false",
+  "local",
+  "readonly",
   "set",
   "test",
   "true"
@@ -5603,10 +5793,16 @@ function shellScriptBlocking(harness, contract, text) {
   }
   const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
   if (blockingExits.length === 0) {
-    const decision = contract.json_decisions.find(
-      (candidate) => printsDecision(commands, candidate)
-    );
-    if (decision) return { method: `a structured "${decision.field}": "${decision.value}" output` };
+    const outputs = contract.json_decisions.map((decision) => ({
+      decision: `structured "${decision.field}": "${decision.value}" output`,
+      output: decisionOutput(commands, decision)
+    }));
+    const printed = outputs.find(({ output }) => output === "printed");
+    if (printed) return { method: `a ${printed.decision}` };
+    const unclear = outputs.find(({ output }) => output === "unclear");
+    if (unclear) {
+      return { unread: `may print a ${unclear.decision} in a form this check does not follow` };
+    }
     const alternatives = contract.json_decisions.length > 0 ? " or a structured decision" : "";
     return {
       reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`
@@ -5636,24 +5832,65 @@ function shellExits(commands) {
     return [{ command, position, code }];
   });
 }
-function printsDecision(commands, { field, value }) {
-  const quoted = new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, "u");
-  const jqObject = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, "u");
+function decisionOutput(commands, { field, value }) {
+  const json = new RegExp(String.raw`"${field}"\s*:\s*"${value}"`, "u");
+  const filter = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, "u");
+  const mention = new RegExp(String.raw`\b${field}\\?"?\s*:\s*\\?"${value}\\?"`, "u");
   const variables = new Map(
     commands.flatMap(({ assignments }) => assignments).map((assignment) => {
       const split = assignment.indexOf("=");
       return [assignment.slice(0, split), assignment.slice(split + 1)];
-    }).filter(([, assigned]) => quoted.test(assigned))
+    }).filter(([, assigned]) => mention.test(assigned))
   );
-  return commands.some((command) => {
-    const [name = "", ...rest] = command.words;
-    if (!["echo", "printf", "cat", "jq"].includes(name)) return false;
-    if (outputTarget(command) !== "stdout") return false;
-    const printed = [...rest, ...command.hereDocuments].join(" ").replace(/\$\{?(\w+)\}?/gu, (reference, variable) => {
-      return variables.get(variable) ?? reference;
-    });
-    return (name === "jq" ? jqObject : quoted).test(printed);
+  const expanded = (text) => text.replace(/\$\{?(\w+)\}?/gu, (reference, variable) => {
+    return variables.get(variable) ?? reference;
   });
+  const outputs = commands.map((original) => {
+    const [name = ""] = original.words;
+    const target = outputTarget(original);
+    if (silentCommands.has(name) || !["stdout", "pipe"].includes(target)) return "absent";
+    const words = original.words.map(expanded);
+    const command = { ...original, words, hereDocuments: original.hereDocuments.map(expanded) };
+    const text = printedText(command);
+    const said = text ?? [...command.words, ...command.hereDocuments].join(" ");
+    if (!mention.test(said)) return "absent";
+    const object = name === "jq" ? jqObject(words) : text;
+    const prints = object !== null && isOneObject(object) && (name === "jq" ? filter : json).test(object);
+    return prints && target === "stdout" ? "printed" : "unclear";
+  });
+  if (outputs.includes("printed")) return "printed";
+  return outputs.includes("unclear") ? "unclear" : "absent";
+}
+var jqFlags = /^(?:-[acnrjS]+|--(?:ascii|compact|raw)-output|--null-input|--sort-keys|--tab)$/u;
+var jqValueOptions = /* @__PURE__ */ new Map([
+  ["--arg", 2],
+  ["--argjson", 2],
+  ["--indent", 1],
+  ["--rawfile", 2],
+  ["--slurpfile", 2]
+]);
+function jqObject(words) {
+  let withoutInput = false;
+  let position = 1;
+  while (words[position]?.startsWith("-")) {
+    const option = words[position] ?? "";
+    const values = jqValueOptions.get(option);
+    if (values === void 0 && !jqFlags.test(option)) return null;
+    withoutInput ||= option === "--null-input" || /^-\w*n/u.test(option);
+    position += 1 + (values ?? 0);
+  }
+  return withoutInput ? words[position] ?? null : null;
+}
+function isOneObject(text) {
+  const structure = text.trim().replace(/"(?:[^"\\]|\\[\s\S])*"/gu, '""');
+  if (!structure.startsWith("{")) return false;
+  let depth = 0;
+  for (let index = 0; index < structure.length; index += 1) {
+    if (structure.charAt(index) === "{") depth += 1;
+    if (structure.charAt(index) === "}") depth -= 1;
+    if (depth === 0) return index === structure.length - 1;
+  }
+  return false;
 }
 function reasonBefore(commands, { command, position }) {
   const conditional = !runsUnconditionally(command);
@@ -5666,12 +5903,11 @@ function reasonBefore(commands, { command, position }) {
   if (reasons.includes("written")) return "written";
   return reasons.includes("unclear") ? "unclear" : "missing";
 }
-function writtenReason({ words, hereDocuments }) {
-  const [name = "", ...rest] = words;
-  if (silentCommands.has(name)) return "missing";
-  if (!["echo", "printf", "cat"].includes(name)) return "unclear";
-  const text = rest.filter((word) => !/^-[a-z]+$/iu.test(word)).concat(hereDocuments);
-  return text.some((part) => part.trim() !== "") ? "written" : "missing";
+function writtenReason(command) {
+  if (silentCommands.has(command.words[0] ?? "")) return "missing";
+  const text = printedText(command);
+  if (text === null) return "unclear";
+  return text.trim() === "" ? "missing" : "written";
 }
 function listStart(commands, position) {
   let start = position;
@@ -5708,13 +5944,16 @@ function githubEntryPathGaps(file, harnesses, preflightScripts) {
   }
   const result2 = { gaps: [], problems: [] };
   const workflow = asRecord(document) ?? {};
+  const invalid = invalidWorkflowPart(workflow);
   for (const [jobId, jobValue] of Object.entries(asRecord(workflow.jobs) ?? {})) {
     const job = asRecord(jobValue) ?? {};
     const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
     const preflights = [];
     steps.forEach((step, index) => {
       const [launch] = stepLaunches(step, harnesses);
-      if (launch) {
+      if (launch && invalid) {
+        result2.problems.push(`${file.path} starts an agent but cannot run: ${invalid}`);
+      } else if (launch) {
         const label = typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
         const where = `${file.path} job ${jobId}, ${label}`;
         judgeEntryStep(where, launch.harness.name, step, preflights, result2);
@@ -5833,12 +6072,12 @@ function evaluateHarnessPreflight(input) {
     input.scripts,
     input.unread ?? /* @__PURE__ */ new Set()
   );
-  const problems = [
+  const unreadSettings = [
     ...parsed.problems,
     ...unreadHookFiles(input),
-    ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles),
-    ...unsupported
+    ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles)
   ];
+  const problems = [...unreadSettings, ...unsupported];
   const references2 = [
     .../* @__PURE__ */ new Set([...input.hookFiles.map(({ path }) => path), ...wired.map(({ script }) => script)])
   ];
@@ -5870,7 +6109,10 @@ function evaluateHarnessPreflight(input) {
       enforcement: "harness-enforced"
     };
   }
-  const unjudged = problems.filter(({ harness }) => !wired.some(({ hook }) => hook.harness.id === harness)).map(({ text }) => text);
+  const unjudged = [
+    ...unreadSettings,
+    ...unsupported.filter(({ harness }) => !wired.some(({ hook }) => hook.harness.id === harness))
+  ].map(({ text }) => text);
   return sessionResult(wired, wiredSummary, references2, unjudged, input);
 }
 function sessionResult(wired, wiredSummary, references2, unjudged, input) {
@@ -5890,10 +6132,7 @@ function sessionResult(wired, wiredSummary, references2, unjudged, input) {
   if (unjudged.length > 0) {
     return {
       status: "unknown",
-      summary: withNotes(
-        `${wiredSummary}, but the hooks of another harness could not be read`,
-        unjudged
-      ),
+      summary: withNotes(`${wiredSummary}, but not all tracked hooks could be read`, unjudged),
       references: references2,
       enforcement: "harness-enforced"
     };
@@ -7642,16 +7881,32 @@ function githubInputIsEnabled(value) {
   if (value === true) return true;
   return typeof value === "string" && value.trim().toLowerCase() !== "false";
 }
+var githubLiteral = String.raw`'(?:[^']|'')*'`;
+function githubExpressions(value) {
+  const expression = new RegExp(String.raw`\$\{\{((?:${githubLiteral}|[^'}])*)\}\}`, "g");
+  return [...value.matchAll(expression)].map((match) => match[1] ?? "").filter((body) => !/[&|!=<>]/.test(body.replace(new RegExp(githubLiteral, "g"), "")));
+}
+function githubExpressionMatches(value, pattern) {
+  return githubExpressions(value).flatMap(
+    (body) => [...body.matchAll(new RegExp(`${githubLiteral}|${pattern}`, "gi"))].filter(
+      ([text]) => !text.startsWith("'")
+    )
+  );
+}
 function githubHashedFiles(key) {
-  return [...key.matchAll(/hashfiles\s*\(([^)]*)\)/gi)].flatMap(
-    (match) => (match[1] ?? "").split(",").map((argument) => argument.trim().replace(/^['"]|['"]$/g, "")).map((file) => file.replace(/^(?:\*\*\/)+/, "").replace(/^\.\//, "")).filter((file) => file.length > 0 && !/[*?[\]{}]/.test(file))
+  const calls = githubExpressionMatches(
+    key,
+    String.raw`\bhashfiles\s*\(((?:${githubLiteral}|[^')])*)\)`
+  );
+  return calls.flatMap(
+    ([, files = ""]) => (files.match(new RegExp(githubLiteral, "g")) ?? []).map((literal) => literal.slice(1, -1)).map((file) => file.replace(/^(?:\*\*\/)+/, "").replace(/^\.\//, "")).filter((file) => file.length > 0 && !/[*?[\]{}]/.test(file))
   );
 }
 function githubStepOutputReferences(key) {
-  return [...key.matchAll(/steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)/gi)].map((match) => ({
-    stepId: match[1] ?? "",
-    output: (match[2] ?? "").toLowerCase()
-  }));
+  return githubExpressionMatches(
+    key,
+    String.raw`\bsteps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)`
+  ).map(([, stepId = "", output = ""]) => ({ stepId, output: output.toLowerCase() }));
 }
 function githubConditionEvents(value, parentEvents) {
   if (value === void 0 || value === true) {
@@ -8052,7 +8307,7 @@ function resolveComputedExitCodes(source, path) {
   ).join("\n");
 }
 function returnsNonZeroLiteral(line) {
-  return /\breturn\s[\s(]*[1-9]\d*[\s)]*;?$/.test(line.trim());
+  return /\breturn\s[\s(]*[-+]?[1-9]\d*[\s)]*;?$/.test(line.trim());
 }
 function trimTrailingSlashes(path) {
   let end = path.length;

@@ -1793,21 +1793,46 @@ function githubInputIsEnabled(value: unknown): boolean {
   return typeof value === 'string' && value.trim().toLowerCase() !== 'false';
 }
 
+const githubLiteral = String.raw`'(?:[^']|'')*'`;
+
+/**
+ * The `${{ ... }}` expressions in a value that always contribute what they name. Text outside them
+ * is constant, and one with an operator may choose another value.
+ */
+function githubExpressions(value: string): string[] {
+  const expression = new RegExp(String.raw`\$\{\{((?:${githubLiteral}|[^'}])*)\}\}`, 'g');
+  return [...value.matchAll(expression)]
+    .map((match) => match[1] ?? '')
+    .filter((body) => !/[&|!=<>]/.test(body.replace(new RegExp(githubLiteral, 'g'), '')));
+}
+
+/** What a pattern finds in a value's expressions, outside their quoted literals. */
+function githubExpressionMatches(value: string, pattern: string): RegExpExecArray[] {
+  return githubExpressions(value).flatMap((body) =>
+    [...body.matchAll(new RegExp(`${githubLiteral}|${pattern}`, 'gi'))].filter(
+      ([text]) => !text.startsWith("'"),
+    ),
+  );
+}
+
 function githubHashedFiles(key: string): string[] {
-  return [...key.matchAll(/hashfiles\s*\(([^)]*)\)/gi)].flatMap((match) =>
-    (match[1] ?? '')
-      .split(',')
-      .map((argument) => argument.trim().replace(/^['"]|['"]$/g, ''))
+  const calls = githubExpressionMatches(
+    key,
+    String.raw`\bhashfiles\s*\(((?:${githubLiteral}|[^')])*)\)`,
+  );
+  return calls.flatMap(([, files = '']) =>
+    (files.match(new RegExp(githubLiteral, 'g')) ?? [])
+      .map((literal) => literal.slice(1, -1))
       .map((file) => file.replace(/^(?:\*\*\/)+/, '').replace(/^\.\//, ''))
       .filter((file) => file.length > 0 && !/[*?[\]{}]/.test(file)),
   );
 }
 
 function githubStepOutputReferences(key: string): Array<{ output: string; stepId: string }> {
-  return [...key.matchAll(/steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)/gi)].map((match) => ({
-    stepId: match[1] ?? '',
-    output: (match[2] ?? '').toLowerCase(),
-  }));
+  return githubExpressionMatches(
+    key,
+    String.raw`\bsteps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)`,
+  ).map(([, stepId = '', output = '']) => ({ stepId, output: output.toLowerCase() }));
 }
 
 function githubConditionEvents(value: unknown, parentEvents: Set<string>): GitHubConditionEvents {
@@ -2379,7 +2404,7 @@ function resolveComputedExitCodes(source: string, path: string): string {
 
 /** True when a source line ends in `return <non-zero integer>`, optionally parenthesised. */
 function returnsNonZeroLiteral(line: string): boolean {
-  return /\breturn\s[\s(]*[1-9]\d*[\s)]*;?$/.test(line.trim());
+  return /\breturn\s[\s(]*[-+]?[1-9]\d*[\s)]*;?$/.test(line.trim());
 }
 
 function trimTrailingSlashes(path: string): string {

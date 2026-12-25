@@ -3906,6 +3906,37 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(await v05Mismatches(v05AuthorityEdgeCases)).toEqual([]);
   }, 60_000);
 
+  it('keeps an attested platform answer visible when a harness rule denies the action', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const denyMerge = 'Bash(gh pr merge *)';
+    const calibration = v05AuthorityCase(
+      'attested-permission-denied-by-a-harness-rule',
+      { '.claude/settings.json': v05Permissions({ deny: [denyMerge] }) },
+      'met',
+      [
+        v05PlatformRecord({
+          actions: { ...(v05PlatformRecord().claims.actions as object), merge: 'unknown' },
+        }),
+        v05PlatformRecord({ actions: { merge: 'permitted' } }, 'attested'),
+        v05PermissionSession([denyMerge]),
+      ],
+    );
+    const repository = await materializeCalibrationCase(calibration);
+    try {
+      const report = await assess(repository, benchmark, controls, 'pr-creation', {
+        now: new Date(v05DefaultAssessedAt),
+        agentEvidence: v05AgentEvidence(calibration, repository),
+        attestations: v05Attestations(calibration),
+      });
+      expect(controlStatus(report, 'ADRB-SEC-008')).toMatchObject({
+        status: 'met',
+        confidence: 'attested',
+      });
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('judges agent authority separately for every readiness profile', async () => {
     const { benchmark, controls } = await loadBenchmark(v05Root);
     const repository = await gitFixture({ 'README.md': '# Fixture\n' });
@@ -4665,6 +4696,36 @@ const v05EdgeCases: CalibrationCase[] = [
     },
     { 'ADRB-ENV-003': 'not_met' },
   ),
+  ...(
+    [
+      ['literal-hash-calls', "deps-hashFiles('package-lock.json')-hashFiles('.nvmrc')"],
+      ['quoted-hash-calls', "deps-${{ 'hashFiles(''package-lock.json'', ''.nvmrc'')' }}"],
+      [
+        'optional-hash-calls',
+        "deps-${{ inputs.fresh && hashFiles('package-lock.json', '.nvmrc') }}",
+      ],
+    ] as const
+  ).map(([id, key]) =>
+    v05EdgeCase(
+      `cache-key-with-${id}`,
+      {
+        ...v05NodeProject,
+        '.github/workflows/verify.yml': v05NodeWorkflow(`- uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- id: deps
+  uses: actions/cache@v4
+  with:
+    path: node_modules
+    key: "${key}"
+- if: steps.deps.outputs.cache-hit != 'true'
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+      },
+      { 'ADRB-ENV-003': 'not_met' },
+    ),
+  ),
   v05EdgeCase(
     'fan-out-with-floating-runtime',
     {
@@ -4699,29 +4760,33 @@ const v05EdgeCases: CalibrationCase[] = [
     },
     { 'ADRB-CTX-003': 'not_met' },
   ),
-  v05EdgeCase(
-    'python-computed-exit',
-    {
-      'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `pytest`.\n',
-      'scripts/check_agent_docs.py': [
-        'import sys',
-        '',
-        '',
-        'def main():',
-        "    with open('AGENTS.md', encoding='utf-8') as handle:",
-        '        guidance = handle.read()',
-        "    if '## Verification' not in guidance:",
-        "        print('AGENTS.md has no Verification section.', file=sys.stderr)",
-        '        return 1',
-        '    return 0',
-        '',
-        '',
-        'sys.exit(main())',
-        '',
-      ].join('\n'),
-      '.github/workflows/verify.yml': v05NodeWorkflow('- run: python3 scripts/check_agent_docs.py'),
-    },
-    { 'ADRB-CTX-003': 'met' },
+  ...['1', '-1'].map((status) =>
+    v05EdgeCase(
+      `python-computed-exit-${status}`,
+      {
+        'AGENTS.md': '# Agent instructions\n\n## Verification\n\nRun `pytest`.\n',
+        'scripts/check_agent_docs.py': [
+          'import sys',
+          '',
+          '',
+          'def main():',
+          "    with open('AGENTS.md', encoding='utf-8') as handle:",
+          '        guidance = handle.read()',
+          "    if '## Verification' not in guidance:",
+          "        print('AGENTS.md has no Verification section.', file=sys.stderr)",
+          `        return ${status}`,
+          '    return 0',
+          '',
+          '',
+          'sys.exit(main())',
+          '',
+        ].join('\n'),
+        '.github/workflows/verify.yml': v05NodeWorkflow(
+          '- run: python3 scripts/check_agent_docs.py',
+        ),
+      },
+      { 'ADRB-CTX-003': 'met' },
+    ),
   ),
   v05EdgeCase(
     'computed-exit-in-nested-function-only',
@@ -4969,6 +5034,69 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       status,
       [v05Session('UserPromptSubmit', v05PreflightCommand)],
     ),
+  ),
+  v05PreflightScriptCase('decision-in-an-argument-printf-never-prints', 'not_met', [
+    'printf "" \'{"decision":"block"}\'',
+  ]),
+  v05PreflightScriptCase('decision-built-by-a-printf-format', 'met', [
+    'printf \'{"decision":"%s","reason":"%s"}\\n\' block "node is not installed"',
+  ]),
+  v05PreflightScriptCase('decision-inside-a-sentence', 'unknown', [
+    'echo \'Print {"decision":"block"} to stop a prompt.\'',
+  ]),
+  v05PreflightScriptCase('decision-passed-through-a-pipe', 'unknown', [
+    'echo \'{"decision":"block"}\' | tee preflight.log',
+  ]),
+  v05PreflightScriptCase('decision-built-by-jq', 'met', [
+    'jq -n --arg reason "node is not installed" \'{decision: "block", reason: $reason}\'',
+  ]),
+  v05PreflightScriptCase('decision-that-jq-filters', 'unknown', [
+    'jq -n \'{decision: "block"} | select(false)\'',
+  ]),
+  v05PreflightScriptCase('blocking-exit-in-a-background-group', 'not_met', [
+    '{ exit 2; } &',
+    'wait',
+    'exit 0',
+  ]),
+  v05PreflightScriptCase('blocking-exit-in-a-background-list', 'not_met', [
+    'exit 2 || true &',
+    'wait',
+    'exit 0',
+  ]),
+  v05HarnessCase(
+    'inline-hooks-beside-a-wired-hook',
+    {
+      '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.codex/config.toml': '[hooks]\n',
+    },
+    'unknown',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'unread-hook-script-beside-a-wired-hook',
+    {
+      '.codex/hooks.json': JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [v05PreflightCommand, 'python3 scripts/log_prompt.py'].map(
+            (command) => ({ hooks: [{ type: 'command', command }] }),
+          ),
+        },
+      }),
+      'scripts/log_prompt.py': 'print("logged")\n',
+    },
+    'met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-agent-in-a-workflow-github-refuses',
+    {
+      '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': v05AgentWorkflow(
+        `- run: ${v05PreflightCommand}\n- run: ${v05AgentRun}`,
+      ).replace('    runs-on: ubuntu-latest\n', ''),
+    },
+    'unknown',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
   ),
   v05PreflightScriptCase('preflight-with-unreadable-syntax', 'unknown', [
     'echo "preflight',
@@ -5477,10 +5605,72 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
     agent: ['      - run: grep -rn claude -p --max-turns 10 docs'],
     summary: 'in a script it cannot read',
   }),
-  v05DecisionCase('agent-words-that-are-only-printed', 'not_met', 'failure()', {
-    agent: ['      - run: echo claude -p example --max-turns 10'],
-    summary: 'No tracked CI workflow starts an agent harness',
+  ...[
+    'echo claude -p example --max-turns 10',
+    'env echo claude -p example --max-turns 10',
+    'timeout 10m env LABEL=agent printf "%s" claude -p example',
+    `echo bash -c "claude -p example --max-turns 10"`,
+  ].map((command, index) =>
+    v05DecisionCase(`agent-words-that-are-only-printed-${index + 1}`, 'not_met', 'failure()', {
+      agent: [`      - run: ${JSON.stringify(command)}`],
+      summary: 'No tracked CI workflow starts an agent harness',
+    }),
+  ),
+  ...[
+    'env grep -rn claude -p --max-turns 10 docs',
+    'yarn claude -p Review --max-turns 10',
+    'docker run agent sh -c "claude -p Review --max-turns 10"',
+  ].map((command, index) =>
+    v05DecisionCase(
+      `agent-behind-a-command-it-does-not-know-${index + 1}`,
+      'unknown',
+      'failure()',
+      {
+        agent: [`      - run: ${JSON.stringify(command)}`],
+        summary: 'in a script it cannot read',
+      },
+    ),
+  ),
+  ...[
+    'npx -y @anthropic-ai/claude-code@latest -p Review --max-turns 10',
+    'sudo -u agent env -u DEBUG CI=1 nice -n 5 claude -p Review --max-turns 10',
+    'timeout -k 30s --signal=TERM 15m codex exec Review',
+  ].map((command, index) =>
+    v05DecisionCase(`agent-behind-known-wrappers-${index + 1}`, 'met', 'failure()', {
+      agent: [`      - run: ${JSON.stringify(command)}`],
+    }),
+  ),
+  ...['timeout 0 nice -n 5', 'timeout -k 5 0', 'timeout "$LIMIT" nice -n 5'].map((wrapper, index) =>
+    v05DecisionCase(`timeout-wrapper-without-a-limit-${index + 1}`, 'not_met', 'failure()', {
+      agent: [`      - run: ${JSON.stringify(`${wrapper} codex exec Review`)}`],
+      summary: 'starts Codex with no turn, time or spend cap',
+    }),
+  ),
+  v05DecisionCase('decision-after-a-background-agent', 'unknown', 'failure()', {
+    agent: ['      - run: "{ claude -p Review --max-turns 20; } &"'],
+    summary: 'cannot tell whether step "Hand off" then runs',
   }),
+  ...(
+    [
+      ['without-a-runner', '    runs-on: ubuntu-latest\n', '', 'job fix names no runner'],
+      [
+        'with-a-step-that-does-nothing',
+        '      - uses: actions/checkout@v4\n',
+        '      - name: Checkout\n',
+        'step 1 is neither one command nor one action',
+      ],
+    ] as const
+  ).map(([id, valid, invalid, summary]) =>
+    v05RunCap(
+      `job-${id}`,
+      v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Claude(' --max-turns 20'))).replace(
+        valid,
+        invalid,
+      ),
+      'unknown',
+      summary,
+    ),
+  ),
   v05RunCap(
     'dispatch-capped-by-job-timeout',
     v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Codex, { timeout: '30' })),

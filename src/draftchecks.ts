@@ -22,6 +22,8 @@ const defaultActivityTypes = ['opened', 'reopened', 'synchronize'];
 /** What a pull request does while it stays a draft. */
 const draftActivity = ['opened', 'synchronize'];
 
+const draftState = 'github.event.pull_request.draft';
+
 /** Why a job does not run on drafts, or a note that its condition could not be decided. */
 type DraftSkip = { skips: string } | { undecided: string } | null;
 
@@ -113,33 +115,42 @@ function draftSkip(
 
 /**
  * What a condition does on every start of the workflow for a draft pull request, optionally after a
- * needed job was skipped. A condition that does the same for other pull requests counts as running,
- * because the draft state does not decide it.
+ * needed job was skipped. A start that skips the job for other pull requests too says nothing about
+ * drafts, and an undecided condition counts as running when it reads nothing that drafts change.
  */
 function conditionOnDrafts(
   condition: unknown,
   states: Array<{ event: string; action: string }>,
   skippedJob: string | null,
 ): ConditionResult {
-  const results = states.map(({ event, action }): ConditionResult => {
-    const evaluate = (draft: boolean, afterSkip: string | null) => {
+  const neededResult = skippedJob === null ? null : `needs.${skippedJob.toLowerCase()}.result`;
+  const decisive = [draftState, ...(neededResult === null ? [] : [neededResult])];
+  let readsDraft = typeof condition === 'string' && /draft/iu.test(condition);
+  const results = states.flatMap(({ event, action }): ConditionResult[] => {
+    const evaluate = (draft: boolean) => {
+      const skipped = draft && neededResult !== null;
       const values = new Map<string, string | boolean>([
         ['github.event_name', event],
         ['github.event.action', action],
-        ['github.event.pull_request.draft', draft],
-        ...(afterSkip === null
-          ? []
-          : [[`needs.${afterSkip.toLowerCase()}.result`, 'skipped'] as const]),
+        [draftState, draft],
+        ...(skipped ? [[neededResult, 'skipped'] as const] : []),
       ]);
       return evaluateCondition(condition, {
-        outcome: afterSkip === null ? 'success' : 'skipped',
-        value: (path) => values.get(path),
+        outcome: skipped ? 'skipped' : 'success',
+        value: (path) => {
+          // A whole object, as in `toJSON(github.event)`, contains the state too.
+          readsDraft ||= decisive.some((name) => name === path || name.startsWith(`${path}.`));
+          return values.get(path);
+        },
       });
     };
-    const onDraft = evaluate(true, skippedJob);
-    return onDraft === evaluate(false, null) ? 'runs' : onDraft;
+    const onDraft = evaluate(true);
+    const otherwise = evaluate(false);
+    if (onDraft === 'skipped' && otherwise === 'skipped') return [];
+    if (onDraft === 'unknown' && otherwise === 'unknown') return [readsDraft ? 'unknown' : 'runs'];
+    return [onDraft];
   });
-  if (results.includes('runs')) return 'runs';
+  if (results.length === 0 || results.includes('runs')) return 'runs';
   return results.includes('unknown') ? 'unknown' : 'skipped';
 }
 

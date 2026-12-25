@@ -1,6 +1,6 @@
 import { parse } from 'yaml';
 import { evaluateCondition } from './conditions.js';
-import { commandFailsStep, githubStepRun } from './githubrun.js';
+import { commandFailsStep, githubStepRun, invalidWorkflowPart } from './githubrun.js';
 import { lineLaunches, stepLaunches } from './launches.js';
 import { asRecord, withNotes } from './records.js';
 import type { CheckStatus, Harness, HarnessBlockingEvent, HarnessSession } from './schema.js';
@@ -8,6 +8,7 @@ import {
   inlinedCommands,
   outputTarget,
   parseShell,
+  printedText,
   runsUnconditionally,
   type ShellCommand,
 } from './shell.js';
@@ -247,9 +248,12 @@ const silentCommands = new Set([
   '[',
   '[[',
   'cd',
+  'declare',
   'exit',
   'export',
   'false',
+  'local',
+  'readonly',
   'set',
   'test',
   'true',
@@ -279,10 +283,16 @@ export function shellScriptBlocking(
   }
   const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
   if (blockingExits.length === 0) {
-    const decision = contract.json_decisions.find((candidate) =>
-      printsDecision(commands, candidate),
-    );
-    if (decision) return { method: `a structured "${decision.field}": "${decision.value}" output` };
+    const outputs = contract.json_decisions.map((decision) => ({
+      decision: `structured "${decision.field}": "${decision.value}" output`,
+      output: decisionOutput(commands, decision),
+    }));
+    const printed = outputs.find(({ output }) => output === 'printed');
+    if (printed) return { method: `a ${printed.decision}` };
+    const unclear = outputs.find(({ output }) => output === 'unclear');
+    if (unclear) {
+      return { unread: `may print a ${unclear.decision} in a form this check does not follow` };
+    }
     const alternatives = contract.json_decisions.length > 0 ? ' or a structured decision' : '';
     return {
       reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`,
@@ -319,13 +329,16 @@ function shellExits(commands: ShellCommand[]): ShellExit[] {
   });
 }
 
+type DecisionOutput = 'printed' | 'unclear' | 'absent';
+
 /** Whether a command the script can reach prints the decision to the harness on standard output. */
-function printsDecision(
+function decisionOutput(
   commands: ShellCommand[],
   { field, value }: HarnessBlockingEvent['json_decisions'][number],
-): boolean {
-  const quoted = new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, 'u');
-  const jqObject = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, 'u');
+): DecisionOutput {
+  const json = new RegExp(String.raw`"${field}"\s*:\s*"${value}"`, 'u');
+  const filter = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, 'u');
+  const mention = new RegExp(String.raw`\b${field}\\?"?\s*:\s*\\?"${value}\\?"`, 'u');
   const variables = new Map(
     commands
       .flatMap(({ assignments }) => assignments)
@@ -333,19 +346,65 @@ function printsDecision(
         const split = assignment.indexOf('=');
         return [assignment.slice(0, split), assignment.slice(split + 1)] as const;
       })
-      .filter(([, assigned]) => quoted.test(assigned)),
+      .filter(([, assigned]) => mention.test(assigned)),
   );
-  return commands.some((command) => {
-    const [name = '', ...rest] = command.words;
-    if (!['echo', 'printf', 'cat', 'jq'].includes(name)) return false;
-    if (outputTarget(command) !== 'stdout') return false;
-    const printed = [...rest, ...command.hereDocuments]
-      .join(' ')
-      .replace(/\$\{?(\w+)\}?/gu, (reference, variable: string) => {
-        return variables.get(variable) ?? reference;
-      });
-    return (name === 'jq' ? jqObject : quoted).test(printed);
+  const expanded = (text: string) =>
+    text.replace(/\$\{?(\w+)\}?/gu, (reference, variable: string) => {
+      return variables.get(variable) ?? reference;
+    });
+  const outputs = commands.map((original): DecisionOutput => {
+    const [name = ''] = original.words;
+    const target = outputTarget(original);
+    if (silentCommands.has(name) || !['stdout', 'pipe'].includes(target)) return 'absent';
+    const words = original.words.map(expanded);
+    const command = { ...original, words, hereDocuments: original.hereDocuments.map(expanded) };
+    const text = printedText(command);
+    const said = text ?? [...command.words, ...command.hereDocuments].join(' ');
+    if (!mention.test(said)) return 'absent';
+    const object = name === 'jq' ? jqObject(words) : text;
+    const prints =
+      object !== null && isOneObject(object) && (name === 'jq' ? filter : json).test(object);
+    return prints && target === 'stdout' ? 'printed' : 'unclear';
   });
+  if (outputs.includes('printed')) return 'printed';
+  return outputs.includes('unclear') ? 'unclear' : 'absent';
+}
+
+/** Options of `jq` that change only how it prints, and those that take values. */
+const jqFlags = /^(?:-[acnrjS]+|--(?:ascii|compact|raw)-output|--null-input|--sort-keys|--tab)$/u;
+const jqValueOptions = new Map([
+  ['--arg', 2],
+  ['--argjson', 2],
+  ['--indent', 1],
+  ['--rawfile', 2],
+  ['--slurpfile', 2],
+]);
+
+/** The program of a `jq` command that builds its output without reading input, or null. */
+function jqObject(words: string[]): string | null {
+  let withoutInput = false;
+  let position = 1;
+  while (words[position]?.startsWith('-')) {
+    const option = words[position] ?? '';
+    const values = jqValueOptions.get(option);
+    if (values === undefined && !jqFlags.test(option)) return null;
+    withoutInput ||= option === '--null-input' || /^-\w*n/u.test(option);
+    position += 1 + (values ?? 0);
+  }
+  return withoutInput ? (words[position] ?? null) : null;
+}
+
+/** Whether a text is one `{ ... }` and nothing else. */
+function isOneObject(text: string): boolean {
+  const structure = text.trim().replace(/"(?:[^"\\]|\\[\s\S])*"/gu, '""');
+  if (!structure.startsWith('{')) return false;
+  let depth = 0;
+  for (let index = 0; index < structure.length; index += 1) {
+    if (structure.charAt(index) === '{') depth += 1;
+    if (structure.charAt(index) === '}') depth -= 1;
+    if (depth === 0) return index === structure.length - 1;
+  }
+  return false;
 }
 
 type StderrReason = 'written' | 'unclear' | 'missing';
@@ -367,12 +426,11 @@ function reasonBefore(commands: ShellCommand[], { command, position }: ShellExit
 }
 
 /** Whether a command prints something: `true >&2` redirects its output but has none. */
-function writtenReason({ words, hereDocuments }: ShellCommand): StderrReason {
-  const [name = '', ...rest] = words;
-  if (silentCommands.has(name)) return 'missing';
-  if (!['echo', 'printf', 'cat'].includes(name)) return 'unclear';
-  const text = rest.filter((word) => !/^-[a-z]+$/iu.test(word)).concat(hereDocuments);
-  return text.some((part) => part.trim() !== '') ? 'written' : 'missing';
+function writtenReason(command: ShellCommand): StderrReason {
+  if (silentCommands.has(command.words[0] ?? '')) return 'missing';
+  const text = printedText(command);
+  if (text === null) return 'unclear';
+  return text.trim() === '' ? 'missing' : 'written';
 }
 
 /** The first command of the `&&` and `||` list that the command at this position belongs to. */
@@ -429,13 +487,16 @@ function githubEntryPathGaps(
   }
   const result: EntryPathResult = { gaps: [], problems: [] };
   const workflow = asRecord(document) ?? {};
+  const invalid = invalidWorkflowPart(workflow);
   for (const [jobId, jobValue] of Object.entries(asRecord(workflow.jobs) ?? {})) {
     const job = asRecord(jobValue) ?? {};
     const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
     const preflights: Record<string, unknown>[] = [];
     steps.forEach((step, index) => {
       const [launch] = stepLaunches(step, harnesses);
-      if (launch) {
+      if (launch && invalid) {
+        result.problems.push(`${file.path} starts an agent but cannot run: ${invalid}`);
+      } else if (launch) {
         const label =
           typeof step.name === 'string' ? `step "${step.name.trim()}"` : `step ${index + 1}`;
         const where = `${file.path} job ${jobId}, ${label}`;
@@ -594,12 +655,12 @@ export function evaluateHarnessPreflight(input: HarnessPreflightInput): HarnessP
     input.scripts,
     input.unread ?? new Set(),
   );
-  const problems = [
+  const unreadSettings = [
     ...parsed.problems,
     ...unreadHookFiles(input),
     ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles),
-    ...unsupported,
   ];
+  const problems = [...unreadSettings, ...unsupported];
   const references = [
     ...new Set([...input.hookFiles.map(({ path }) => path), ...wired.map(({ script }) => script)]),
   ];
@@ -631,10 +692,12 @@ export function evaluateHarnessPreflight(input: HarnessPreflightInput): HarnessP
       enforcement: 'harness-enforced',
     };
   }
-  // Another harness's preflight says nothing about a harness whose own hooks could not be read.
-  const unjudged = problems
-    .filter(({ harness }) => !wired.some(({ hook }) => hook.harness.id === harness))
-    .map(({ text }) => text);
+  // Settings that could not be read may change any hook. A script that could not be read matters
+  // only for a harness without a preflight that was.
+  const unjudged = [
+    ...unreadSettings,
+    ...unsupported.filter(({ harness }) => !wired.some(({ hook }) => hook.harness.id === harness)),
+  ].map(({ text }) => text);
   return sessionResult(wired, wiredSummary, references, unjudged, input);
 }
 
@@ -661,10 +724,7 @@ function sessionResult(
   if (unjudged.length > 0) {
     return {
       status: 'unknown',
-      summary: withNotes(
-        `${wiredSummary}, but the hooks of another harness could not be read`,
-        unjudged,
-      ),
+      summary: withNotes(`${wiredSummary}, but not all tracked hooks could be read`, unjudged),
       references,
       enforcement: 'harness-enforced',
     };

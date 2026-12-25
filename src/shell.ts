@@ -5,6 +5,8 @@
  * it does not follow makes the whole script unread (`null`), so callers fail closed.
  */
 
+import { baseName, wrappedCommand } from './wrappers.js';
+
 export type ShellConnector = '' | ';' | '&&' | '||' | '|' | '&';
 
 export interface ShellRedirect {
@@ -21,6 +23,8 @@ export interface ShellBlock {
   name: string | null;
   /** Never entered, such as the body of `if false`. */
   dead: boolean;
+  /** What a process of its own goes on to: the next command's input, or nothing that waits for it. */
+  followedBy?: '|' | '&';
 }
 
 export interface ShellCommand {
@@ -70,6 +74,11 @@ type RedirectToken = Extract<LexToken, { type: 'redirect' }>;
 
 class UnsupportedShell extends Error {}
 
+/** Commands that print their arguments instead of running them. */
+export const printers = new Set(['echo', 'printf']);
+/** Commands that run the string after `-c` as a script. */
+export const inlineShells = /^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u;
+
 const maxNestedScripts = 8;
 const assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
 const operators = ['&&', '||', ';;&', ';;', ';&', '|&', ';', '&', '|', '(', ')', '\n'];
@@ -107,8 +116,9 @@ export function runsUnconditionally(command: ShellCommand): boolean {
 }
 
 /** Where a command's standard output goes once its redirections apply. */
-export function outputTarget({ redirects, after }: ShellCommand): string {
-  let output = after === '|' ? 'pipe' : 'stdout';
+export function outputTarget({ redirects, after, blocks }: ShellCommand): string {
+  const piped = after === '|' || blocks.some(({ followedBy }) => followedBy === '|');
+  let output = piped ? 'pipe' : 'stdout';
   let errors = 'stderr';
   const destination = (target: string): string => {
     if (target === '1' || target === '/dev/stdout') return output;
@@ -125,6 +135,39 @@ export function outputTarget({ redirects, after }: ShellCommand): string {
     }
   }
   return output;
+}
+
+/**
+ * The text a command prints, with references such as `$NAME` as written, or null when it does not
+ * come from the command's own words.
+ */
+export function printedText({ words, hereDocuments }: ShellCommand): string | null {
+  const [name, ...rest] = words;
+  if (name === 'cat' && rest.every((word) => word === '-')) return hereDocuments.at(-1) ?? null;
+  if (name === 'echo') {
+    const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
+    return from < 0 ? '' : rest.slice(from).join(' ');
+  }
+  if (name !== 'printf') return null;
+  const [format = '', ...values] = rest[0] === '--' ? rest.slice(1) : rest;
+  return format.startsWith('-') ? null : formattedText(format, values);
+}
+
+/** What `printf` makes of plain `%s` and `%b`; it repeats the format while values are left. */
+function formattedText(format: string, values: string[]): string | null {
+  const conversions = format.match(/%./gu) ?? [];
+  if (conversions.some((conversion) => !['%%', '%s', '%b'].includes(conversion))) return null;
+  const perPass = conversions.filter((conversion) => conversion !== '%%').length;
+  const passes = perPass === 0 ? 1 : Math.max(1, Math.ceil(values.length / perPass));
+  const text = format.replace(/\\([\\"nt])/gu, (_match, escaped: string) => {
+    return { n: '\n', t: '\t' }[escaped] ?? escaped;
+  });
+  let next = 0;
+  return text.repeat(passes).replace(/%./gu, (conversion) => {
+    if (conversion === '%%') return '%';
+    next += 1;
+    return values[next - 1] ?? '';
+  });
 }
 
 /** Splits an argument string into words the way a shell quotes them; null when a quote is open. */
@@ -402,6 +445,8 @@ interface Frame {
   conditionFrom: number;
   /** Where the commands of the whole compound command start. */
   from: number;
+  /** Where the list that the compound command belongs to starts. */
+  listFrom: number;
   choice: number;
   kind: 'if' | 'while' | 'until' | 'for' | 'case' | 'group';
 }
@@ -425,7 +470,9 @@ class StructureReader {
   /** The fixed result of the `&&`/`||` list read so far, if it has one. */
   private listResult: boolean | null = null;
   private lastCommand: ShellCommand | null = null;
-  private lastCompound: { from: number; level: number } | null = null;
+  private lastCompound: { from: number } | null = null;
+  /** Where the commands of the current list start. */
+  private listFrom = 0;
   private readonly frames: Frame[] = [];
   private readonly found: ShellCommand[] = [];
 
@@ -467,15 +514,20 @@ class StructureReader {
 
   private connect(connector: ShellConnector): void {
     if (this.lastCommand) this.lastCommand.after = connector;
-    if (this.lastCompound && connector === '|') {
-      // Every part of a pipeline runs in its own process, so its `exit` does not end the script.
-      const { from, level } = this.lastCompound;
-      const process = this.block('subshell');
-      for (const { blocks } of this.found.slice(from)) blocks.splice(level, 0, process);
-    }
+    // Each part of a pipeline and a whole background list run in a process of their own, so an
+    // `exit` there does not end the script.
+    if (this.lastCompound && connector === '|') this.separateProcess(this.lastCompound.from, '|');
+    if (connector === '&') this.separateProcess(this.listFrom, '&');
+    if (connector === '&' || connector === ';') this.listFrom = this.found.length;
     this.lastCommand = null;
     this.lastCompound = null;
     this.connector = connector;
+  }
+
+  private separateProcess(from: number, followedBy: '|' | '&'): void {
+    const process = this.block('subshell', { followedBy });
+    const level = this.blocks().length;
+    for (const { blocks } of this.found.slice(from)) blocks.splice(level, 0, process);
   }
 
   /** Handles a reserved word in command position; returns false for an ordinary command. */
@@ -549,6 +601,7 @@ class StructureReader {
       branch: null,
       conditionFrom: from,
       from,
+      listFrom: this.listFrom,
       choice: this.blockCount,
     });
     this.startList();
@@ -559,7 +612,8 @@ class StructureReader {
     const frame = this.frames.pop();
     if (frame?.closes !== closer) throw new UnsupportedShell();
     this.startList();
-    this.lastCompound = { from: frame.from, level: this.blocks().length };
+    this.listFrom = frame.listFrom;
+    this.lastCompound = { from: frame.from };
   }
 
   private startList(): void {
@@ -567,6 +621,7 @@ class StructureReader {
     this.listResult = null;
     this.lastCommand = null;
     this.lastCompound = null;
+    this.listFrom = this.found.length;
   }
 
   private enterBranch(word: 'then' | 'do'): void {
@@ -768,7 +823,7 @@ class StructureReader {
 
   private block(
     kind: ShellBlock['kind'],
-    settings: Partial<Pick<ShellBlock, 'dead' | 'choice' | 'name'>> = {},
+    settings: Partial<Pick<ShellBlock, 'dead' | 'choice' | 'name' | 'followedBy'>> = {},
   ): ShellBlock {
     this.blockCount += 1;
     const id = this.blockCount;
@@ -785,10 +840,11 @@ function constantResult({ words, negated }: ShellCommand): boolean | null {
 
 /** The script a command line passes as text, as in `timeout 5m bash -lc "..."` or `eval "..."`. */
 function inlineScript(words: string[]): string | null {
-  if (words[0] === 'eval') return words.slice(1).join(' ');
+  const first = wrappedCommand(words).index;
+  if (words[first] === 'eval') return words.slice(first + 1).join(' ');
+  if (printers.has(baseName(words[first] ?? ''))) return null;
   for (const [index, word] of words.entries()) {
-    const executable = word.split('/').at(-1) ?? word;
-    if (!/^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u.test(executable)) continue;
+    if (index < first || !inlineShells.test(baseName(word))) continue;
     const flag = words.findIndex((candidate, at) => at > index && /^-[a-z]*c$/u.test(candidate));
     if (flag > index) return words[flag + 1] ?? null;
   }
@@ -896,11 +952,12 @@ export function inlinedCommands(script: ShellScript): ShellCommand[] {
 function callerBlocks(call: ShellCommand, fresh: (id: number) => number): ShellBlock[] {
   const blocks = [...call.blocks];
   // Negative ids cannot clash with the ids of the blocks in the function's body.
-  const add = (kind: ShellBlock['kind'], key: number) => {
+  const add = (kind: ShellBlock['kind'], key: number, settings: Partial<ShellBlock> = {}) => {
     const id = fresh(key);
-    blocks.push({ id, kind, choice: id, name: null, dead: false });
+    blocks.push({ id, kind, choice: id, name: null, dead: false, ...settings });
   };
   if (call.before === '&&' || call.before === '||') add('branch', -1);
-  if (call.before === '|' || call.after === '|' || call.after === '&') add('subshell', -2);
+  if (call.after === '|' || call.after === '&') add('subshell', -2, { followedBy: call.after });
+  else if (call.before === '|') add('subshell', -2);
   return blocks;
 }

@@ -21,6 +21,20 @@ const basicEscapes: Record<string, string> = {
   t: '\t',
 };
 const maxNesting = 32;
+/** Underscores may stand only between digits, and a decimal number has no leading zero. */
+const tomlNumbers = [
+  /^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?$/,
+  /^0x[\da-fA-F](?:_?[\da-fA-F])*$/,
+  /^0o[0-7](?:_?[0-7])*$/,
+  /^0b[01](?:_?[01])*$/,
+];
+const tomlDate = String.raw`\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])`;
+const tomlTime = String.raw`(?:[01]\d|2[0-3]):[0-5]\d(?::(?:[0-5]\d|60)(?:\.\d+)?)?`;
+const tomlDates = [
+  new RegExp(`^${tomlDate}$`),
+  new RegExp(`^${tomlTime}$`),
+  new RegExp(String.raw`^${tomlDate}[Tt ]${tomlTime}(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$`),
+];
 
 class TomlReader {
   private index = 0;
@@ -211,13 +225,13 @@ class TomlReader {
   }
 
   private scalar(): boolean | number | string {
-    const match = /^[A-Za-z0-9+\-.:_]+/.exec(this.text.slice(this.index, this.index + 200));
-    if (!match) throw new Error('Unsupported TOML value');
-    this.index += match[0].length;
-    if (match[0] === 'true' || match[0] === 'false') return match[0] === 'true';
-    const number = Number(match[0].replaceAll('_', ''));
-    if (!Number.isNaN(number)) return number;
-    if (/^\d/.test(match[0])) return match[0];
+    const rest = this.text.slice(this.index, this.index + 200);
+    // A space may separate a date from its time.
+    const text = /^(?:\d{4}-\d\d-\d\d \d)?[A-Za-z0-9+\-.:_]+/.exec(rest)?.[0] ?? '';
+    this.index += text.length;
+    if (text === 'true' || text === 'false') return text === 'true';
+    if (tomlNumbers.some((pattern) => pattern.test(text))) return Number(text.replaceAll('_', ''));
+    if (tomlDates.some((pattern) => pattern.test(text))) return text;
     throw new Error('Unsupported TOML value');
   }
 

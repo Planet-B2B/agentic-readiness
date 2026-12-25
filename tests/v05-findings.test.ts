@@ -53,11 +53,35 @@ describe('draft-skipped required checks', () => {
       "contains(github.event.pull_request.labels.*.name, 'ci') || !github.event.pull_request.draft",
       'undecided',
     ],
+    [
+      'a comparison it cannot decide',
+      "github.event.pull_request.draft == fromJSON('false')",
+      'undecided',
+    ],
+    ['the whole event', "${{ !contains(toJSON(github.event), 'draft-only') }}", 'undecided'],
+    ['nothing about drafts', 'github.actor != vars.BOT_NAME', 'runs'],
   ])('reads a draft condition with %s', (_name, condition, expected) => {
     const files = jobs(`  lint:\n    if: ${condition}\n    steps: [{ run: npm run lint }]\n`);
     const report = draftSkippedChecks(files, ['lint']);
     expect(report.issues).toHaveLength(expected === 'skips' ? 1 : 0);
     expect(report.problems).toHaveLength(expected === 'undecided' ? 1 : 0);
+  });
+
+  it('judges a job by the pull request event that can start it', () => {
+    const condition = "github.event_name == 'pull_request' && !github.event.pull_request.draft";
+    const files = jobs(
+      `  lint:\n    if: ${condition}\n    steps: [{ run: npm run lint }]\n`,
+      'on: [pull_request, pull_request_target]',
+    );
+    expect(draftSkippedChecks(files, ['lint']).issues).toHaveLength(1);
+  });
+
+  it('does not report a job that no pull request starts', () => {
+    const files = jobs(
+      "  publish:\n    if: github.event_name == 'push'\n    steps: [{ run: npm publish }]\n",
+      'on: [push, pull_request]',
+    );
+    expect(draftSkippedChecks(files, ['publish'])).toMatchObject({ issues: [], problems: [] });
   });
 
   it('does not report jobs that run on drafts, or only on drafts', () => {
@@ -525,12 +549,32 @@ describe('TOML settings', () => {
     'servers = { docs = 1 }\n[servers.other]\nx = 1',
     '[[hooks]]\nname = "a"\n[hooks]\nname = "b"',
     'key = nope',
+    'key = 1__2',
+    'key = 65__536',
+    'key = _1',
+    'key = 1_',
+    'key = 012',
+    'key = 1.',
+    'key = 0xZZ',
+    'key = 123garbage',
+    'key = 2026-13-01',
+    'key = 2026-12-25T25:00:00Z',
+    'key = 12:61',
     '= 1',
     'key = [1',
     'key = "\\q"',
     `key = ${'['.repeat(40)}`,
   ])('refuses %j instead of guessing', (text) => {
     expect(() => parseToml(text)).toThrow();
+  });
+
+  it('reads every number and date form', () => {
+    const numbers = '[0, -17, +1_000, 0xDEAD_beef, 0o17, 0b10, 1.5, -2e3, 6.02_2e-1]';
+    const dates = '[2026-12-25, 07:32:00, 2026-12-25T07:32:00.5Z, 2026-12-25 07:32:00+01:00]';
+    expect(parseToml(`numbers = ${numbers}\ndates = ${dates}`)).toMatchObject({
+      numbers: [0, -17, 1000, 0xdeadbeef, 15, 2, 1.5, -2000, 0.6022],
+      dates: ['2026-12-25', '07:32:00', '2026-12-25T07:32:00.5Z', '2026-12-25 07:32:00+01:00'],
+    });
   });
 
   it('lets a header define a table that another header only passed through', () => {
