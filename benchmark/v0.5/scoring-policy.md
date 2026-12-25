@@ -112,10 +112,11 @@ v0.5 adds three CI evidence rules (RFC 004). The `same-workflow` mode accepts co
 one job, or combined across jobs of one workflow file and trigger event when each contributing job
 proves a checkout, a pinned runtime and the required locked install; separate workflow files never
 combine. A step skipped on a cache hit keeps its place only behind a recognized cache that restores
-the installed dependency tree under a key bound to both a lockfile and the runtime. A tracked
-control-binding file may name a validator outside the filename lists, and a computed exit such as
-`process.exit(run())` counts as a blocking failure when `run` has a non-zero integer return outside
-its nested functions; neither removes the source-structure or CI execution checks.
+the installed dependency tree under a key bound to both a lockfile and the runtime that the job
+sets up. A tracked control-binding file may name a validator outside the filename lists, and a
+computed exit such as `process.exit(run())` counts as a blocking failure when `run` has a non-zero
+integer return outside its nested functions; neither removes the source-structure or CI execution
+checks.
 
 v0.5 also adds `harness_config` evidence for session-level outcomes. A blocking preflight wired
 through committed harness settings is reported as `harness-enforced` and stays `unknown` as a
@@ -183,8 +184,11 @@ still needs the platform claim or attestation for reviews, bypass actors and exc
 Filesystem scope, network egress and credential placement are reported separately. Each must be
 contained in every recorded environment by managed configuration or by the hosted environment. An
 open component leaves the control unmet. Committed harness settings are defaults that a machine can
-override, so on their own they leave it `unknown`. v0.4 accepted a status claim here; v0.5 refuses
-one.
+override, so on their own they leave it `unknown`. The records must also cover the environments that
+the guidance for `ADRB-ENV-005` lists: while that passage names a local checkout, hosted sandbox, CI
+runner or dev container that no active record is named after, the control stays `unknown`. The scanner
+recognizes only these four kinds, and it cannot tell whether the guidance or the records leave out
+an environment of another kind. v0.4 accepted a status claim here; v0.5 refuses one.
 
 When agent-collected and attested records of one kind are both active, every record must pass, so an
 agreeing record never outvotes a failing one. A result is labelled `attested` when any record behind it

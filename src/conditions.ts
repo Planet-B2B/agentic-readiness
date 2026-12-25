@@ -37,6 +37,9 @@ const tokenPatterns: Array<[RegExp, (text: string) => Token]> = [
 
 class UnsupportedCondition extends Error {}
 
+/** Deeper than anyone writes by hand, and far from exhausting the stack. */
+const maxNesting = 64;
+
 /** Whether a job or step with this `if` value runs in the given state. */
 export function evaluateCondition(condition: unknown, state: ConditionState): ConditionResult {
   if (condition === undefined || condition === null || condition === '') {
@@ -106,6 +109,7 @@ function nameToken(text: string): Token {
 class ConditionReader {
   namesStatus = false;
   private index = 0;
+  private depth = 0;
 
   constructor(
     private readonly tokens: Token[],
@@ -142,9 +146,12 @@ class ConditionReader {
   }
 
   private unary(): Value {
-    if (!this.accept('!')) return this.primary();
-    const truthy = truthiness(this.unary());
-    return truthy === null ? null : { known: !truthy };
+    // Every nested part of a condition passes through here.
+    if (this.depth >= maxNesting) throw new UnsupportedCondition();
+    this.depth += 1;
+    const value = this.accept('!') ? inverted(this.unary()) : this.primary();
+    this.depth -= 1;
+    return value;
   }
 
   private primary(): Value {
@@ -212,6 +219,11 @@ class ConditionReader {
   private require(operator: string): void {
     if (!this.accept(operator)) throw new UnsupportedCondition();
   }
+}
+
+function inverted(value: Value): Value {
+  const truthy = truthiness(value);
+  return truthy === null ? null : { known: !truthy };
 }
 
 function truthiness(value: Value): boolean | null {

@@ -18,6 +18,8 @@ export interface ContainmentInput {
   records: ContainmentRecord[];
   harnesses: ContainmentHarness[];
   settingsFiles: HarnessFile[];
+  /** What the records leave open about the environments that the guidance declares. */
+  gaps: string[];
 }
 
 export interface ContainmentOutcome {
@@ -37,10 +39,12 @@ export function evaluateContainment(input: ContainmentInput): ContainmentOutcome
   const judged = containmentComponents.map((component) =>
     judgeComponent(component, input.records, defaults.get(component) ?? []),
   );
+  // Without any record every component already says so.
+  const gaps = input.records.length > 0 ? input.gaps : [];
   const statuses = judged.map(({ status }) => status);
   return {
-    status: combinedStatus(statuses),
-    summary: judged.map(({ summary }) => summary).join('; '),
+    status: combinedStatus(gaps.length > 0 ? [...statuses, 'unknown'] : statuses),
+    summary: [...judged.map(({ summary }) => summary), ...gaps].join('; '),
     references: [...new Set([...defaults.values()].flat().map(({ path }) => path))],
   };
 }

@@ -47,7 +47,9 @@ A repository that only met the v0.4 wording of `ADRB-CTX-002` can drop from `pla
 - **`ADRB-RES-005`, new.** Unattended runs need an enforced turn, time or spend cap that ends in a named
   decision, and review loops must count rounds across runs.
 - **`ADRB-SEC-007`, changed.** A status claim no longer resolves it. Give a `containment` record for every
-  declared agent environment, covering filesystem scope, network egress and credential placement.
+  declared agent environment, covering filesystem scope, network egress and credential placement. Name
+  each record as the guidance names the environment: while the guidance lists a local checkout, hosted
+  sandbox, CI runner or dev container without a record, the control stays `unknown`.
 - **`ADRB-SEC-008`, new.** An `authority` record must show that the agent identity can do what the profile
   needs and is denied what the profile excludes. The result differs by profile.
 

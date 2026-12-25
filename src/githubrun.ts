@@ -1,5 +1,11 @@
 import { asRecord } from './records.js';
-import { parseShell, runsUnconditionally, type ShellCommand, type ShellScript } from './shell.js';
+import {
+  parseShell,
+  runsUnconditionally,
+  type ShellBlock,
+  type ShellCommand,
+  type ShellScript,
+} from './shell.js';
 
 /** How a GitHub Actions `run` step executes: its shell, whether failures stop it, and where it runs. */
 
@@ -136,15 +142,52 @@ export function failFastAt(commands: ShellCommand[], position: number, initial: 
   for (const command of commands.slice(0, position)) {
     const setting = failFastSetting(command);
     if (setting === null) continue;
-    // A function's body runs in the calling shell, so only the other blocks around it matter.
-    const apart = command.blocks.filter(
-      ({ id, kind }) => kind !== 'function' && target.every((block) => block.id !== id),
-    );
+    const apart = blocksApart(command, target);
     if (apart.some(({ kind }) => kind === 'subshell')) continue;
     const certain = apart.length === 0 && runsUnconditionally(command);
     failFast = certain ? setting : failFast && setting;
   }
   return failFast;
+}
+
+/**
+ * The blocks around a command that do not hold the target as well. A function's body runs in the
+ * calling shell, so its block sets nothing apart.
+ */
+function blocksApart({ blocks }: ShellCommand, target: ShellBlock[]): ShellBlock[] {
+  return blocks.filter(
+    ({ id, kind }) => kind !== 'function' && target.every((block) => block.id !== id),
+  );
+}
+
+/** Ways to name the directory a step starts in. */
+const rootDirectories = new Set([
+  '.',
+  './',
+  '$GITHUB_WORKSPACE',
+  '${GITHUB_WORKSPACE}',
+  '${{ github.workspace }}',
+  '$(git rev-parse --show-toplevel)',
+]);
+
+/** Whether the script may have left the directory it started in before it reaches this position. */
+export function leftDirectory(commands: ShellCommand[], position: number): boolean {
+  const target = commands[position]?.blocks ?? [];
+  let moved = false;
+  for (const command of commands.slice(0, position)) {
+    const wrapped = ['builtin', 'command'].includes(command.words[0] ?? '');
+    const [name = '', directory = ''] = command.words.slice(wrapped ? 1 : 0);
+    if (!['cd', 'pushd', 'popd'].includes(name)) continue;
+    const apart = blocksApart(command, target);
+    // A subshell that has ended takes its directory with it.
+    if (apart.some(({ kind }) => kind === 'subshell')) continue;
+    if (!rootDirectories.has(directory)) moved = true;
+    // `.` is wherever the script already is.
+    else if (!/^\.\/?$/u.test(directory) && apart.length === 0 && runsUnconditionally(command)) {
+      moved = false;
+    }
+  }
+  return moved;
 }
 
 /** What a `set` command does to fail-fast mode, or null when it leaves the mode alone. */
@@ -180,6 +223,8 @@ export function commandFailsStep(
   failFast: boolean,
 ): boolean {
   const command = commands[position];
-  if (!command || command.blocks.length > 0 || !runsUnconditionally(command)) return false;
+  if (!command || !runsUnconditionally(command)) return false;
+  // An inlined function runs in the calling shell; any other block may skip it or hide its failure.
+  if (command.blocks.some(({ kind }) => kind !== 'function')) return false;
   return failureEndsStep(commands, position, failFast);
 }

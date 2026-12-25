@@ -69,8 +69,26 @@ export async function loadBenchmark(root = defaultBenchmarkRoot): Promise<{
     applyDetectorAdapter(benchmark, controls, adapter);
   }
 
+  linkEnvironmentDeclarations(controls);
   validateCatalog(benchmark, controls);
   return { benchmark, controls };
+}
+
+/** Gives a containment check the passage rule of the control that declares agent environments. */
+function linkEnvironmentDeclarations(controls: Control[]): void {
+  for (const control of controls) {
+    for (const check of control.evidence) {
+      if (check.type !== 'containment' || !check.environments) continue;
+      const { declared_by: declaredBy } = check.environments;
+      const declaration = controls
+        .find(({ id }) => id === declaredBy)
+        ?.evidence.find((candidate) => candidate.type === 'content_groups');
+      if (!declaration) {
+        throw new Error(`${control.id} names ${declaredBy}, which has no content_groups evidence`);
+      }
+      check.environments.declaration = declaration;
+    }
+  }
 }
 
 function applyDetectorAdapter(

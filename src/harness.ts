@@ -1,7 +1,12 @@
 import { parse } from 'yaml';
 import { evaluateCondition } from './conditions.js';
 import { decisionOutput, silentCommands } from './decisions.js';
-import { commandFailsStep, githubStepRun, invalidWorkflowPart } from './githubrun.js';
+import {
+  commandFailsStep,
+  githubStepRun,
+  invalidWorkflowPart,
+  leftDirectory,
+} from './githubrun.js';
 import { lineLaunches, stepLaunches } from './launches.js';
 import { asRecord, withNotes } from './records.js';
 import type { CheckStatus, Harness, HarnessBlockingEvent, HarnessSession } from './schema.js';
@@ -257,7 +262,7 @@ export function shellScriptBlocking(
 ): BlockingResult {
   const script = parseShell(text);
   if (!script) return { unread: 'has shell syntax this check does not read' };
-  const commands = inlinedCommands(script);
+  const commands = reachedCommands(inlinedCommands(script));
   const exits = shellExits(commands);
   const code = harness.blocking_exit_code;
   if (exits.some(({ code: exitCode }) => exitCode === null)) {
@@ -285,6 +290,15 @@ export function shellScriptBlocking(
     }
   }
   return { method: `exit ${code}${harness.exit_requires_stderr_reason ? ' with a reason' : ''}` };
+}
+
+/** The commands up to a `false` that `set -e` ends the script at, with a status that blocks nothing. */
+function reachedCommands(commands: ShellCommand[]): ShellCommand[] {
+  const last = commands.findIndex(
+    ({ words }, position) =>
+      words.length === 1 && words[0] === 'false' && commandFailsStep(commands, position, false),
+  );
+  return last < 0 ? commands : commands.slice(0, last + 1);
 }
 
 /** How a script without a blocking exit code may still block: a decision printed for the harness. */
@@ -404,17 +418,18 @@ function githubEntryPathGaps(
     const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
     const preflights: PreflightStep[] = [];
     steps.forEach((step, index) => {
-      const [launch] = stepLaunches(step, harnesses);
-      if (launch && invalid) {
+      const launched = new Set(stepLaunches(step, harnesses).map(({ harness }) => harness));
+      if (launched.size > 0 && invalid) {
         result.problems.push(`${file.path} starts an agent but cannot run: ${invalid}`);
-      } else if (launch) {
+      } else {
         const label =
           typeof step.name === 'string' ? `step "${step.name.trim()}"` : `step ${index + 1}`;
         const where = `${file.path} job ${jobId}, ${label}`;
-        judgeEntryStep(where, launch.harness.name, step, preflights, result);
+        for (const harness of launched) {
+          judgeEntryStep(where, harness, step, ownPreflights(harness, preflights, wired), result);
+        }
       }
-      const sameArguments = githubStepPreflight(step, job, workflow, harnesses, wired);
-      if (sameArguments !== null) preflights.push({ step, sameArguments });
+      preflights.push(...githubStepPreflights(step, job, workflow, harnesses, wired));
     });
   }
   return result;
@@ -423,27 +438,38 @@ function githubEntryPathGaps(
 /** An earlier step that runs the script of a wired preflight and fails when it fails. */
 interface PreflightStep {
   step: Record<string, unknown>;
-  /** Whether it passes the script the arguments that a hook does; others may switch its checks off. */
-  sameArguments: boolean;
+  /** The harness whose hook runs the same script. */
+  harness: string;
+  /** Why it may check something else than the hook does, or null when it is the same preflight. */
+  doubt: string | null;
+}
+
+/** The preflights that guard a harness: its own where a hook wires one, and otherwise any. */
+function ownPreflights(
+  { id }: Harness,
+  preflights: PreflightStep[],
+  wired: WiredPreflight[],
+): PreflightStep[] {
+  const hasOwn = wired.some(({ hook }) => hook.harness.id === id);
+  return hasOwn ? preflights.filter(({ harness }) => harness === id) : preflights;
 }
 
 /** Records why a step that starts an agent is not stopped when an earlier preflight step fails. */
 function judgeEntryStep(
   where: string,
-  harness: string,
+  { name: harness }: Harness,
   step: Record<string, unknown>,
   preflights: PreflightStep[],
   result: EntryPathResult,
 ): void {
-  if (preflights.length === 0) {
-    result.gaps.push(`${where} starts ${harness} without running the preflight first`);
+  const [first] = preflights;
+  if (!first) {
+    result.gaps.push(`${where} starts ${harness} without running its preflight first`);
     return;
   }
-  const same = preflights.filter(({ sameArguments }) => sameArguments);
+  const same = preflights.filter(({ doubt }) => doubt === null);
   if (same.length === 0) {
-    result.problems.push(
-      `${where} starts ${harness} after the preflight ran with other arguments than in the hook`,
-    );
+    result.problems.push(`${where} starts ${harness} after the preflight ran ${first.doubt}`);
     return;
   }
   const afterFailure = same.map((preflight) => conditionAfterFailure(step.if, preflight.step));
@@ -466,34 +492,38 @@ function conditionAfterFailure(condition: unknown, failed: Record<string, unknow
   });
 }
 
-/**
- * Whether a step that always runs a wired preflight, and fails when that preflight fails, gives it
- * the same arguments as a hook; null when the step runs none.
- */
-function githubStepPreflight(
+/** The wired preflights that a step always runs, where the step fails when they fail. */
+function githubStepPreflights(
   step: Record<string, unknown>,
   job: Record<string, unknown>,
   workflow: Record<string, unknown>,
   harnesses: Harness[],
   wired: WiredPreflight[],
-): boolean | null {
-  if (step.if !== undefined) return null;
-  if (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false) return null;
+): PreflightStep[] {
+  if (step.if !== undefined) return [];
+  if (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false) return [];
   const run = githubStepRun(step, job, workflow);
-  if (!run?.script || !run.atRoot) return null;
+  if (!run?.script || !run.atRoot) return [];
   const commands = inlinedCommands(run.script);
-  const matches = commands.flatMap((command, position) => {
-    if (!commandFailsStep(commands, position, run.failFast)) return [];
-    return harnesses.flatMap((harness) => {
+  return commands.flatMap((command, position) => {
+    const matches = harnesses.flatMap((harness) => {
       const resolution = hookCommandScript(harness, command.text.replaceAll('\\\n', ' '));
       if (!('script' in resolution)) return [];
       const { script, args } = resolution;
       return wired
         .filter((preflight) => preflight.script === script)
-        .map((preflight) => preflight.args.join('\n') === args.join('\n'));
+        .map((preflight) => ({
+          id: preflight.hook.harness.id,
+          sameArguments: preflight.args.join('\n') === args.join('\n'),
+        }));
+    });
+    if (matches.length === 0 || !commandFailsStep(commands, position, run.failFast)) return [];
+    const moved = leftDirectory(commands, position);
+    return matches.map(({ id, sameArguments }): PreflightStep => {
+      const doubt = sameArguments ? null : 'with other arguments than in the hook';
+      return { step, harness: id, doubt: moved ? 'from another directory' : doubt };
     });
   });
-  return matches.length === 0 ? null : matches.includes(true);
 }
 
 /** Whether a session trusted the project settings and ran a wired hook of its harness. */

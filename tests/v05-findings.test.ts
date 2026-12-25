@@ -12,6 +12,7 @@ import type {
   PackageLauncher,
   ToolServerFile,
 } from '../src/schema.js';
+import { parseShell } from '../src/shell.js';
 import { parseToml } from '../src/toml.js';
 import { inspectToolServers } from '../src/toolservers.js';
 
@@ -334,17 +335,12 @@ describe('tool-server definitions', () => {
     format: 'json',
     servers_key: 'mcpServers',
   };
-  const inspectServer = (server: Record<string, unknown>) =>
+  const inspectServers = (servers: unknown) =>
     inspectToolServers(
-      [
-        {
-          path: '.mcp.json',
-          text: JSON.stringify({ mcpServers: { tracker: server } }),
-          definition,
-        },
-      ],
+      [{ path: '.mcp.json', text: JSON.stringify({ mcpServers: servers }), definition }],
       launchers,
     );
+  const inspectServer = (server: Record<string, unknown>) => inspectServers({ tracker: server });
   const inspect = (server: Record<string, unknown>) =>
     inspectServer(server).issues.map((issue) => issue.replace('.mcp.json server "tracker" ', ''));
   const digest = `sha256:${'a'.repeat(64)}`;
@@ -451,6 +447,26 @@ describe('tool-server definitions', () => {
     expect(inspectServer({ command, args })).toMatchObject({
       issues: [],
       problems: ['.mcp.json server "tracker" hides the command it runs'],
+    });
+  });
+
+  it.each([
+    ['one text for all arguments', { command: 'npx', args: 'server@latest' }],
+    ['a number among the arguments', { command: 'npx', args: ['-y', 7] }],
+    ['a command that is no text', { command: { run: 'npx server' } }],
+    ['no table at all', 'npx server@latest'],
+  ])('says that it cannot read a server with %s', (_name, server) => {
+    expect(inspectServers({ tracker: server })).toMatchObject({
+      servers: 1,
+      problems: ['.mcp.json server "tracker" is defined in a form this check does not read'],
+    });
+  });
+
+  it('says that it cannot read servers that are no table', () => {
+    expect(inspectServers([{ command: 'npx', args: ['server@latest'] }])).toEqual({
+      servers: 0,
+      issues: [],
+      problems: ['.mcp.json lists its servers in a form this check does not read'],
     });
   });
 
@@ -686,5 +702,22 @@ describe('TOML settings', () => {
     const settings = parseToml('[__proto__]\npolluted = true');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.keys(settings)).toEqual(['__proto__']);
+  });
+});
+
+describe('shell scripts', () => {
+  it('reads a very long script in one pass', () => {
+    const lines = Array.from({ length: 60_000 }, (_, index) => `echo "line ${index}"`);
+    const commands = parseShell(lines.join('\n'))?.commands ?? [];
+    expect(commands).toHaveLength(lines.length);
+    expect(commands.at(-1)?.line).toBe(lines.length - 1);
+  });
+
+  it.each([
+    ['groups', '{ ', 'exit 2', '; }'],
+    ['subshells', '( ', 'exit 2', ' )'],
+    ['substitutions', '$(', 'echo', ')'],
+  ])('gives up on %s nested thousands deep', (_name, open, body, close) => {
+    expect(parseShell(open.repeat(20_000) + body + close.repeat(20_000))).toBeNull();
   });
 });
