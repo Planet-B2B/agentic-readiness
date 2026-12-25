@@ -1,0 +1,36 @@
+id: env-003-fan-out-unpinned
+title: Parallel jobs install and verify, but none pins the runtime
+source: RFC 004; #13
+files:
+  package.json: |
+    { "scripts": { "test": "vitest run", "lint": "eslint ." } }
+  package-lock.json: |
+    {}
+  .nvmrc: |
+    22
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      test:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm test
+      lint:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm run lint
+expected:
+  v0.4:
+    controls:
+      ADRB-ENV-003: not_met
+  v0.5:
+    controls:
+      ADRB-ENV-003: not_met
+note: >-
+  Jobs that do not prove a pinned runtime cannot contribute to a same-workflow group, because each
+  may run a different toolchain.

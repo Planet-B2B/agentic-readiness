@@ -1,0 +1,26 @@
+id: ctx-002-repository-only-precedence
+title: Precedence covers nested repository files only, not packs or managed instructions
+source: RFC 004 P9; #16 pattern 9
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Scope: these instructions apply to the whole repository.
+
+    Precedence: a nested AGENTS.md overrides this file for its own directory.
+
+    Constraints: never edit generated files; a module must not import another module's internals.
+expected:
+  v0.4:
+    controls:
+      ADRB-CTX-002: met
+  v0.5:
+    controls:
+      ADRB-CTX-002: not_met
+note: >-
+  Precedence is stated only inside the repository, so a skill pack or organisation-managed
+  instruction that disagrees has no declared rank, which is the gap #16 pattern 9 describes.
+review: >-
+  Maintainer decision 2026-12-13, open to RFC 004 review: silence about external channels does not
+  show that they do not apply, so this fails, while declaring them unsupported passes (see
+  ctx-002-external-channels-declared-unsupported). The v0.4 mature fixture's guidance also fails.

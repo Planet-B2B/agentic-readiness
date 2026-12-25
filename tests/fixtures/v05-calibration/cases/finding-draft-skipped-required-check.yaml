@@ -1,0 +1,32 @@
+id: finding-draft-skipped-required-check
+title: A required check skips draft pull requests, which agents open
+source: RFC 004 P5; #16 pattern 5
+files:
+  .github/branch-rules.yml: |
+    branch: main
+    required_checks: [verify, static-analysis]
+    required_approvals: 1
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm test
+      static-analysis:
+        if: github.event.pull_request.draft == false
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm run lint
+expected:
+  v0.5:
+    findings:
+      present: [draft-skipped-required-check]
+note: >-
+  Reported, never scored. Findings appear only after the pull request leaves draft, which restarts
+  the pipeline late. One release of report-only data calibrates whether this should ever score.

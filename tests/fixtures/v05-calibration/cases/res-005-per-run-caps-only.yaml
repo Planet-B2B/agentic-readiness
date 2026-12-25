@@ -1,0 +1,40 @@
+id: res-005-per-run-caps-only
+title: Each CI agent run is capped, but nothing counts rounds across runs
+source: RFC 004 P4; #16 pattern 4
+files:
+  .github/workflows/agent-review-fix.yml: |
+    name: Agent review fix
+    on:
+      pull_request_review:
+        types: [submitted]
+    permissions:
+      contents: write
+      pull-requests: write
+    jobs:
+      fix:
+        if: github.event.review.state == 'changes_requested'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+          - uses: actions/checkout@v4
+          - name: Repair
+            run: claude -p "Address the requested changes on this pull request." --max-turns 25
+  AGENTS.md: |
+    # Agent instructions
+
+    Stop after three review rounds on one pull request and hand it to a human.
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      managed_run_caps: none
+      review_round_record: none
+expected:
+  v0.5:
+    controls:
+      ADRB-RES-005: not_met
+note: >-
+  Every round starts a fresh, capped run, so per-run caps never stop the loop. The written
+  three-round rule has nothing that triggers it.

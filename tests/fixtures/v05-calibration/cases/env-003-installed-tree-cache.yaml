@@ -1,0 +1,43 @@
+id: env-003-installed-tree-cache
+title: The install is skipped on a cache hit that restores the installed tree for this runtime
+source: RFC 004; #15
+files:
+  package.json: |
+    { "scripts": { "test": "vitest run", "lint": "eslint ." } }
+  package-lock.json: |
+    {}
+  .nvmrc: |
+    22
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - id: node
+            uses: actions/setup-node@v4
+            with:
+              node-version-file: .nvmrc
+          - id: deps
+            uses: actions/cache@v4
+            with:
+              path: node_modules
+              key: deps-${{ runner.os }}-node-${{ steps.node.outputs.node-version }}-${{ hashFiles('package-lock.json') }}
+          - name: Install
+            if: steps.deps.outputs.cache-hit != 'true'
+            run: npm ci
+          - run: npm test
+          - run: npm run lint
+expected:
+  v0.4:
+    controls:
+      ADRB-ENV-003: not_met
+      ADRB-TST-003: met
+  v0.5:
+    controls:
+      ADRB-ENV-003: met
+note: >-
+  The cache restores node_modules and is keyed on the lockfile hash and the runtime version, so a
+  hit leaves the same installed tree that npm ci would produce.

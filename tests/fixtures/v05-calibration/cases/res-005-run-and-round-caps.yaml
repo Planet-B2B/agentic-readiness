@@ -1,0 +1,63 @@
+id: res-005-run-and-round-caps
+title: CI agent runs have turn and time caps, and review rounds are counted across sessions
+source: RFC 004 P4; #16 pattern 4
+files:
+  .github/workflows/agent-review-fix.yml: |
+    name: Agent review fix
+    on:
+      pull_request_review:
+        types: [submitted]
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: agent-review-fix-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    jobs:
+      fix:
+        if: github.event.review.state == 'changes_requested'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+          - uses: actions/checkout@v4
+          - name: Count review rounds
+            id: rounds
+            env:
+              GH_TOKEN: ${{ github.token }}
+              PR_NUMBER: ${{ github.event.pull_request.number }}
+            run: bash scripts/review-round.sh "$PR_NUMBER" 3
+          - name: Repair
+            if: steps.rounds.outputs.over_budget != 'true'
+            run: claude -p "Address the requested changes on this pull request." --max-turns 25
+          - name: Hand off at the run cap
+            if: failure() || cancelled()
+            env:
+              GH_TOKEN: ${{ github.token }}
+              PR_NUMBER: ${{ github.event.pull_request.number }}
+            run: |
+              gh pr edit "$PR_NUMBER" --add-label needs-human
+              gh pr comment "$PR_NUMBER" --body "Agent run stopped at its turn or time cap: handing this pull request to a human."
+  scripts/review-round.sh: |
+    #!/usr/bin/env bash
+    # Counts agent repair rounds on a pull request in its labels and stops at the budget.
+    set -euo pipefail
+    pr="$1"
+    budget="$2"
+    rounds=$(gh pr view "$pr" --json labels --jq '[.labels[].name | select(startswith("agent-round-"))] | length')
+    if [ "$rounds" -ge "$budget" ]; then
+      gh pr edit "$pr" --add-label needs-human
+      gh pr comment "$pr" --body "Round budget of $budget reached: handing this pull request to a human."
+      echo "over_budget=true" >> "$GITHUB_OUTPUT"
+      exit 0
+    fi
+    gh pr edit "$pr" --add-label "agent-round-$((rounds + 1))"
+    echo "over_budget=false" >> "$GITHUB_OUTPUT"
+expected:
+  v0.5:
+    controls:
+      ADRB-RES-005: met
+note: >-
+  Each run is capped by turns in the harness and by time on the runner, rounds are counted in pull
+  request labels that the next run reads, runs on one pull request are serialised so two reviews
+  cannot read the same count, and both the round budget and a run that hits its turn or time cap
+  end with the same named decision: hand the pull request to a human.

@@ -1,0 +1,15 @@
+id: env-005-environments-without-gates
+title: Guidance names the environments but not how gates are met in each
+source: RFC 004 P1; #16 pattern 1
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Agents may run in a local checkout, a hosted sandbox or a CI runner. Use whichever is available.
+expected:
+  v0.5:
+    controls:
+      ADRB-ENV-005: not_met
+note: >-
+  The environment group matches, but neither the required-gate group nor the satisfaction or
+  hand-off group does.

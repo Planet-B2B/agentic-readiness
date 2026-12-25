@@ -1,0 +1,24 @@
+id: gov-006-shared-human-identity
+title: Agents push and open pull requests with their operator's personal credential
+source: RFC 004 P8; #16 patterns 2 and 8
+files:
+  .github/CODEOWNERS: |
+    * @example-org/maintainers
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      operator_identity: operator-a
+      agent_identity: operator-a
+      agent_identity_distinct_from_operator: false
+      required_review: one approval from a code owner who is not the author
+      agent_approval_satisfies_required_review: false
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-006: not_met
+note: >-
+  Agent actions cannot be told apart from the operator's, and the operator cannot approve pull
+  requests authored under their own identity, so the accountable human is blocked from approving.

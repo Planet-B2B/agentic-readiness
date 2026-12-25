@@ -1,0 +1,35 @@
+id: sec-007-open-egress
+title: Filesystem scope and credentials are contained, but network egress is unrestricted
+source: RFC 004 F4
+files:
+  .codex/config.toml: |
+    sandbox_mode = "workspace-write"
+    approval_policy = "on-request"
+
+    [sandbox_workspace_write]
+    network_access = false
+evidence:
+  - source: attested
+    scope: organization
+    collected_at: 2026-12-01T10:00:00Z
+    expires_at: 2027-03-01T10:00:00Z
+    claims:
+      filesystem_scope:
+        enforced_by: managed agent configuration
+        state: writes limited to the workspace
+      network_egress:
+        enforced_by: hosted environment
+        state: unrestricted
+      credential_placement:
+        enforced_by: hosted environment
+        state: injected for setup only and absent from the agent sandbox
+expected:
+  v0.4:
+    controls:
+      ADRB-SEC-007: unknown
+  v0.5:
+    controls:
+      ADRB-SEC-007: not_met
+note: >-
+  Components are reported separately, and one missing component fails the control even though the
+  committed settings turn network access off.

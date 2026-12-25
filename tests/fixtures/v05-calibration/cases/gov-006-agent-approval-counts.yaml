@@ -1,0 +1,24 @@
+id: gov-006-agent-approval-counts
+title: Agents have their own identity, but it is a code owner whose approval satisfies review
+source: RFC 004 P8; F6
+files:
+  .github/CODEOWNERS: |
+    * @example-org/maintainers @example-agent
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      operator_identity: operator-a
+      agent_identity: example-agent
+      agent_identity_distinct_from_operator: true
+      required_review: one approval from a code owner who is not the author
+      agent_approval_satisfies_required_review: true
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-006: not_met
+note: >-
+  The agent identity is distinct, but its approval satisfies the required review, so an agent can
+  approve agent work without a human.

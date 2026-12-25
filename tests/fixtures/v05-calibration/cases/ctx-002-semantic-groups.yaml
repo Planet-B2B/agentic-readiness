@@ -1,0 +1,31 @@
+id: ctx-002-semantic-groups
+title: Guidance states its scope, precedence across every channel, and hard constraints
+source: RFC 004 P9; F2
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Scope: these instructions apply to every path in this repository except `vendor/`.
+
+    Precedence: organisation-managed instructions come first, then this file, then a nested
+    AGENTS.md for its own directory, then installed skill or plugin packs. When two sources
+    disagree, follow the earlier one and report the conflict.
+
+    Constraints:
+
+    - Never edit generated files under `src/generated/`; regenerate them with `npm run generate`.
+    - A module must not import from another module's internal directory.
+  CLAUDE.md: |
+    @AGENTS.md
+expected:
+  v0.4:
+    controls:
+      ADRB-CTX-002: met
+  v0.5:
+    controls:
+      ADRB-CTX-002: met
+    findings:
+      absent: [prose-only-guidance-pointer, guidance-over-load-limit]
+note: >-
+  All three semantic groups match, and the harness entry file imports the canonical guidance
+  instead of describing it.

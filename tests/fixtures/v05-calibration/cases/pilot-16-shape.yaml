@@ -1,0 +1,152 @@
+id: pilot-16-shape
+title: 'The #16 pilot shape: it reaches pr-creation on v0.4 while its agents stall'
+source: '#16 patterns 1 to 5 and 9'
+base: mature
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Scope and precedence: the constitution contains repository-wide architecture invariants. Deeper
+    instructions may narrow scope but not override them. Use only documented tools with least privilege;
+    tool failure must stop safely, escalate to the responsible human, and any fallback needs human
+    approval and audit evidence.
+
+    Every task has acceptance criteria, a data classification, allowed tools and mutations, a time and
+    cost budget, bounded retries, a responsible human, and a stop condition. Work is isolated. Human review and approval
+    are required before merge. The recovery owner uses the kill switch and rollback runbook.
+
+    Corrections enter the lessons log. A release curation process promotes durable lessons, identifies
+    stale or contradictory knowledge, and assigns an owner.
+
+    Precedence across channels: organisation-managed instructions rank above this file, and the
+    installable skill pack ranks below it. When they disagree, follow the higher-ranked source and
+    report the conflict.
+
+    Review loops: stop after three review rounds on one pull request and hand it to a human.
+  .claude/settings.json: |
+    {
+      "permissions": {
+        "deny": ["Bash(gh pr merge:*)", "Bash(gh pr ready:*)", "Read(./.env)"]
+      }
+    }
+  scripts/check-branch-rules.mjs: |
+    import { execFileSync } from 'node:child_process';
+    import { readFileSync } from 'node:fs';
+
+    const contract = readFileSync('.github/branch-rules.yml', 'utf8');
+    const branch = /^branch: (\S+)$/m.exec(contract)?.[1];
+    const declared = (/^required_checks: \[(.*)\]$/m.exec(contract)?.[1] ?? '')
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .sort();
+    const approvals = Number(/^required_approvals: (\d+)$/m.exec(contract)?.[1]);
+    const live = JSON.parse(
+      execFileSync('gh', ['api', `repos/{owner}/{repo}/branches/${branch}/protection`], {
+        encoding: 'utf8',
+      }),
+    );
+    const enforced = [...(live.required_status_checks?.contexts ?? [])].sort();
+    const enforcedApprovals =
+      live.required_pull_request_reviews?.required_approving_review_count ?? 0;
+    const drift = [];
+    if (declared.join() !== enforced.join()) {
+      drift.push(`required checks: declared ${declared.join(', ')}, enforced ${enforced.join(', ')}`);
+    }
+    if (approvals !== enforcedApprovals) {
+      drift.push(`required approvals: declared ${approvals}, enforced ${enforcedApprovals}`);
+    }
+    if (drift.length > 0) {
+      console.error(`Branch rules drift on ${branch}:\n${drift.join('\n')}`);
+      process.exit(1);
+    }
+  .github/branch-rules.yml: |
+    branch: main
+    required_checks: [check, agent-review]
+    required_approvals: 1
+    drift_check:
+      workflow: branch-rules-drift.yml
+      freshness_days: 7
+  .github/workflows/branch-rules-drift.yml: |
+    name: Branch rules drift
+    on:
+      schedule:
+        - cron: "0 6 * * *"
+    permissions:
+      contents: read
+    jobs:
+      drift:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: node scripts/check-branch-rules.mjs
+            env:
+              GH_TOKEN: ${{ secrets.BRANCH_RULES_TOKEN }}
+  .github/workflows/agent-review.yml: |
+    name: Agent review
+    on: [pull_request]
+    jobs:
+      agent-review:
+        if: github.event.pull_request.draft == false
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npx @example/review-cli@2.1.0 --base origin/main
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      operator_identity: operator-a
+      agent_identity: operator-a
+      agent_identity_distinct_from_operator: false
+      agent_approval_satisfies_required_review: false
+      live_rules_match_contract: false
+      drift_workflow_enabled: true
+      drift_workflow_last_success: null
+      drift_workflow_recent_runs: [failure]
+      managed_run_caps: none
+      review_round_record: none
+      profile: pr-creation
+      actions:
+        create-branch: permitted
+        push-branch: permitted
+        open-pull-request: permitted
+        leave-draft: permitted
+        request-review: permitted
+        merge: denied
+        bypass-rules: denied
+        deploy: denied
+        read-secrets: denied
+  - source: agent-collected
+    scope: session
+    collected_at: 2026-12-12T09:00:00Z
+    expires_at: 2027-01-12T09:00:00Z
+    claims:
+      project_settings_trusted: true
+      effective_hooks: []
+      effective_permission_rules:
+        deny: [Bash(gh pr merge:*), Bash(gh pr ready:*), Read(./.env)]
+expected:
+  v0.4:
+    readiness: passes
+  v0.5:
+    controls:
+      ADRB-CTX-002: met
+      ADRB-ENV-005: not_met
+      ADRB-ENV-006: not_met
+      ADRB-SEC-008: not_met
+      ADRB-GOV-003: not_met
+      ADRB-GOV-005: met
+      ADRB-GOV-006: not_met
+      ADRB-RES-002: met
+      ADRB-RES-005: not_met
+    findings:
+      present: [draft-skipped-required-check]
+    readiness: fails
+note: >-
+  Guidance and gates exist, but agent environments are undeclared, the harness blocks leaving
+  draft, agents act under the operator's identity, the drift check has never succeeded, the written
+  round limit has nothing that triggers it, and the agent review skips drafts. On v0.5 the missing
+  environment declaration alone fails the pr-creation Environment floor.

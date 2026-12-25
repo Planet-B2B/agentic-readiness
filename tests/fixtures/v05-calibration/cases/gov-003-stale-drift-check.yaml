@@ -1,0 +1,88 @@
+id: gov-003-stale-drift-check
+title: The drift check is scheduled, but its last success is outside the declared window
+source: RFC 004 P3
+files:
+  scripts/check-branch-rules.mjs: |
+    import { execFileSync } from 'node:child_process';
+    import { readFileSync } from 'node:fs';
+
+    const contract = readFileSync('.github/branch-rules.yml', 'utf8');
+    const branch = /^branch: (\S+)$/m.exec(contract)?.[1];
+    const declared = (/^required_checks: \[(.*)\]$/m.exec(contract)?.[1] ?? '')
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .sort();
+    const approvals = Number(/^required_approvals: (\d+)$/m.exec(contract)?.[1]);
+    const live = JSON.parse(
+      execFileSync('gh', ['api', `repos/{owner}/{repo}/branches/${branch}/protection`], {
+        encoding: 'utf8',
+      }),
+    );
+    const enforced = [...(live.required_status_checks?.contexts ?? [])].sort();
+    const enforcedApprovals =
+      live.required_pull_request_reviews?.required_approving_review_count ?? 0;
+    const drift = [];
+    if (declared.join() !== enforced.join()) {
+      drift.push(`required checks: declared ${declared.join(', ')}, enforced ${enforced.join(', ')}`);
+    }
+    if (approvals !== enforcedApprovals) {
+      drift.push(`required approvals: declared ${approvals}, enforced ${enforcedApprovals}`);
+    }
+    if (drift.length > 0) {
+      console.error(`Branch rules drift on ${branch}:\n${drift.join('\n')}`);
+      process.exit(1);
+    }
+  .github/branch-rules.yml: |
+    branch: main
+    required_checks: [verify]
+    required_approvals: 1
+    drift_check:
+      workflow: branch-rules-drift.yml
+      freshness_days: 7
+  .github/workflows/branch-rules-drift.yml: |
+    name: Branch rules drift
+    on:
+      schedule:
+        - cron: "0 6 * * *"
+      workflow_dispatch:
+    permissions:
+      contents: read
+    jobs:
+      drift:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: node scripts/check-branch-rules.mjs
+            env:
+              GH_TOKEN: ${{ secrets.BRANCH_RULES_TOKEN }}
+  .github/workflows/verify.yml: |
+    name: Verify
+    on: [pull_request]
+    jobs:
+      verify:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: npm ci
+          - run: npm test
+evidence:
+  - source: agent-collected
+    scope: platform
+    collected_at: 2026-12-13T08:00:00Z
+    expires_at: 2027-01-13T08:00:00Z
+    claims:
+      live_rules_match_contract: true
+      drift_workflow_enabled: true
+      drift_workflow_last_success: 2026-10-02T06:03:00Z
+      drift_workflow_recent_runs: [failure, failure, failure]
+expected:
+  v0.4:
+    controls:
+      ADRB-GOV-003: unknown
+  v0.5:
+    controls:
+      ADRB-GOV-003: not_met
+note: >-
+  The last success is 72 days old against a seven-day window, so today's match between rules and
+  contract is not being watched.

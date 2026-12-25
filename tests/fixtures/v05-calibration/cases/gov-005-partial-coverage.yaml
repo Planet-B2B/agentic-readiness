@@ -1,0 +1,35 @@
+id: gov-005-partial-coverage
+title: Guidance has an owner, but harness settings, skills and tool servers do not
+source: RFC 004 F5
+files:
+  AGENTS.md: |
+    # Agent instructions
+
+    Run `npm run check` before opening a pull request.
+  .claude/settings.json: |
+    { "permissions": { "deny": ["Read(./.env)"] } }
+  .agents/skills/release-notes/SKILL.md: |
+    ---
+    name: release-notes
+    description: Draft release notes from merged pull requests.
+    ---
+
+    Summarise merged pull requests by user-visible change.
+  .mcp.json: |
+    {
+      "mcpServers": {
+        "docs": { "command": "npx", "args": ["-y", "@example/docs-mcp@1.4.2"] }
+      }
+    }
+  src/index.ts: |
+    export const ready = true;
+  .github/CODEOWNERS: |
+    /src/        @example-org/app-team
+    /AGENTS.md   @example-org/platform-team
+expected:
+  v0.5:
+    controls:
+      ADRB-GOV-005: not_met
+note: >-
+  .claude/, .agents/ and .mcp.json have no owner, and the report lists them. Owning code and the
+  main guidance file is not enough.
