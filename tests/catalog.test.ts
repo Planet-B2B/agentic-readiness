@@ -19,10 +19,10 @@ const benchmarkFixture = (version: string) =>
   resolve(import.meta.dirname, '..', 'benchmark', version);
 
 describe('benchmark catalog', () => {
-  it('has every maturity level and only scoped v0.4 evidence', async () => {
+  it('has every maturity level and only scoped v0.5 evidence', async () => {
     const { benchmark, controls } = await loadBenchmark();
-    expect(benchmark.version).toBe('0.4.0');
-    expect(controls).toHaveLength(45);
+    expect(benchmark.version).toBe('0.5.0');
+    expect(controls).toHaveLength(51);
     for (const dimension of dimensionIds) {
       const levels = controls
         .filter((control) => control.dimension === dimension)

@@ -109,6 +109,55 @@ describe('v0.4 evidence calibration', () => {
     }
   });
 
+  it('lets the mature fixture reach every level-three floor on v0.5', async () => {
+    const fixtures = resolve(import.meta.dirname, 'fixtures');
+    const repository = await gitFixture({
+      ...(await readFixtureDirectory(join(fixtures, 'mature'))),
+      ...(await readFixtureDirectory(join(fixtures, 'mature-v0.5'))),
+    });
+    try {
+      const { benchmark, controls } = await loadBenchmark(v05Root);
+      const attestations = await loadAttestations(
+        join(repository, '.agentic', 'attestations-v0.5.yaml'),
+        benchmark.version,
+      );
+      const report = await assess(
+        repository,
+        benchmark,
+        controls,
+        'limited-autonomous-maintenance',
+        {
+          attestations,
+          agentEvidence: v05EvidenceBundle(repository, {
+            sessions: [
+              {
+                entry_path: 'interactive',
+                project_settings_trusted: true,
+                effective_hooks: [
+                  { event: 'UserPromptSubmit', command: 'bash scripts/agent-preflight.sh' },
+                ],
+                collected_at: '2026-12-14T08:00:00Z',
+                expires_at: '2027-01-13T08:00:00Z',
+              },
+            ],
+          }),
+          now: new Date('2026-12-15T12:00:00.000Z'),
+        },
+      );
+
+      expect(report.profiles.filter(({ passed }) => !passed)).toEqual([]);
+      expect(report.score.total).toBe(30);
+      expect(report.score.repository).toEqual({ achieved: 22, ceiling: 22, percentage: 100 });
+      expect(report.controls).toHaveLength(51);
+      expect(report.readiness.highest_profile).toBe('limited-autonomous-maintenance');
+      expect(report.findings?.filter(({ status }) => status !== 'absent')).toEqual([]);
+      expect(controlStatus(report, 'ADRB-ENV-006')?.confidence).toBe('agent-collected');
+      expect(controlStatus(report, 'ADRB-SEC-007')?.confidence).toBe('attested');
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  });
+
   it('rejects specification metadata that reuses the spec as its own artifacts', async () => {
     const repository = await gitDirectoryFixture(
       resolve(import.meta.dirname, 'fixtures', 'mature'),
@@ -3289,9 +3338,15 @@ describe('v0.4 evidence calibration', () => {
         await readFile(join(repository, '.agentic', 'attestations.yaml'), 'utf8'),
       ) as { target: { repository: string }; attestations: Record<string, unknown> };
       expect(document.target.repository).toBe(await realpath(repository));
+      const { controls } = await loadBenchmark();
+      const attestable = controls.filter(
+        ({ allow_attestation: allowed, evidence }) =>
+          allowed && evidence.some(({ type }) => type === 'manual'),
+      );
+      expect(Object.keys(document.attestations)).toEqual(attestable.map(({ id }) => id));
       expect(document.attestations).toHaveProperty('ADRB-SEC-003');
-      expect(document.attestations).toHaveProperty('ADRB-SEC-007');
       expect(document.attestations).toHaveProperty('ADRB-SEC-005');
+      expect(document.attestations).toHaveProperty('ADRB-GOV-006');
     } finally {
       await rm(repository, { recursive: true, force: true });
     }

@@ -1,8 +1,5 @@
 # v0.5 adapter contracts
 
-> Draft for ADRB v0.5. This directory starts as a copy of v0.4 and takes the RFC 004 changes as
-> they are implemented; it is not normative until v0.5.0 is released.
-
 ## Repository detector adapters
 
 Portable controls define outcomes and generic repository conventions. Files in `adapters/*.yaml`

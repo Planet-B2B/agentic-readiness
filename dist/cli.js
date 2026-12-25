@@ -713,7 +713,7 @@ var AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema("0.5.0").extend({
 
 // src/load.ts
 var packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-var defaultBenchmarkRoot = join(packageRoot, "benchmark", "v0.4");
+var defaultBenchmarkRoot = join(packageRoot, "benchmark", "v0.5");
 async function readYaml(path) {
   return parse(await readFile(path, "utf8"));
 }
@@ -7852,7 +7852,7 @@ function countLines(contents) {
 
 // src/cli.ts
 var program = new Command();
-program.name("agentic-scorecard").description("Evidence-backed readiness assessment for agentic software development harnesses").version("0.4.1");
+program.name("agentic-scorecard").description("Evidence-backed readiness assessment for agentic software development harnesses").version("0.5.0");
 program.command("validate").description("Validate the bundled benchmark catalog").action(async () => {
   const { benchmark, controls } = await loadBenchmark();
   process.stdout.write(

@@ -20,7 +20,7 @@ const program = new Command();
 program
   .name('agentic-scorecard')
   .description('Evidence-backed readiness assessment for agentic software development harnesses')
-  .version('0.4.1');
+  .version('0.5.0');
 
 program
   .command('validate')

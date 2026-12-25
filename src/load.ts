@@ -32,7 +32,7 @@ import {
 } from './schema.js';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const defaultBenchmarkRoot = join(packageRoot, 'benchmark', 'v0.4');
+export const defaultBenchmarkRoot = join(packageRoot, 'benchmark', 'v0.5');
 
 export interface ArtifactLoadOptions {
   ignoreVersionMismatch?: boolean;

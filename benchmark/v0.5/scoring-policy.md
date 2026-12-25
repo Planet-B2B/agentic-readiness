@@ -1,9 +1,7 @@
 # v0.5 scoring policy
 
-> Draft for ADRB v0.5. This directory starts as a copy of v0.4 and takes the RFC 004 changes as
-> they are implemented; it is not normative until v0.5.0 is released.
-
-This document will be normative for benchmark version 0.5.0.
+This document is normative for benchmark version 0.5.0. [`migration.md`](migration.md) says what a
+repository that passes a profile on v0.4 has to add.
 
 ## Unit and assessment scope
 
