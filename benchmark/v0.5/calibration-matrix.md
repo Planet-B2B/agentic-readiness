@@ -95,3 +95,8 @@ Cases whose v0.4 result is `met` but whose v0.5 expectation is `not_met` are the
 RFC 004 migration note names: `ctx-002-bare-words`, `ctx-002-repository-only-precedence`,
 `res-002-no-review-round-bounds` and `pilot-16-shape`, which reaches `pr-creation` on v0.4 and fails
 it on v0.5 because its agent environments are undeclared.
+
+## Public repository pilot
+
+The scanner was also run on four public repositories, with the expected results written down first.
+[`public-pilot.md`](public-pilot.md) lists both and explains every difference.
