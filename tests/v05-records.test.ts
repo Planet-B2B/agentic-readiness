@@ -214,8 +214,8 @@ describe('containment components', () => {
       ...overrides,
     },
   });
-  const judge = (records: ContainmentRecord[]) =>
-    evaluateContainment({ records, harnesses: [harness], settingsFiles });
+  const judge = (records: ContainmentRecord[], gaps: string[] = []) =>
+    evaluateContainment({ records, harnesses: [harness], settingsFiles, gaps });
 
   it('is met only when every component is contained in every environment', () => {
     expect(judge([environment('laptop'), environment('ci')]).status).toBe('met');
@@ -241,5 +241,15 @@ describe('containment components', () => {
       credential_placement: { ...managed, state: 'unknown' },
     });
     expect(judge([partial]).status).toBe('unknown');
+  });
+
+  it('stays unknown while a declared environment has no record, unless one is open', () => {
+    const gap = 'no active record names the CI runner that AGENTS.md declares';
+    const outcome = judge([environment('laptop')], [gap]);
+    expect(outcome.status).toBe('unknown');
+    expect(outcome.summary).toContain(gap);
+    expect(judge([], [gap]).summary).not.toContain(gap);
+    const open = environment('laptop', { network_egress: { ...managed, state: 'open' } });
+    expect(judge([open], [gap]).status).toBe('not_met');
   });
 });

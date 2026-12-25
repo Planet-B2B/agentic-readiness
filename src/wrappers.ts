@@ -20,6 +20,8 @@ export interface WrappedCommand {
   timeLimit: number | null;
   /** Whether it stopped at a wrapper because it does not know that wrapper's arguments. */
   stopped: boolean;
+  /** Whether a wrapper starts it in another directory. */
+  elsewhere: boolean;
 }
 
 const npmRunner: Wrapper = {
@@ -114,6 +116,9 @@ const commandWrappers = new Map<string, Wrapper>([
   ['yarn', { flags: ['-s', '--silent'], subcommands: [['dlx'], ['exec']] }],
 ]);
 
+/** Options of the wrappers above that name the directory a command starts in. */
+const directoryOptions = ['-C', '--chdir', '-D', '--dir', '--directory', '--prefix'];
+
 export function baseName(word: string): string {
   return word.split('/').at(-1) ?? word;
 }
@@ -126,7 +131,7 @@ export function wrappedCommand(
   words: string[],
   follows: (name: string) => boolean = () => true,
 ): WrappedCommand {
-  const found: WrappedCommand = { index: 0, timeLimit: null, stopped: false };
+  const found: WrappedCommand = { index: 0, timeLimit: null, stopped: false, elsewhere: false };
   for (;;) {
     const name = baseName(words[found.index] ?? '');
     const wrapper = follows(name) ? commandWrappers.get(name) : undefined;
@@ -135,6 +140,7 @@ export function wrappedCommand(
     if (next === null || next.index >= words.length) return { ...found, stopped: true };
     found.index = next.index;
     found.timeLimit = shorterLimit(found.timeLimit, next.timeLimit);
+    found.elsewhere ||= next.elsewhere;
   }
 }
 
@@ -142,7 +148,7 @@ function afterWrapper(
   words: string[],
   from: number,
   wrapper: Wrapper,
-): Pick<WrappedCommand, 'index' | 'timeLimit'> | null {
+): Omit<WrappedCommand, 'stopped'> | null {
   const options = new Map<string, string>();
   let index = afterOptions(words, from, wrapper, options);
   if (index !== null && wrapper.subcommands) {
@@ -153,10 +159,13 @@ function afterWrapper(
     index = subcommand ? afterOptions(words, start + subcommand.length, wrapper, options) : null;
   }
   if (index === null) return null;
+  const elsewhere = directoryOptions.some((option) => options.has(option));
   const duration = words[index] ?? '';
   // Without a duration `timeout` fails, so it limits nothing.
-  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimit: null };
-  return { index: index + 1, timeLimit: endsAfter(duration, options) };
+  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) {
+    return { index, timeLimit: null, elsewhere };
+  }
+  return { index: index + 1, timeLimit: endsAfter(duration, options), elsewhere };
 }
 
 /** Signals that end a command which does not handle them. Signal 0 only asks whether it runs. */

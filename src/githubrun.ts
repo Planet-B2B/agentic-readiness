@@ -147,6 +147,29 @@ export function failFastAt(commands: ShellCommand[], position: number, initial: 
   return failFast;
 }
 
+/** Ways to name the directory a step starts in. */
+const rootDirectories = new Set([
+  '.',
+  './',
+  '$GITHUB_WORKSPACE',
+  '${GITHUB_WORKSPACE}',
+  '${{ github.workspace }}',
+  '$(git rev-parse --show-toplevel)',
+]);
+
+/** Whether the script may have left the directory it started in before it reaches this position. */
+export function leftDirectory(commands: ShellCommand[], position: number): boolean {
+  const target = commands[position]?.blocks ?? [];
+  return commands.slice(0, position).some(({ words, blocks }) => {
+    const [name = '', directory = ''] = words;
+    if (!['cd', 'pushd', 'popd'].includes(name) || rootDirectories.has(directory)) return false;
+    // A subshell that has ended takes its directory with it.
+    return blocks.every(
+      ({ id, kind }) => kind !== 'subshell' || target.some((block) => block.id === id),
+    );
+  });
+}
+
 /** What a `set` command does to fail-fast mode, or null when it leaves the mode alone. */
 function failFastSetting({ words }: ShellCommand): boolean | null {
   if (words[0] !== 'set') return null;

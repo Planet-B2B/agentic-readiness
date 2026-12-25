@@ -53,12 +53,21 @@ export function inspectToolServers(
       report.problems.push(`${path} is not valid ${definition.format.toUpperCase()}`);
       continue;
     }
-    const servers = asRecord(settings[definition.servers_key]);
-    for (const [name, value] of Object.entries(servers ?? {})) {
+    const listed = settings[definition.servers_key];
+    if (listed === undefined) continue;
+    const servers = asRecord(listed);
+    if (!servers) {
+      report.problems.push(`${path} lists its servers in a form this check does not read`);
+      continue;
+    }
+    for (const [name, value] of Object.entries(servers)) {
       const server = asRecord(value);
-      if (!server) continue;
-      report.servers += 1;
       const label = `${path} server "${name}"`;
+      report.servers += 1;
+      if (!server || !readableCommand(server)) {
+        report.problems.push(`${label} is defined in a form this check does not read`);
+      }
+      if (!server) continue;
       const commands = launchedCommands(commandTokens(server), launchers);
       if (commands === null) report.problems.push(`${label} hides the command it runs`);
       const packages = (commands ?? []).flatMap(
@@ -72,6 +81,18 @@ export function inspectToolServers(
     }
   }
   return report;
+}
+
+/** Whether the parts of a server that name what it runs have the types a harness accepts. */
+function readableCommand(server: Record<string, unknown>): boolean {
+  const isText = (value: unknown) => typeof value === 'string';
+  const isTextList = (value: unknown) => Array.isArray(value) && value.every(isText);
+  return (
+    [server.command, server.cmd].every(
+      (command) => command === undefined || isText(command) || isTextList(command),
+    ) &&
+    (server.args === undefined || isTextList(server.args))
+  );
 }
 
 /** The command line a server starts with, however the harness spells it. */

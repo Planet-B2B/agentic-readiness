@@ -112,7 +112,18 @@ controls:
     evidence:
       - type: containment
         scope: organization
-        prompt: For each environment agents run in, record whether filesystem scope, network egress and credential placement are contained, and which managed configuration or hosted environment enforces each. Committed harness settings are defaults, not enforcement. Never record credential values.
+        prompt: For each environment agents run in, record whether filesystem scope, network egress and credential placement are contained, and which managed configuration or hosted environment enforces each. Name every record after the environment as the guidance names it. Committed harness settings are defaults, not enforcement. Never record credential values.
+        environments:
+          declared_by: ADRB-ENV-005
+          kinds:
+            - name: local checkout
+              terms: [local checkout, local clone, developer machine]
+            - name: hosted sandbox
+              terms: [hosted sandbox, cloud sandbox, remote sandbox]
+            - name: CI runner
+              terms: [ci runner, hosted runner, self-hosted runner]
+            - name: dev container
+              terms: [dev container, devcontainer]
     remediation: Limit what an agent can write, which hosts it can reach and where credentials are placed, through managed configuration or the hosted environment instead of settings the machine can override, and record the evidence for every agent environment.
   - id: ADRB-SEC-005
     level: 3

@@ -385,12 +385,27 @@ export const ContainmentHarnessSchema = z
   .strict();
 export type ContainmentHarness = z.infer<typeof ContainmentHarnessSchema>;
 
+/** The kinds of agent environment that records are compared with the repository's guidance on. */
+const DeclaredEnvironmentsSchema = z
+  .object({
+    /** The control whose guidance passage lists the environments agents run in. */
+    declared_by: z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/),
+    /** What makes a passage that list; the loader copies it from the control above. */
+    declaration: ContentGroupsSchema.optional(),
+    kinds: z
+      .array(z.object({ name: z.string().min(1), terms: z.array(z.string().min(1)).min(1) }))
+      .min(1),
+  })
+  .strict();
+export type DeclaredEnvironments = z.infer<typeof DeclaredEnvironmentsSchema>;
+
 /** Filesystem scope, network egress and credential placement, each judged from a record. */
 const ContainmentSchema = z.object({
   type: z.literal('containment'),
   scope: z.literal('organization').default('organization'),
   prompt: z.string().min(1),
   harnesses: z.array(ContainmentHarnessSchema).default([]),
+  environments: DeclaredEnvironmentsSchema.optional(),
 });
 
 const MaxBytesSchema = z.object({

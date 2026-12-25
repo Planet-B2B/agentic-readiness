@@ -1305,7 +1305,7 @@ function githubJobInvocations(
   if (!jobDefaults.valid) return excludeJob('run-defaults');
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = new Set<string>();
-  const priorSteps = new Map<string, GithubPriorStep>();
+  const priorSteps: GithubPriorStep[] = [];
   return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord(stepValue);
     if (!step) return [];
@@ -1314,15 +1314,13 @@ function githubJobInvocations(
       cacheGuard === 'qualified'
         ? { certain: true, events: new Set(events) }
         : githubConditionEvents(step.if, events);
-    if (typeof step.id === 'string' && step.id.trim().length > 0) {
-      priorSteps.set(step.id.trim(), {
-        step,
-        unconditional:
-          !isDisabledCiNode(step) &&
-          condition.certain &&
-          [...events].every((event) => condition.events.has(event)),
-      });
-    }
+    priorSteps.push({
+      step,
+      unconditional:
+        !isDisabledCiNode(step) &&
+        condition.certain &&
+        [...events].every((event) => condition.events.has(event)),
+    });
     const checkout = githubCheckoutDisposition(step);
     if (checkout) {
       if (checkout === 'preserve') return [];
@@ -1726,6 +1724,10 @@ interface GithubPriorStep {
   unconditional: boolean;
 }
 
+function stepIndexById(steps: GithubPriorStep[], id: string): number {
+  return steps.findIndex(({ step }) => typeof step.id === 'string' && step.id.trim() === id);
+}
+
 /**
  * Recognises `steps.<id>.<hit output> != 'true'` on a step. Returns `qualified` only when `<id>` is
  * an earlier, unconditional cache step from a configured guard that restores the installed
@@ -1734,7 +1736,7 @@ interface GithubPriorStep {
  */
 function githubCacheMissGuard(
   value: unknown,
-  priorSteps: Map<string, GithubPriorStep>,
+  priorSteps: GithubPriorStep[],
   options: GithubCiOptions,
   events: Set<string>,
 ): 'qualified' | 'unqualified' | null {
@@ -1747,7 +1749,8 @@ function githubCacheMissGuard(
     );
   if (!expression) return null;
   const [, stepId = '', output = ''] = expression;
-  const prior = priorSteps.get(stepId);
+  const cacheIndex = stepIndexById(priorSteps, stepId);
+  const prior = priorSteps[cacheIndex];
   if (!prior?.unconditional || typeof prior.step.uses !== 'string') return 'unqualified';
   const identity = actionIdentity(prior.step.uses);
   const inputs = asRecord(prior.step.with);
@@ -1757,14 +1760,15 @@ function githubCacheMissGuard(
       ({ action, hit_output: hitOutput }) =>
         action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase(),
     )
-    .some((guard) => githubCacheStepQualifies(guard, inputs, priorSteps, options));
+    .some((guard) => githubCacheStepQualifies(guard, inputs, cacheIndex, priorSteps, options));
   return qualifies ? 'qualified' : 'unqualified';
 }
 
 function githubCacheStepQualifies(
   guard: GithubCiOptions['cacheGuards'][number],
   inputs: Record<string, unknown>,
-  priorSteps: Map<string, GithubPriorStep>,
+  cacheIndex: number,
+  priorSteps: GithubPriorStep[],
   options: GithubCiOptions,
 ): boolean {
   if (guard.lookup_only_input && githubInputIsEnabled(inputs[guard.lookup_only_input])) {
@@ -1782,18 +1786,47 @@ function githubCacheStepQualifies(
   const hashedFiles = githubHashedFiles(key);
   const keyedOnLockfile = hashedFiles.some((file) => guard.lockfiles.includes(file));
   const keyedOnRuntime =
-    hashedFiles.some((file) => guard.runtime_files.includes(file)) ||
+    hashedFiles.some(
+      (file) =>
+        guard.runtime_files.includes(file) &&
+        priorSteps.some((prior) => setsUpRuntimeFrom(prior, file, options)),
+    ) ||
     githubStepOutputReferences(key).some(({ stepId: setupId, output: setupOutput }) => {
-      const setupStep = priorSteps.get(setupId);
-      if (!setupStep?.unconditional || typeof setupStep.step.uses !== 'string') return false;
-      const setupIdentity = actionIdentity(setupStep.step.uses);
-      return options.runtimeSetups.some(
-        ({ action, version_outputs: outputs }) =>
-          action.toLowerCase() === setupIdentity &&
-          outputs.some((candidate) => candidate.toLowerCase() === setupOutput),
+      const setupIndex = stepIndexById(priorSteps, setupId);
+      // A step's outputs are empty until it has run.
+      if (setupIndex < 0 || setupIndex >= cacheIndex) return false;
+      return runtimeSetup(priorSteps[setupIndex], options)?.version_outputs.some(
+        (candidate) => candidate.toLowerCase() === setupOutput,
       );
     });
   return restoresInstalledTree && keyedOnLockfile && keyedOnRuntime;
+}
+
+/** The runtime setup that an earlier step surely runs, or undefined when it runs none. */
+function runtimeSetup(
+  prior: GithubPriorStep | undefined,
+  options: GithubCiOptions,
+): GithubCiOptions['runtimeSetups'][number] | undefined {
+  if (!prior?.unconditional || typeof prior.step.uses !== 'string') return undefined;
+  const identity = actionIdentity(prior.step.uses);
+  return options.runtimeSetups.find(({ action }) => action.toLowerCase() === identity);
+}
+
+/** Whether a step installs the runtime that this file pins; a version of its own would win. */
+function setsUpRuntimeFrom(
+  prior: GithubPriorStep,
+  file: string,
+  options: GithubCiOptions,
+): boolean {
+  const setup = runtimeSetup(prior, options);
+  const inputs = asRecord(prior.step.with);
+  if (!setup || !inputs || setup.version_inputs.some((input) => inputs[input] !== undefined)) {
+    return false;
+  }
+  return setup.version_file_inputs.some((input) => {
+    const value = inputs[input];
+    return typeof value === 'string' && value.trim().replace(/^\.\//, '') === file;
+  });
 }
 
 function githubInputIsEnabled(value: unknown): boolean {
@@ -3241,11 +3274,67 @@ async function evaluateContainmentCheck(
   );
   const outcome = evaluateContainment({
     records: records.containment.records,
+    gaps: await undocumentedEnvironments(context, check, records.containment.records),
     harnesses: check.harnesses,
     settingsFiles:
       paths.length > 0 ? await readSearchableFiles(context, paths, undefined, true) : [],
   });
   return recordResult(check, outcome, records.containment);
+}
+
+/** The environments that the guidance lists for agents and no containment record names. */
+async function undocumentedEnvironments(
+  context: RepositoryContext,
+  { environments }: Extract<EvidenceCheck, { type: 'containment' }>,
+  records: ContainmentRecord[],
+): Promise<string[]> {
+  const declaration = environments?.declaration;
+  if (!environments || !declaration) return [];
+  const { files, unread } = await searchableFiles(
+    context,
+    declaration.files,
+    declaration.max_files_per_pattern,
+  );
+  const passages = files.map(({ path, text }) => ({
+    path,
+    lines: passageLines(text, declaration),
+  }));
+  const missing = environments.kinds.flatMap(({ name, terms }) => {
+    const named = (text: string) => terms.some((term) => containsPositiveTerm(text, term));
+    if (records.some(({ environment }) => named(environment))) return [];
+    const source = passages.find(({ lines }) => lines.some(named));
+    return source ? [`no active record names the ${name} that ${source.path} declares`] : [];
+  });
+  const unknown = unread
+    .filter(({ path }) => /\.(?:adoc|mdx?|rst|txt)$/iu.test(path))
+    .map((file) => `${unreadNote(file)}, so it may declare more environments`);
+  return [...missing, ...unknown];
+}
+
+/** The lines of every passage that is short enough and matches enough groups. */
+function passageLines(
+  text: string,
+  {
+    groups,
+    min_groups: minGroups,
+    max_span_lines: maxSpanLines,
+  }: Extract<EvidenceCheck, { type: 'content_groups' }>,
+): string[] {
+  const lines = text.split(/\r?\n/);
+  const span = maxSpanLines ?? lines.length;
+  const lastMatch = groups.map(() => Number.NEGATIVE_INFINITY);
+  const inside: string[] = [];
+  let next = 0;
+  lines.forEach((line, index) => {
+    groups.forEach((group, position) => {
+      if (lineMatchesGroup(line, group)) lastMatch[position] = index;
+    });
+    const from = index - span + 1;
+    if (lastMatch.filter((match) => match >= from).length < minGroups) return;
+    inside.push(...lines.slice(Math.max(next, from, 0), index + 1));
+    next = index + 1;
+  });
+  return inside;
 }
 
 /** An unresolved check names what to collect; a resolved one names where its record came from. */

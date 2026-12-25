@@ -17,7 +17,7 @@ guidance: `ADRB-CTX-002` for `planning`; also `ADRB-ENV-005` for `local-implemen
 - Require `ADRB-CTX-002` to settle conflicts between repository files, installed instruction packs and
   organisation-managed instructions, and `ADRB-RES-002` to bound review rounds.
 - Require `ADRB-GOV-003` to match declared merge rules with a recent successful drift check, and
-  `ADRB-SEC-007` to rest on a containment record for every agent environment.
+  `ADRB-SEC-007` to rest on a containment record for every agent environment the guidance declares.
 - Accept structured records in evidence bundles: `sessions`, `authority`, `merge_rules` and
   `containment`. `init` and `init-evidence` show each format.
 - Refuse records whose names are shaped like a credential or whose timestamps cannot be right.

@@ -26,7 +26,7 @@ const recordRequests: Record<RecordKind, string> = {
   merge_rules:
     'Add a `merge_rules` record for the branch the tracked contract names, next to the status claim. Neither is enough alone.',
   containment:
-    'Add one `containment` record for each environment agents run in. A status claim is refused for this control.',
+    'Add one `containment` record for each environment agents run in, named as the guidance names it. A status claim is refused for this control.',
 };
 
 const methodRequest =

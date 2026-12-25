@@ -80,6 +80,8 @@ export interface AuthorityOutcome {
 }
 
 const maxExpandedPrefixes = 64;
+/** A pattern nests one level; anything much deeper is no rule this check knows. */
+const maxListNesting = 8;
 const tokenPrefix = /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u;
 const longOpaqueText = /[A-Za-z0-9+/_=-]{40,}/u;
 
@@ -522,14 +524,15 @@ function prefixRuleCall(
 function starlarkValue(
   tokens: Token[],
   start: number,
+  depth = 0,
 ): { value: StarlarkValue; next: number } | null {
   const token = tokens[start];
   if (token?.kind === 'string') return { value: token.value, next: start + 1 };
-  if (!isToken(token, 'punct', '[')) return null;
+  if (!isToken(token, 'punct', '[') || depth >= maxListNesting) return null;
   const items: StarlarkValue[] = [];
   let index = start + 1;
   while (!isToken(tokens[index], 'punct', ']')) {
-    const item = starlarkValue(tokens, index);
+    const item = starlarkValue(tokens, index, depth + 1);
     if (!item) return null;
     items.push(item.value);
     index = item.next;

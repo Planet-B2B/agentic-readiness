@@ -288,11 +288,19 @@ var ContainmentHarnessSchema = z.object({
   contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   settings_files: z.array(ContainmentSettingsFileSchema).min(1)
 }).strict();
+var DeclaredEnvironmentsSchema = z.object({
+  /** The control whose guidance passage lists the environments agents run in. */
+  declared_by: z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/),
+  /** What makes a passage that list; the loader copies it from the control above. */
+  declaration: ContentGroupsSchema.optional(),
+  kinds: z.array(z.object({ name: z.string().min(1), terms: z.array(z.string().min(1)).min(1) })).min(1)
+}).strict();
 var ContainmentSchema = z.object({
   type: z.literal("containment"),
   scope: z.literal("organization").default("organization"),
   prompt: z.string().min(1),
-  harnesses: z.array(ContainmentHarnessSchema).default([])
+  harnesses: z.array(ContainmentHarnessSchema).default([]),
+  environments: DeclaredEnvironmentsSchema.optional()
 });
 var MaxBytesSchema = z.object({
   type: z.literal("max_bytes"),
@@ -743,8 +751,22 @@ async function loadBenchmark(root = defaultBenchmarkRoot) {
     const adapter = DetectorAdapterSchema.parse(await readYaml(path));
     applyDetectorAdapter(benchmark, controls, adapter);
   }
+  linkEnvironmentDeclarations(controls);
   validateCatalog(benchmark, controls);
   return { benchmark, controls };
+}
+function linkEnvironmentDeclarations(controls) {
+  for (const control of controls) {
+    for (const check of control.evidence) {
+      if (check.type !== "containment" || !check.environments) continue;
+      const { declared_by: declaredBy } = check.environments;
+      const declaration = controls.find(({ id }) => id === declaredBy)?.evidence.find((candidate) => candidate.type === "content_groups");
+      if (!declaration) {
+        throw new Error(`${control.id} names ${declaredBy}, which has no content_groups evidence`);
+      }
+      check.environments.declaration = declaration;
+    }
+  }
 }
 function applyDetectorAdapter(benchmark, controls, adapter) {
   if (adapter.benchmark_version !== benchmark.version) {
@@ -1750,7 +1772,7 @@ var recordRequests = {
   sessions: "Add a `sessions` record of what one agent session really ran with. Committed harness settings stay declared defaults without it.",
   authority: "Add the `authority` record. A status claim is refused for this control.",
   merge_rules: "Add a `merge_rules` record for the branch the tracked contract names, next to the status claim. Neither is enough alone.",
-  containment: "Add one `containment` record for each environment agents run in. A status claim is refused for this control."
+  containment: "Add one `containment` record for each environment agents run in, named as the guidance names it. A status claim is refused for this control."
 };
 var methodRequest = "A `met` claim needs a `method`: reference, denominator, exclusions, failure_classes, unclassified_results, corrections, trial_count, grader and infrastructure_failures. Give references and definitions, never pull-request text, prompts or log content.";
 function recordKinds(control) {
@@ -1912,6 +1934,7 @@ function withNotes(lead, notes) {
 
 // src/authority.ts
 var maxExpandedPrefixes = 64;
+var maxListNesting = 8;
 var tokenPrefix = /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u;
 var longOpaqueText = /[A-Za-z0-9+/_=-]{40,}/u;
 function looksLikeCredential(value) {
@@ -2241,14 +2264,14 @@ function prefixRuleCall(tokens, start) {
   }
   return { arguments: values, next: index + 1 };
 }
-function starlarkValue(tokens, start) {
+function starlarkValue(tokens, start, depth = 0) {
   const token = tokens[start];
   if (token?.kind === "string") return { value: token.value, next: start + 1 };
-  if (!isToken(token, "punct", "[")) return null;
+  if (!isToken(token, "punct", "[") || depth >= maxListNesting) return null;
   const items = [];
   let index = start + 1;
   while (!isToken(tokens[index], "punct", "]")) {
-    const item = starlarkValue(tokens, index);
+    const item = starlarkValue(tokens, index, depth + 1);
     if (!item) return null;
     items.push(item.value);
     index = item.next;
@@ -2747,10 +2770,11 @@ function evaluateContainment(input) {
   const judged = containmentComponents.map(
     (component) => judgeComponent(component, input.records, defaults.get(component) ?? [])
   );
+  const gaps = input.records.length > 0 ? input.gaps : [];
   const statuses = judged.map(({ status }) => status);
   return {
-    status: combinedStatus(statuses),
-    summary: judged.map(({ summary }) => summary).join("; "),
+    status: combinedStatus(gaps.length > 0 ? [...statuses, "unknown"] : statuses),
+    summary: [...judged.map(({ summary }) => summary), ...gaps].join("; "),
     references: [...new Set([...defaults.values()].flat().map(({ path }) => path))]
   };
 }
@@ -2829,6 +2853,7 @@ var tokenPatterns = [
 ];
 var UnsupportedCondition = class extends Error {
 };
+var maxNesting2 = 64;
 function evaluateCondition(condition, state) {
   if (condition === void 0 || condition === null || condition === "") {
     return state.outcome === "success" ? "runs" : "skipped";
@@ -2895,6 +2920,7 @@ var ConditionReader = class {
   state;
   namesStatus = false;
   index = 0;
+  depth = 0;
   expression() {
     const value = this.disjunction();
     if (this.index < this.tokens.length) throw new UnsupportedCondition();
@@ -2921,9 +2947,11 @@ var ConditionReader = class {
     }
   }
   unary() {
-    if (!this.accept("!")) return this.primary();
-    const truthy = truthiness(this.unary());
-    return truthy === null ? null : { known: !truthy };
+    if (this.depth >= maxNesting2) throw new UnsupportedCondition();
+    this.depth += 1;
+    const value = this.accept("!") ? inverted(this.unary()) : this.primary();
+    this.depth -= 1;
+    return value;
   }
   primary() {
     if (this.accept("(")) {
@@ -2986,6 +3014,10 @@ var ConditionReader = class {
     if (!this.accept(operator)) throw new UnsupportedCondition();
   }
 };
+function inverted(value) {
+  const truthy = truthiness(value);
+  return truthy === null ? null : { known: !truthy };
+}
 function truthiness(value) {
   if (value === null) return null;
   if ("truthy" in value) return value.truthy;
@@ -3120,11 +3152,12 @@ var commandWrappers = /* @__PURE__ */ new Map([
   ],
   ["yarn", { flags: ["-s", "--silent"], subcommands: [["dlx"], ["exec"]] }]
 ]);
+var directoryOptions = ["-C", "--chdir", "-D", "--dir", "--directory", "--prefix"];
 function baseName(word) {
   return word.split("/").at(-1) ?? word;
 }
 function wrappedCommand(words, follows = () => true) {
-  const found = { index: 0, timeLimit: null, stopped: false };
+  const found = { index: 0, timeLimit: null, stopped: false, elsewhere: false };
   for (; ; ) {
     const name = baseName(words[found.index] ?? "");
     const wrapper = follows(name) ? commandWrappers.get(name) : void 0;
@@ -3133,6 +3166,7 @@ function wrappedCommand(words, follows = () => true) {
     if (next === null || next.index >= words.length) return { ...found, stopped: true };
     found.index = next.index;
     found.timeLimit = shorterLimit(found.timeLimit, next.timeLimit);
+    found.elsewhere ||= next.elsewhere;
   }
 }
 function afterWrapper(words, from, wrapper) {
@@ -3146,9 +3180,12 @@ function afterWrapper(words, from, wrapper) {
     index = subcommand ? afterOptions(words, start + subcommand.length, wrapper, options) : null;
   }
   if (index === null) return null;
+  const elsewhere = directoryOptions.some((option) => options.has(option));
   const duration = words[index] ?? "";
-  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimit: null };
-  return { index: index + 1, timeLimit: endsAfter(duration, options) };
+  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) {
+    return { index, timeLimit: null, elsewhere };
+  }
+  return { index: index + 1, timeLimit: endsAfter(duration, options), elsewhere };
 }
 var endingSignals = /^(?:(?:SIG)?(?:HUP|INT|QUIT|ABRT|KILL|TERM)|1|2|3|6|9|15)$/iu;
 function endsAfter(duration, options) {
@@ -3206,6 +3243,7 @@ function plainText(template) {
   return template.replaceAll("\uE000", "$").replaceAll("\uE001", "`");
 }
 var maxNestedScripts = 8;
+var maxNestedBlocks = 100;
 var assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
 var operators = ["&&", "||", ";;&", ";;", ";&", "|&", ";", "&", "|", "(", ")", "\n"];
 var redirectPattern = /(?:\d+|\{\w+\})?(?:<<<|<<-?|<>|<&|>>|>\||>&|<|>)|&>>?/uy;
@@ -3215,7 +3253,7 @@ function parseShell(text, depth = 0) {
     const source = text.replaceAll("\r\n", "\n");
     const commands = new StructureReader(source, new Lexer(source).tokens(), depth).commands();
     markUnreachable(commands);
-    return { commands };
+    return commands.some((command) => replacesStatus(command, commands, depth)) ? null : { commands };
   } catch (error) {
     if (error instanceof UnsupportedShell) return null;
     throw error;
@@ -3326,6 +3364,7 @@ var Lexer = class {
   }
   text;
   index = 0;
+  nesting = 0;
   found = [];
   pendingBodies = [];
   tokens() {
@@ -3512,6 +3551,8 @@ var Lexer = class {
   substitution(word) {
     const start = this.index;
     let open = 0;
+    this.nesting += 1;
+    if (this.nesting > maxNestedBlocks) throw new UnsupportedShell();
     while (this.index < this.text.length) {
       const character = this.text[this.index] ?? "";
       if (character === "'") {
@@ -3527,6 +3568,7 @@ var Lexer = class {
       if (character === "(") open += 1;
       else if (character === ")") open -= 1;
       if (open === 0) {
+        this.nesting -= 1;
         word.value += this.text.slice(start, this.index);
         word.substitutions.push(this.text.slice(start + 1, this.index - 1));
         return;
@@ -3567,6 +3609,7 @@ var StructureReader = class {
     this.source = source;
     this.tokens = tokens;
     this.depth = depth;
+    this.lineStarts = [0, ...[...source.matchAll(/\n/gu)].map(({ index }) => index + 1)];
   }
   source;
   tokens;
@@ -3585,6 +3628,7 @@ var StructureReader = class {
   listFrom = 0;
   frames = [];
   found = [];
+  lineStarts;
   commands() {
     while (this.position < this.tokens.length) this.next();
     if (this.frames.length > 0 || this.pendingFunction !== null) throw new UnsupportedShell();
@@ -3675,6 +3719,7 @@ var StructureReader = class {
     return true;
   }
   open({ closes, kind }, group) {
+    if (this.frames.length >= maxNestedBlocks) throw new UnsupportedShell();
     const outer = this.blocks();
     if (this.pendingFunction !== null) {
       outer.push(this.block("function", { name: this.pendingFunction }));
@@ -3863,7 +3908,7 @@ var StructureReader = class {
       words: own,
       assignments: templates.assignments.map(plainText),
       text: [this.source.slice(start, end), ...hereDocuments].join("\n"),
-      line: this.source.slice(0, start).split("\n").length - 1,
+      line: this.lineAt(start),
       before: this.connector,
       after: ";",
       negated: this.negated,
@@ -3878,6 +3923,17 @@ var StructureReader = class {
       nested: this.nestedScripts(words, own),
       live: true
     };
+  }
+  /** The number of line ends in front of a position. */
+  lineAt(position) {
+    let low = 0;
+    let high = this.lineStarts.length;
+    while (high - low > 1) {
+      const middle = low + high >> 1;
+      if ((this.lineStarts[middle] ?? 0) <= position) low = middle;
+      else high = middle;
+    }
+    return low;
   }
   nestedScripts(words, own) {
     const read = (source) => {
@@ -3921,12 +3977,14 @@ function markUnreachable(commands) {
   for (const command of commands) {
     if (command.blocks.some(({ dead }) => dead)) command.live = false;
   }
+  const defined = functionPositions(commands);
   let exiting = /* @__PURE__ */ new Set();
   let known = -1;
   while (known !== exiting.size) {
     known = exiting.size;
     commands.forEach((command, index) => {
       if (!command.live || !endsBlock(command, exiting)) return;
+      if (exiting.has(command.words[0] ?? "") && callsTooEarly(command, index, defined)) return;
       const chain = command.blocks.map(({ id }) => id);
       for (const later of commands.slice(index + 1)) {
         if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
@@ -3934,7 +3992,7 @@ function markUnreachable(commands) {
     });
     exiting = exitingFunctions(commands, exiting);
   }
-  const called = calledFunctions(commands);
+  const called = calledFunctions(commands, defined);
   for (const command of commands) {
     const name = enclosingFunction(command);
     if (name !== null && !called.has(name)) command.live = false;
@@ -3962,14 +4020,28 @@ function exitingFunctions(commands, known) {
 function enclosingFunction({ blocks }) {
   return blocks.filter(({ kind }) => kind === "function").at(-1)?.name ?? null;
 }
-function calledFunctions(commands) {
+function functionPositions(commands) {
+  const positions = /* @__PURE__ */ new Map();
+  commands.forEach((command, index) => {
+    for (const { kind, name } of command.blocks) {
+      if (kind === "function" && name && !positions.has(name)) positions.set(name, index);
+    }
+  });
+  return positions;
+}
+function callsTooEarly(command, index, defined) {
+  if (enclosingFunction(command) !== null) return false;
+  return (defined.get(command.words[0] ?? "") ?? -1) > index;
+}
+function calledFunctions(commands, defined) {
   const called = /* @__PURE__ */ new Set();
   let size = -1;
   while (size !== called.size) {
     size = called.size;
-    for (const command of commands) {
+    for (const [index, command] of commands.entries()) {
       const inside = enclosingFunction(command);
       if (!command.live || inside !== null && !called.has(inside)) continue;
+      if (callsTooEarly(command, index, defined)) continue;
       calledNames(command).forEach((name) => called.add(name));
     }
   }
@@ -3978,7 +4050,7 @@ function calledFunctions(commands) {
 function calledNames(command) {
   const [name = "", argument = ""] = command.words;
   const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
-  return name === "trap" ? [name, argument.trim().split(/\s+/u)[0] ?? "", ...nested] : [name, ...nested];
+  return name === "trap" ? [name, ...argument.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested] : [name, ...nested];
 }
 function inlinedCommands(script) {
   const bodies = /* @__PURE__ */ new Map();
@@ -3991,9 +4063,10 @@ function inlinedCommands(script) {
     lastId += 1;
     return lastId;
   };
-  const expand = (command, calling) => {
+  const defined = functionPositions(script.commands);
+  const expand = (command, calling, from) => {
     const [name = ""] = command.words;
-    const body = bodies.get(name);
+    const body = (defined.get(name) ?? 0) < from ? bodies.get(name) : void 0;
     if (!body || calling.includes(name) || calling.length >= maxNestedScripts) return [command];
     const renamed = /* @__PURE__ */ new Map();
     const fresh = (id) => {
@@ -4008,10 +4081,35 @@ function inlinedCommands(script) {
       const redirects = [...command.redirects, ...part.redirects];
       const condition = command.condition || part.condition;
       const continued = command.continued || part.continued || command.negated || continuesList(command.after);
-      return expand({ ...part, blocks, redirects, condition, continued }, [...calling, name]);
+      const inlined = { ...part, blocks, redirects, condition, continued };
+      return expand(inlined, [...calling, name], from);
     });
   };
-  return script.commands.filter((command) => command.live && enclosingFunction(command) === null).flatMap((command) => expand(command, []));
+  return script.commands.flatMap(
+    (command, position) => command.live && enclosingFunction(command) === null ? expand(command, [], position) : []
+  );
+}
+function replacesStatus(trap, commands, depth) {
+  if (!trap.live || trap.words[0] !== "trap") return false;
+  const [handler = "", ...signals] = trap.words.slice(trap.words[1] === "--" ? 2 : 1);
+  const watched = new Set(signals.map((signal) => signal.toUpperCase().replace(/^SIG/u, "")));
+  const atExit = ["EXIT", "0", "DEBUG", "RETURN"].some((signal) => watched.has(signal));
+  if (!atExit && !watched.has("ERR") || handler === "-") return false;
+  const script = parseShell(handler, depth + 1);
+  if (!script) return true;
+  const functions = commands.filter((command) => enclosingFunction(command) !== null);
+  const steps = inlinedCommands({ commands: [...functions, ...script.commands] });
+  const saved = new Set(
+    steps.slice(0, 1).flatMap(variableChanges).filter(({ value }) => value === "$?").map(({ name }) => name)
+  );
+  return steps.some(({ words: [name = "", status], blocks }, position) => {
+    if (name.startsWith("$") || name === "exec" && status !== void 0) return true;
+    if (name !== "exit" || blocks.some(({ kind }) => kind === "subshell")) return false;
+    if (status === void 0 || status === "$?" && position === 0) return false;
+    const [, braced, plain] = /^\$(?:\{(\w+)\}|(\w+))$/u.exec(status) ?? [];
+    if (saved.has(braced ?? plain ?? "")) return false;
+    return atExit || !/^\d*[1-9]\d*$/u.test(status);
+  });
 }
 function callerBlocks(call, fresh) {
   const blocks = [...call.blocks];
@@ -4126,6 +4224,24 @@ function failFastAt(commands, position, initial) {
     failFast = certain ? setting : failFast && setting;
   }
   return failFast;
+}
+var rootDirectories = /* @__PURE__ */ new Set([
+  ".",
+  "./",
+  "$GITHUB_WORKSPACE",
+  "${GITHUB_WORKSPACE}",
+  "${{ github.workspace }}",
+  "$(git rev-parse --show-toplevel)"
+]);
+function leftDirectory(commands, position) {
+  const target = commands[position]?.blocks ?? [];
+  return commands.slice(0, position).some(({ words, blocks }) => {
+    const [name = "", directory = ""] = words;
+    if (!["cd", "pushd", "popd"].includes(name) || rootDirectories.has(directory)) return false;
+    return blocks.every(
+      ({ id, kind }) => kind !== "subshell" || target.some((block) => block.id === id)
+    );
+  });
 }
 function failFastSetting({ words }) {
   if (words[0] !== "set") return null;
@@ -4258,7 +4374,7 @@ function gateResults(step) {
   const variables = () => new Map(step.variables);
   return commands.flatMap((command, position) => {
     const direct = namesDecisionAt(commands, position, variables(), step) ? new Walk(commands, position, variables(), step, step.failFast).results("success") : [];
-    const inside = calledResults(command, step);
+    const inside = calledResults(command, step, leftDirectory(commands, position));
     if (!inside) return direct;
     return [
       ...direct,
@@ -4271,7 +4387,7 @@ function gateResults(step) {
   });
 }
 function invokedScript({ words }, step) {
-  const run = wrappedCommand(words).index;
+  const { index: run, elsewhere } = wrappedCommand(words);
   const name = baseName(words[run] ?? "");
   if (printers.has(name) || fileCommands.has(name)) return null;
   const position = words.findIndex((word, index) => index >= run && step.scriptPath(word) !== null);
@@ -4279,13 +4395,14 @@ function invokedScript({ words }, step) {
   if (path === null) return null;
   const options = words.slice(run + 1, position).join(" ");
   const certain = position === run || inlineShells.test(name) && shellOptions.test(options);
-  return { path, position, certain, failFast: /(?:^| )-[a-z]*e/u.test(options) };
+  return { path, position, certain, elsewhere, failFast: /(?:^| )-[a-z]*e/u.test(options) };
 }
-function calledResults(command, step) {
+function calledResults(command, step, moved) {
   const invoked = invokedScript(command, step);
   const text = invoked ? step.scripts.get(invoked.path) : void 0;
   if (!invoked || text === void 0 || !step.namesDecision(text)) return null;
-  const readable = invoked.certain && shellScript.test(invoked.path);
+  const here = !invoked.elsewhere && !moved;
+  const readable = here && invoked.certain && shellScript.test(invoked.path);
   const script = readable ? parseShell(text) : null;
   return script ? scriptResults(script, command, invoked, step) : unreadGate;
 }
@@ -4420,13 +4537,14 @@ var Walk = class {
     if (relation2 === "excluded") return;
     const command = this.commandAt(position);
     assign(command, this.variables, relation2);
-    if (this.touchesOutputs(command)) this.write(position, relation2);
+    if (this.touchesOutputs(command, position)) this.write(position, relation2);
   }
-  touchesOutputs(command) {
+  touchesOutputs(command, position) {
     if (command.redirects.some(({ target }) => outputFile.test(target))) return true;
     if (command.words[0] === "tee") return command.words.some((word) => outputFile.test(word));
     const invoked = invokedScript(command, this.step);
     if (!invoked || command === this.commands[this.decision]) return false;
+    if (invoked.elsewhere || leftDirectory(this.commands, position)) return true;
     return this.step.scripts.get(invoked.path)?.includes("GITHUB_OUTPUT") ?? true;
   }
   write(position, relation2) {
@@ -5440,12 +5558,21 @@ function inspectToolServers(sources, launchers) {
       report.problems.push(`${path} is not valid ${definition.format.toUpperCase()}`);
       continue;
     }
-    const servers = asRecord(settings[definition.servers_key]);
-    for (const [name, value] of Object.entries(servers ?? {})) {
+    const listed = settings[definition.servers_key];
+    if (listed === void 0) continue;
+    const servers = asRecord(listed);
+    if (!servers) {
+      report.problems.push(`${path} lists its servers in a form this check does not read`);
+      continue;
+    }
+    for (const [name, value] of Object.entries(servers)) {
       const server = asRecord(value);
-      if (!server) continue;
-      report.servers += 1;
       const label = `${path} server "${name}"`;
+      report.servers += 1;
+      if (!server || !readableCommand(server)) {
+        report.problems.push(`${label} is defined in a form this check does not read`);
+      }
+      if (!server) continue;
       const commands = launchedCommands(commandTokens(server), launchers);
       if (commands === null) report.problems.push(`${label} hides the command it runs`);
       const packages = (commands ?? []).flatMap(
@@ -5459,6 +5586,13 @@ function inspectToolServers(sources, launchers) {
     }
   }
   return report;
+}
+function readableCommand(server) {
+  const isText = (value) => typeof value === "string";
+  const isTextList = (value) => Array.isArray(value) && value.every(isText);
+  return [server.command, server.cmd].every(
+    (command) => command === void 0 || isText(command) || isTextList(command)
+  ) && (server.args === void 0 || isTextList(server.args));
 }
 function commandTokens(server) {
   const command = server.command ?? server.cmd;
@@ -6121,7 +6255,7 @@ function matcherCoversAll(matcher) {
 function shellScriptBlocking(harness, contract, text) {
   const script = parseShell(text);
   if (!script) return { unread: "has shell syntax this check does not read" };
-  const commands = inlinedCommands(script);
+  const commands = reachedCommands(inlinedCommands(script));
   const exits = shellExits(commands);
   const code = harness.blocking_exit_code;
   if (exits.some(({ code: exitCode }) => exitCode === null)) {
@@ -6149,6 +6283,12 @@ function shellScriptBlocking(harness, contract, text) {
     }
   }
   return { method: `exit ${code}${harness.exit_requires_stderr_reason ? " with a reason" : ""}` };
+}
+function reachedCommands(commands) {
+  const last = commands.findIndex(
+    ({ words }, position) => words.length === 1 && words[0] === "false" && commandFailsStep(commands, position, false)
+  );
+  return last < 0 ? commands : commands.slice(0, last + 1);
 }
 function decisionBlocking(harness, contract, commands) {
   const outputs = contract.json_decisions.map((decision) => ({
@@ -6229,30 +6369,34 @@ function githubEntryPathGaps(file, harnesses, wired) {
     const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
     const preflights = [];
     steps.forEach((step, index) => {
-      const [launch] = stepLaunches(step, harnesses);
-      if (launch && invalid) {
+      const launched = new Set(stepLaunches(step, harnesses).map(({ harness }) => harness));
+      if (launched.size > 0 && invalid) {
         result2.problems.push(`${file.path} starts an agent but cannot run: ${invalid}`);
-      } else if (launch) {
+      } else {
         const label = typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
         const where = `${file.path} job ${jobId}, ${label}`;
-        judgeEntryStep(where, launch.harness.name, step, preflights, result2);
+        for (const harness of launched) {
+          judgeEntryStep(where, harness, step, ownPreflights(harness, preflights, wired), result2);
+        }
       }
-      const sameArguments = githubStepPreflight(step, job, workflow, harnesses, wired);
-      if (sameArguments !== null) preflights.push({ step, sameArguments });
+      preflights.push(...githubStepPreflights(step, job, workflow, harnesses, wired));
     });
   }
   return result2;
 }
-function judgeEntryStep(where, harness, step, preflights, result2) {
-  if (preflights.length === 0) {
-    result2.gaps.push(`${where} starts ${harness} without running the preflight first`);
+function ownPreflights({ id }, preflights, wired) {
+  const hasOwn = wired.some(({ hook }) => hook.harness.id === id);
+  return hasOwn ? preflights.filter(({ harness }) => harness === id) : preflights;
+}
+function judgeEntryStep(where, { name: harness }, step, preflights, result2) {
+  const [first] = preflights;
+  if (!first) {
+    result2.gaps.push(`${where} starts ${harness} without running its preflight first`);
     return;
   }
-  const same = preflights.filter(({ sameArguments }) => sameArguments);
+  const same = preflights.filter(({ doubt }) => doubt === null);
   if (same.length === 0) {
-    result2.problems.push(
-      `${where} starts ${harness} after the preflight ran with other arguments than in the hook`
-    );
+    result2.problems.push(`${where} starts ${harness} after the preflight ran ${first.doubt}`);
     return;
   }
   const afterFailure = same.map((preflight) => conditionAfterFailure(step.if, preflight.step));
@@ -6273,22 +6417,30 @@ function conditionAfterFailure(condition, failed) {
     value: (path) => results.has(path) ? "failure" : void 0
   });
 }
-function githubStepPreflight(step, job, workflow, harnesses, wired) {
-  if (step.if !== void 0) return null;
-  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return null;
+function githubStepPreflights(step, job, workflow, harnesses, wired) {
+  if (step.if !== void 0) return [];
+  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return [];
   const run = githubStepRun(step, job, workflow);
-  if (!run?.script || !run.atRoot) return null;
+  if (!run?.script || !run.atRoot) return [];
   const commands = inlinedCommands(run.script);
-  const matches3 = commands.flatMap((command, position) => {
+  return commands.flatMap((command, position) => {
     if (!commandFailsStep(commands, position, run.failFast)) return [];
+    const moved = leftDirectory(commands, position);
     return harnesses.flatMap((harness) => {
       const resolution = hookCommandScript(harness, command.text.replaceAll("\\\n", " "));
       if (!("script" in resolution)) return [];
       const { script, args } = resolution;
-      return wired.filter((preflight) => preflight.script === script).map((preflight) => preflight.args.join("\n") === args.join("\n"));
+      return wired.filter((preflight) => preflight.script === script).map((preflight) => {
+        const sameArguments = preflight.args.join("\n") === args.join("\n");
+        const doubt = sameArguments ? null : "with other arguments than in the hook";
+        return {
+          step,
+          harness: preflight.hook.harness.id,
+          doubt: moved ? "from another directory" : doubt
+        };
+      });
     });
   });
-  return matches3.length === 0 ? null : matches3.includes(true);
 }
 function sessionConfirms(session, wired) {
   return session.project_settings_trusted && wired.some(
@@ -7827,18 +7979,16 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
   if (!jobDefaults.valid) return excludeJob("run-defaults");
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = /* @__PURE__ */ new Set();
-  const priorSteps = /* @__PURE__ */ new Map();
+  const priorSteps = [];
   return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord2(stepValue);
     if (!step) return [];
     const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
     const condition = cacheGuard === "qualified" ? { certain: true, events: new Set(events) } : githubConditionEvents(step.if, events);
-    if (typeof step.id === "string" && step.id.trim().length > 0) {
-      priorSteps.set(step.id.trim(), {
-        step,
-        unconditional: !isDisabledCiNode(step) && condition.certain && [...events].every((event) => condition.events.has(event))
-      });
-    }
+    priorSteps.push({
+      step,
+      unconditional: !isDisabledCiNode(step) && condition.certain && [...events].every((event) => condition.events.has(event))
+    });
     const checkout = githubCheckoutDisposition(step);
     if (checkout) {
       if (checkout === "preserve") return [];
@@ -8132,6 +8282,9 @@ function githubTriggerAllowsIntegration(value, name) {
   const requiredTypes = name === "pull_request" ? ["opened", "reopened", "synchronize"] : ["checks_requested"];
   return requiredTypes.every((type) => types.has(type));
 }
+function stepIndexById(steps, id) {
+  return steps.findIndex(({ step }) => typeof step.id === "string" && step.id.trim() === id);
+}
 function githubCacheMissGuard(value, priorSteps, options, events) {
   if (options.cacheGuards.length === 0 || typeof value !== "string" || events.size === 0) {
     return null;
@@ -8141,17 +8294,18 @@ function githubCacheMissGuard(value, priorSteps, options, events) {
   );
   if (!expression) return null;
   const [, stepId = "", output = ""] = expression;
-  const prior = priorSteps.get(stepId);
+  const cacheIndex = stepIndexById(priorSteps, stepId);
+  const prior = priorSteps[cacheIndex];
   if (!prior?.unconditional || typeof prior.step.uses !== "string") return "unqualified";
   const identity = actionIdentity(prior.step.uses);
   const inputs = asRecord2(prior.step.with);
   if (!inputs) return "unqualified";
   const qualifies = options.cacheGuards.filter(
     ({ action, hit_output: hitOutput }) => action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase()
-  ).some((guard) => githubCacheStepQualifies(guard, inputs, priorSteps, options));
+  ).some((guard) => githubCacheStepQualifies(guard, inputs, cacheIndex, priorSteps, options));
   return qualifies ? "qualified" : "unqualified";
 }
-function githubCacheStepQualifies(guard, inputs, priorSteps, options) {
+function githubCacheStepQualifies(guard, inputs, cacheIndex, priorSteps, options) {
   if (guard.lookup_only_input && githubInputIsEnabled(inputs[guard.lookup_only_input])) {
     return false;
   }
@@ -8163,15 +8317,32 @@ function githubCacheStepQualifies(guard, inputs, priorSteps, options) {
   );
   const hashedFiles = githubHashedFiles(key);
   const keyedOnLockfile = hashedFiles.some((file) => guard.lockfiles.includes(file));
-  const keyedOnRuntime = hashedFiles.some((file) => guard.runtime_files.includes(file)) || githubStepOutputReferences(key).some(({ stepId: setupId, output: setupOutput }) => {
-    const setupStep = priorSteps.get(setupId);
-    if (!setupStep?.unconditional || typeof setupStep.step.uses !== "string") return false;
-    const setupIdentity = actionIdentity(setupStep.step.uses);
-    return options.runtimeSetups.some(
-      ({ action, version_outputs: outputs }) => action.toLowerCase() === setupIdentity && outputs.some((candidate) => candidate.toLowerCase() === setupOutput)
+  const keyedOnRuntime = hashedFiles.some(
+    (file) => guard.runtime_files.includes(file) && priorSteps.some((prior) => setsUpRuntimeFrom(prior, file, options))
+  ) || githubStepOutputReferences(key).some(({ stepId: setupId, output: setupOutput }) => {
+    const setupIndex = stepIndexById(priorSteps, setupId);
+    if (setupIndex < 0 || setupIndex >= cacheIndex) return false;
+    return runtimeSetup(priorSteps[setupIndex], options)?.version_outputs.some(
+      (candidate) => candidate.toLowerCase() === setupOutput
     );
   });
   return restoresInstalledTree && keyedOnLockfile && keyedOnRuntime;
+}
+function runtimeSetup(prior, options) {
+  if (!prior?.unconditional || typeof prior.step.uses !== "string") return void 0;
+  const identity = actionIdentity(prior.step.uses);
+  return options.runtimeSetups.find(({ action }) => action.toLowerCase() === identity);
+}
+function setsUpRuntimeFrom(prior, file, options) {
+  const setup = runtimeSetup(prior, options);
+  const inputs = asRecord2(prior.step.with);
+  if (!setup || !inputs || setup.version_inputs.some((input) => inputs[input] !== void 0)) {
+    return false;
+  }
+  return setup.version_file_inputs.some((input) => {
+    const value = inputs[input];
+    return typeof value === "string" && value.trim().replace(/^\.\//, "") === file;
+  });
 }
 function githubInputIsEnabled(value) {
   if (value === true) return true;
@@ -9196,10 +9367,53 @@ async function evaluateContainmentCheck(context, check, { records }) {
   );
   const outcome = evaluateContainment({
     records: records.containment.records,
+    gaps: await undocumentedEnvironments(context, check, records.containment.records),
     harnesses: check.harnesses,
     settingsFiles: paths.length > 0 ? await readSearchableFiles(context, paths, void 0, true) : []
   });
   return recordResult(check, outcome, records.containment);
+}
+async function undocumentedEnvironments(context, { environments: environments2 }, records) {
+  const declaration = environments2?.declaration;
+  if (!environments2 || !declaration) return [];
+  const { files, unread } = await searchableFiles(
+    context,
+    declaration.files,
+    declaration.max_files_per_pattern
+  );
+  const passages = files.map(({ path, text }) => ({
+    path,
+    lines: passageLines(text, declaration)
+  }));
+  const missing = environments2.kinds.flatMap(({ name, terms }) => {
+    const named = (text) => terms.some((term) => containsPositiveTerm(text, term));
+    if (records.some(({ environment }) => named(environment))) return [];
+    const source = passages.find(({ lines }) => lines.some(named));
+    return source ? [`no active record names the ${name} that ${source.path} declares`] : [];
+  });
+  const unknown = unread.filter(({ path }) => /\.(?:adoc|mdx?|rst|txt)$/iu.test(path)).map((file) => `${unreadNote(file)}, so it may declare more environments`);
+  return [...missing, ...unknown];
+}
+function passageLines(text, {
+  groups,
+  min_groups: minGroups,
+  max_span_lines: maxSpanLines
+}) {
+  const lines = text.split(/\r?\n/);
+  const span = maxSpanLines ?? lines.length;
+  const lastMatch = groups.map(() => Number.NEGATIVE_INFINITY);
+  const inside = [];
+  let next = 0;
+  lines.forEach((line, index) => {
+    groups.forEach((group, position) => {
+      if (lineMatchesGroup(line, group)) lastMatch[position] = index;
+    });
+    const from = index - span + 1;
+    if (lastMatch.filter((match) => match >= from).length < minGroups) return;
+    inside.push(...lines.slice(Math.max(next, from, 0), index + 1));
+    next = index + 1;
+  });
+  return inside;
 }
 function recordResult(check, outcome, { source, references: references2 }) {
   const summary = outcome.status === "unknown" ? `${outcome.summary}. ${check.prompt}` : outcome.summary;

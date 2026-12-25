@@ -1,5 +1,5 @@
 import type { ConditionState } from './conditions.js';
-import { failFastAt } from './githubrun.js';
+import { failFastAt, leftDirectory } from './githubrun.js';
 import {
   expandVariables,
   inlinedCommands,
@@ -87,7 +87,7 @@ export function gateResults(step: GateStep): GateResult[] {
     const direct = namesDecisionAt(commands, position, variables(), step)
       ? new Walk(commands, position, variables(), step, step.failFast).results('success')
       : [];
-    const inside = calledResults(command, step);
+    const inside = calledResults(command, step, leftDirectory(commands, position));
     if (!inside) return direct;
     return [
       ...direct,
@@ -106,12 +106,14 @@ interface InvokedScript {
   position: number;
   /** Whether the command surely runs the script, in a shell of its own. */
   certain: boolean;
+  /** Whether it starts in another directory, so that the name may stand for another file. */
+  elsewhere: boolean;
   failFast: boolean;
 }
 
 /** The tracked script that a command runs or may run; naming one in an argument runs nothing. */
 function invokedScript({ words }: ShellCommand, step: GateStep): InvokedScript | null {
-  const run = wrappedCommand(words).index;
+  const { index: run, elsewhere } = wrappedCommand(words);
   const name = baseName(words[run] ?? '');
   if (printers.has(name) || fileCommands.has(name)) return null;
   const position = words.findIndex((word, index) => index >= run && step.scriptPath(word) !== null);
@@ -119,14 +121,15 @@ function invokedScript({ words }: ShellCommand, step: GateStep): InvokedScript |
   if (path === null) return null;
   const options = words.slice(run + 1, position).join(' ');
   const certain = position === run || (inlineShells.test(name) && shellOptions.test(options));
-  return { path, position, certain, failFast: /(?:^| )-[a-z]*e/u.test(options) };
+  return { path, position, certain, elsewhere, failFast: /(?:^| )-[a-z]*e/u.test(options) };
 }
 
-function calledResults(command: ShellCommand, step: GateStep): GateResult[] | null {
+function calledResults(command: ShellCommand, step: GateStep, moved: boolean): GateResult[] | null {
   const invoked = invokedScript(command, step);
   const text = invoked ? step.scripts.get(invoked.path) : undefined;
   if (!invoked || text === undefined || !step.namesDecision(text)) return null;
-  const readable = invoked.certain && shellScript.test(invoked.path);
+  const here = !invoked.elsewhere && !moved;
+  const readable = here && invoked.certain && shellScript.test(invoked.path);
   const script = readable ? parseShell(text) : null;
   return script ? scriptResults(script, command, invoked, step) : unreadGate;
 }
@@ -291,15 +294,16 @@ class Walk {
     if (relation === 'excluded') return;
     const command = this.commandAt(position);
     assign(command, this.variables, relation);
-    if (this.touchesOutputs(command)) this.write(position, relation);
+    if (this.touchesOutputs(command, position)) this.write(position, relation);
   }
 
-  private touchesOutputs(command: ShellCommand): boolean {
+  private touchesOutputs(command: ShellCommand, position: number): boolean {
     if (command.redirects.some(({ target }) => outputFile.test(target))) return true;
     if (command.words[0] === 'tee') return command.words.some((word) => outputFile.test(word));
     // Another script the path runs may write outputs of its own.
     const invoked = invokedScript(command, this.step);
     if (!invoked || command === this.commands[this.decision]) return false;
+    if (invoked.elsewhere || leftDirectory(this.commands, position)) return true;
     return this.step.scripts.get(invoked.path)?.includes('GITHUB_OUTPUT') ?? true;
   }
 

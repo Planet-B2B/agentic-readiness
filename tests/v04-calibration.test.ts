@@ -121,13 +121,9 @@ describe('v0.4 evidence calibration', () => {
         join(repository, '.agentic', 'attestations-v0.5.yaml'),
         benchmark.version,
       );
-      const report = await assess(
-        repository,
-        benchmark,
-        controls,
-        'limited-autonomous-maintenance',
-        {
-          attestations,
+      const judge = (records = attestations) =>
+        assess(repository, benchmark, controls, 'limited-autonomous-maintenance', {
+          attestations: records,
           agentEvidence: v05EvidenceBundle(repository, {
             sessions: [
               {
@@ -142,8 +138,8 @@ describe('v0.4 evidence calibration', () => {
             ],
           }),
           now: new Date('2026-12-15T12:00:00.000Z'),
-        },
-      );
+        });
+      const report = await judge();
 
       expect(report.profiles.filter(({ passed }) => !passed)).toEqual([]);
       expect(report.score.total).toBe(30);
@@ -153,6 +149,16 @@ describe('v0.4 evidence calibration', () => {
       expect(report.findings?.filter(({ status }) => status !== 'absent')).toEqual([]);
       expect(controlStatus(report, 'ADRB-ENV-006')?.confidence).toBe('agent-collected');
       expect(controlStatus(report, 'ADRB-SEC-007')?.confidence).toBe('attested');
+
+      const containment = attestations?.containment?.filter(
+        ({ environment }) => environment !== 'CI runner',
+      );
+      const incomplete = await judge(attestations && { ...attestations, containment });
+      const uncovered = controlStatus(incomplete, 'ADRB-SEC-007');
+      expect(uncovered?.status).toBe('unknown');
+      expect(uncovered?.evidence[0]?.summary).toContain(
+        'no active record names the CI runner that AGENTS.md declares',
+      );
     } finally {
       await rm(repository, { recursive: true, force: true });
     }
@@ -4755,6 +4761,57 @@ const v05EdgeCases: CalibrationCase[] = [
       { 'ADRB-ENV-003': 'not_met' },
     ),
   ),
+  ...(
+    [
+      ['setup-reads-the-file', 'met', 'node-version-file: ./.nvmrc'],
+      ['setup-names-its-own-version', 'not_met', 'node-version: 22.11.0'],
+      [
+        'own-version-beside-the-file',
+        'not_met',
+        'node-version-file: .nvmrc\n    node-version: 22.11.0',
+      ],
+    ] as const
+  ).map(([id, status, version]) =>
+    v05EdgeCase(
+      `cache-key-hashes-runtime-file-${id}`,
+      {
+        ...v05NodeProject,
+        '.github/workflows/verify.yml': v05NodeWorkflow(`- uses: actions/setup-node@v4
+  with:
+    ${version}
+- id: deps
+  uses: actions/cache@v4
+  with:
+    path: node_modules
+    key: deps-\${{ hashFiles('.nvmrc', 'package-lock.json') }}
+- if: steps.deps.outputs.cache-hit != 'true'
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+      },
+      { 'ADRB-ENV-003': status },
+    ),
+  ),
+  v05EdgeCase(
+    'cache-key-reads-the-output-of-a-later-setup',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': v05NodeWorkflow(`- id: deps
+  uses: actions/cache@v4
+  with:
+    path: node_modules
+    key: deps-\${{ steps.node.outputs.node-version }}-\${{ hashFiles('package-lock.json') }}
+- id: node
+  uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- if: steps.deps.outputs.cache-hit != 'true'
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+    },
+    { 'ADRB-ENV-003': 'not_met' },
+  ),
   v05EdgeCase(
     'fan-out-with-floating-runtime',
     {
@@ -5352,6 +5409,90 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       [v05Session('UserPromptSubmit', v05PreflightCommand)],
     ),
   ),
+  ...(
+    [
+      ['an-earlier-cd', 'unknown', ['cd tools', v05PreflightCommand]],
+      ['a-subshell-that-moved', 'met', ['(cd tools && ls)', v05PreflightCommand]],
+      ['a-cd-to-the-root', 'met', ['cd "$GITHUB_WORKSPACE"', v05PreflightCommand]],
+    ] as const
+  ).map(([id, status, run]) =>
+    v05HarnessCase(
+      `ci-preflight-after-${id}`,
+      v05CiPreflight(['- run: |', ...run.map((line) => `    ${line}`), `- run: ${v05AgentRun}`]),
+      status,
+      [v05Session('UserPromptSubmit', v05PreflightCommand)],
+    ),
+  ),
+  ...(
+    [
+      ['before-each-harness', 'met', ['agent', 'other'], [v05AgentRun, 'claude -p "Fix it"']],
+      ['of-another-harness', 'not_met', ['other'], [v05AgentRun]],
+      ['of-one-of-two-harnesses', 'not_met', ['agent'], [`${v05AgentRun} && claude -p "Fix it"`]],
+    ] as const
+  ).map(([id, status, preflights, agents]) =>
+    v05HarnessCase(
+      `ci-preflight-${id}`,
+      {
+        ...v05CiPreflight(
+          [...preflights.map((name) => `bash scripts/${name}-preflight.sh`), ...agents].map(
+            (run) => `- run: ${run}`,
+          ),
+        ),
+        '.claude/settings.json': v05HookFile('UserPromptSubmit', 'bash scripts/other-preflight.sh'),
+        'scripts/other-preflight.sh': v05Preflight,
+      },
+      status,
+      [
+        v05Session('UserPromptSubmit', v05PreflightCommand, { harness: 'codex' }),
+        v05Session('UserPromptSubmit', 'bash scripts/other-preflight.sh', {
+          harness: 'claude-code',
+        }),
+      ],
+    ),
+  ),
+  ...(
+    [
+      ['that-replaces-the-status', 'unknown', ["trap 'exit 0' EXIT"]],
+      ['in-a-function-that-replaces-it', 'unknown', ['done_() { exit 0; }', 'trap done_ EXIT']],
+      ['that-only-cleans-up', 'met', ['trap \'rm -f "$log"\' EXIT']],
+      ['that-keeps-the-status', 'met', ["trap 'status=$?; rm -f log; exit $status' EXIT"]],
+      ['for-another-signal', 'met', ["trap 'exit 130' INT"]],
+      ['that-is-cleared', 'met', ['trap - EXIT']],
+    ] as const
+  ).map(([id, status, lines]) =>
+    v05PreflightScriptCase(`trap-${id}`, status, [
+      ...lines,
+      'command -v node >/dev/null || { echo "node is not installed" >&2; exit 2; }',
+    ]),
+  ),
+  v05PreflightScriptCase('blocking-exit-after-a-constant-failure', 'not_met', [
+    'set -e',
+    'false',
+    'echo "node is not installed" >&2',
+    'exit 2',
+  ]),
+  v05PreflightScriptCase('blocking-exit-after-a-tested-constant', 'met', [
+    'set -e',
+    'false || echo "checking node"',
+    'command -v node >/dev/null || { echo "node is not installed" >&2; exit 2; }',
+  ]),
+  v05PreflightScriptCase('blocking-function-called-before-it-exists', 'not_met', [
+    'command -v node >/dev/null || fail "node is not installed"',
+    'fail() {',
+    '  echo "preflight: $1" >&2',
+    '  exit 2',
+    '}',
+  ]),
+  v05PreflightScriptCase('blocking-functions-in-any-order', 'met', [
+    'main() {',
+    '  command -v node >/dev/null || fail "node is not installed"',
+    '}',
+    'fail() {',
+    '  echo "preflight: $1" >&2',
+    '  exit 2',
+    '}',
+    'main',
+  ]),
   v05HarnessCase(
     'ci-preflight-in-a-shell-that-continues',
     v05CiPreflight([
@@ -5593,6 +5734,12 @@ const v05AuthorityEdgeCases: CalibrationCase[] = [
     [v05PlatformRecord(), v05PermissionSession(['gh pr merge'])],
   ),
   v05AuthorityCase(
+    'prefix-rule-with-lists-nested-thousands-deep',
+    { '.codex/rules/default.rules': `prefix_rule(pattern = ${'['.repeat(20_000)}\n` },
+    'unknown',
+    [v05PlatformRecord(), v05PermissionSession(['gh pr merge'])],
+  ),
+  v05AuthorityCase(
     'unparsable-settings-file',
     { '.claude/settings.json': '{ "permissions": { "deny": [ }' },
     'unknown',
@@ -5755,6 +5902,16 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
   v05DecisionCase('decision-under-an-unknown-condition', 'unknown', 'failure() && inputs.label', {
     summary: 'cannot tell whether step "Hand off" then runs',
   }),
+  ...(
+    [
+      ['negations', `\${{ ${'!'.repeat(20_000)}failure() }}`],
+      ['parentheses', `${'('.repeat(20_000)}failure()${')'.repeat(20_000)}`],
+    ] as const
+  ).map(([id, condition]) =>
+    v05DecisionCase(`decision-under-thousands-of-${id}`, 'unknown', condition, {
+      summary: 'cannot tell whether step "Hand off" then runs',
+    }),
+  ),
   v05DecisionCase('decision-hidden-by-continue-on-error', 'not_met', 'failure()', {
     agent: v05AgentAllowedToFail,
   }),
@@ -6144,6 +6301,8 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
       ['only-checked-for-syntax', 'unknown', 'bash -n SCRIPT'],
       ['behind-an-unknown-command', 'unknown', 'retry 3 SCRIPT "$PR"'],
       ['in-a-group-that-hides-its-failure', 'not_met', '{ bash SCRIPT "$PR"; } || true'],
+      ['in-another-directory', 'unknown', 'env -C tools bash SCRIPT "$PR"'],
+      ['after-leaving-the-root', 'unknown', 'cd tools && bash SCRIPT "$PR"'],
     ] as const
   ).map(([id, status, run]) =>
     v05RunCap(

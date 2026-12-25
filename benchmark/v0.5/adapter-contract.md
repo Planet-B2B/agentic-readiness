@@ -27,10 +27,12 @@ These additions exist only in v0.5 and later catalogs; the loader rejects them i
   lookup-only input, the installed dependency-tree paths it may restore, and the lockfiles and
   runtime pin files its key may hash. A step guarded by `steps.<id>.<hit output> != 'true'` keeps
   its place only when `<id>` is an earlier, unconditional step of that action that restores an
-  installed path, is not lookup-only, and has a key that hashes a listed lockfile and also hashes a
-  runtime pin file or references a version output of an earlier runtime setup step. Only what the
-  key's `${{ }}` expressions always evaluate counts, not the same text outside them. Any other
-  cache-miss guard excludes the step, with its own reason in the report.
+  installed path, is not lookup-only, and has a key that hashes a listed lockfile and is bound to the
+  runtime. The key is bound when it references a version output of a runtime setup step before the
+  cache step, or hashes the runtime pin file that such a setup reads through its version-file input
+  without a version input beside it. Only what the key's `${{ }}` expressions always evaluate
+  counts, not the same text outside them. Any other cache-miss guard excludes the step, with its own
+  reason in the report.
 
 ### Harness configuration evidence in v0.5
 
@@ -362,7 +364,8 @@ evidence, review date and expiry instead of references and collection times:
 - `containment`, for each environment agents run in: whether filesystem scope, network egress and
   credential placement are `contained`, `open` or `unknown`, what kind of mechanism enforces it
   (`managed-configuration`, `hosted-environment` or `committed-settings`) and its name. A record
-  says where credentials are placed, never what they are.
+  says where credentials are placed, never what they are. Name the environment as the repository's
+  guidance names it, because the records are compared with the environments that passage lists.
 
 A record whose names (identity, environment, branch, required check or entry path) are shaped like a
 credential is refused, and the error never repeats the value. A result that rests on any attested

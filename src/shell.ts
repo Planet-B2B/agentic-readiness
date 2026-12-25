@@ -96,6 +96,8 @@ export function plainText(template: string): string {
 }
 
 const maxNestedScripts = 8;
+/** Far more levels than a script has in practice, and far from exhausting the stack. */
+const maxNestedBlocks = 100;
 const assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
 const operators = ['&&', '||', ';;&', ';;', ';&', '|&', ';', '&', '|', '(', ')', '\n'];
 const redirectPattern = /(?:\d+|\{\w+\})?(?:<<<|<<-?|<>|<&|>>|>\||>&|<|>)|&>>?/uy;
@@ -106,7 +108,9 @@ export function parseShell(text: string, depth = 0): ShellScript | null {
     const source = text.replaceAll('\r\n', '\n');
     const commands = new StructureReader(source, new Lexer(source).tokens(), depth).commands();
     markUnreachable(commands);
-    return { commands };
+    return commands.some((command) => replacesStatus(command, commands, depth))
+      ? null
+      : { commands };
   } catch (error) {
     if (error instanceof UnsupportedShell) return null;
     throw error;
@@ -273,6 +277,7 @@ export function quotedWords(text: string): string[] | null {
 
 class Lexer {
   private index = 0;
+  private nesting = 0;
   private readonly found: LexToken[] = [];
   private readonly pendingBodies: Array<{
     token: RedirectToken;
@@ -480,6 +485,8 @@ class Lexer {
   private substitution(word: WordToken): void {
     const start = this.index;
     let open = 0;
+    this.nesting += 1;
+    if (this.nesting > maxNestedBlocks) throw new UnsupportedShell();
     while (this.index < this.text.length) {
       const character = this.text[this.index] ?? '';
       if (character === "'") {
@@ -495,6 +502,7 @@ class Lexer {
       if (character === '(') open += 1;
       else if (character === ')') open -= 1;
       if (open === 0) {
+        this.nesting -= 1;
         word.value += this.text.slice(start, this.index);
         word.substitutions.push(this.text.slice(start + 1, this.index - 1));
         return;
@@ -569,12 +577,15 @@ class StructureReader {
   private listFrom = 0;
   private readonly frames: Frame[] = [];
   private readonly found: ShellCommand[] = [];
+  private readonly lineStarts: number[];
 
   constructor(
     private readonly source: string,
     private readonly tokens: LexToken[],
     private readonly depth: number,
-  ) {}
+  ) {
+    this.lineStarts = [0, ...[...source.matchAll(/\n/gu)].map(({ index }) => index + 1)];
+  }
 
   commands(): ShellCommand[] {
     while (this.position < this.tokens.length) this.next();
@@ -683,6 +694,7 @@ class StructureReader {
     { closes, kind }: { closes: Frame['closes']; kind: Frame['kind'] },
     group: 'group' | 'subshell',
   ): void {
+    if (this.frames.length >= maxNestedBlocks) throw new UnsupportedShell();
     const outer = this.blocks();
     if (this.pendingFunction !== null) {
       outer.push(this.block('function', { name: this.pendingFunction }));
@@ -898,7 +910,7 @@ class StructureReader {
       words: own,
       assignments: templates.assignments.map(plainText),
       text: [this.source.slice(start, end), ...hereDocuments].join('\n'),
-      line: this.source.slice(0, start).split('\n').length - 1,
+      line: this.lineAt(start),
       before: this.connector,
       after: ';',
       negated: this.negated,
@@ -913,6 +925,18 @@ class StructureReader {
       nested: this.nestedScripts(words, own),
       live: true,
     };
+  }
+
+  /** The number of line ends in front of a position. */
+  private lineAt(position: number): number {
+    let low = 0;
+    let high = this.lineStarts.length;
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if ((this.lineStarts[middle] ?? 0) <= position) low = middle;
+      else high = middle;
+    }
+    return low;
   }
 
   private nestedScripts(words: WordToken[], own: string[]): ShellScript[] {
@@ -971,12 +995,14 @@ function markUnreachable(commands: ShellCommand[]): void {
   for (const command of commands) {
     if (command.blocks.some(({ dead }) => dead)) command.live = false;
   }
+  const defined = functionPositions(commands);
   let exiting = new Set<string>();
   let known = -1;
   while (known !== exiting.size) {
     known = exiting.size;
     commands.forEach((command, index) => {
       if (!command.live || !endsBlock(command, exiting)) return;
+      if (exiting.has(command.words[0] ?? '') && callsTooEarly(command, index, defined)) return;
       const chain = command.blocks.map(({ id }) => id);
       for (const later of commands.slice(index + 1)) {
         if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
@@ -984,7 +1010,7 @@ function markUnreachable(commands: ShellCommand[]): void {
     });
     exiting = exitingFunctions(commands, exiting);
   }
-  const called = calledFunctions(commands);
+  const called = calledFunctions(commands, defined);
   for (const command of commands) {
     const name = enclosingFunction(command);
     if (name !== null && !called.has(name)) command.live = false;
@@ -1022,26 +1048,51 @@ function enclosingFunction({ blocks }: ShellCommand): string | null {
   return blocks.filter(({ kind }) => kind === 'function').at(-1)?.name ?? null;
 }
 
-function calledFunctions(commands: ShellCommand[]): Set<string> {
+/** Where each function's body starts: the shell knows a function only once it gets there. */
+function functionPositions(commands: ShellCommand[]): Map<string, number> {
+  const positions = new Map<string, number>();
+  commands.forEach((command, index) => {
+    for (const { kind, name } of command.blocks) {
+      if (kind === 'function' && name && !positions.has(name)) positions.set(name, index);
+    }
+  });
+  return positions;
+}
+
+/** Whether a command outside every function names one that the script defines only later. */
+function callsTooEarly(
+  command: ShellCommand,
+  index: number,
+  defined: ReadonlyMap<string, number>,
+): boolean {
+  if (enclosingFunction(command) !== null) return false;
+  return (defined.get(command.words[0] ?? '') ?? -1) > index;
+}
+
+function calledFunctions(
+  commands: ShellCommand[],
+  defined: ReadonlyMap<string, number>,
+): Set<string> {
   const called = new Set<string>();
   let size = -1;
   while (size !== called.size) {
     size = called.size;
-    for (const command of commands) {
+    for (const [index, command] of commands.entries()) {
       const inside = enclosingFunction(command);
       if (!command.live || (inside !== null && !called.has(inside))) continue;
+      if (callsTooEarly(command, index, defined)) continue;
       calledNames(command).forEach((name) => called.add(name));
     }
   }
   return called;
 }
 
-/** A command calls the function it is named after; `trap` calls the one in its first argument. */
+/** A command calls the function it is named after; `trap` may call any its first argument names. */
 function calledNames(command: ShellCommand): string[] {
   const [name = '', argument = ''] = command.words;
   const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
   return name === 'trap'
-    ? [name, argument.trim().split(/\s+/u)[0] ?? '', ...nested]
+    ? [name, ...argument.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested]
     : [name, ...nested];
 }
 
@@ -1061,9 +1112,10 @@ export function inlinedCommands(script: ShellScript): ShellCommand[] {
     lastId += 1;
     return lastId;
   };
-  const expand = (command: ShellCommand, calling: string[]): ShellCommand[] => {
+  const defined = functionPositions(script.commands);
+  const expand = (command: ShellCommand, calling: string[], from: number): ShellCommand[] => {
     const [name = ''] = command.words;
-    const body = bodies.get(name);
+    const body = (defined.get(name) ?? 0) < from ? bodies.get(name) : undefined;
     if (!body || calling.includes(name) || calling.length >= maxNestedScripts) return [command];
     const renamed = new Map<number, number>();
     const fresh = (id: number): number => {
@@ -1081,12 +1133,42 @@ export function inlinedCommands(script: ShellScript): ShellCommand[] {
       const condition = command.condition || part.condition;
       const continued =
         command.continued || part.continued || command.negated || continuesList(command.after);
-      return expand({ ...part, blocks, redirects, condition, continued }, [...calling, name]);
+      const inlined = { ...part, blocks, redirects, condition, continued };
+      return expand(inlined, [...calling, name], from);
     });
   };
-  return script.commands
-    .filter((command) => command.live && enclosingFunction(command) === null)
-    .flatMap((command) => expand(command, []));
+  return script.commands.flatMap((command, position) =>
+    command.live && enclosingFunction(command) === null ? expand(command, [], position) : [],
+  );
+}
+
+/** Whether a trap may give the script another status than the one it was about to end with. */
+function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: number): boolean {
+  if (!trap.live || trap.words[0] !== 'trap') return false;
+  const [handler = '', ...signals] = trap.words.slice(trap.words[1] === '--' ? 2 : 1);
+  const watched = new Set(signals.map((signal) => signal.toUpperCase().replace(/^SIG/u, '')));
+  const atExit = ['EXIT', '0', 'DEBUG', 'RETURN'].some((signal) => watched.has(signal));
+  if ((!atExit && !watched.has('ERR')) || handler === '-') return false;
+  const script = parseShell(handler, depth + 1);
+  if (!script) return true;
+  const functions = commands.filter((command) => enclosingFunction(command) !== null);
+  const steps = inlinedCommands({ commands: [...functions, ...script.commands] });
+  const saved = new Set(
+    steps
+      .slice(0, 1)
+      .flatMap(variableChanges)
+      .filter(({ value }) => value === '$?')
+      .map(({ name }) => name),
+  );
+  return steps.some(({ words: [name = '', status], blocks }, position) => {
+    if (name.startsWith('$') || (name === 'exec' && status !== undefined)) return true;
+    if (name !== 'exit' || blocks.some(({ kind }) => kind === 'subshell')) return false;
+    // Without a status, `exit` in a trap keeps the one from before the trap.
+    if (status === undefined || (status === '$?' && position === 0)) return false;
+    const [, braced, plain] = /^\$(?:\{(\w+)\}|(\w+))$/u.exec(status) ?? [];
+    if (saved.has(braced ?? plain ?? '')) return false;
+    return atExit || !/^\d*[1-9]\d*$/u.test(status);
+  });
 }
 
 /** The blocks around a function call: a call in a list or pipeline adds one of its own. */
