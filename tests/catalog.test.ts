@@ -7,16 +7,22 @@ import fg from 'fast-glob';
 import { evaluateControl } from '../src/evidence.js';
 import { loadAgentEvidence, loadAttestations, loadBenchmark } from '../src/load.js';
 import { createRepositoryContext } from '../src/repository.js';
-import { dimensionIds, EvidenceCheckSchema } from '../src/schema.js';
+import {
+  AgentEvidenceFileV05Schema,
+  AttestationFileV05Schema,
+  dimensionIds,
+  EvidenceCheckSchema,
+  TrendMethodSchema,
+} from '../src/schema.js';
 
 const benchmarkFixture = (version: string) =>
   resolve(import.meta.dirname, '..', 'benchmark', version);
 
 describe('benchmark catalog', () => {
-  it('has every maturity level and only scoped v0.4 evidence', async () => {
+  it('has every maturity level and only scoped v0.5 evidence', async () => {
     const { benchmark, controls } = await loadBenchmark();
-    expect(benchmark.version).toBe('0.4.0');
-    expect(controls).toHaveLength(45);
+    expect(benchmark.version).toBe('0.5.0');
+    expect(controls).toHaveLength(51);
     for (const dimension of dimensionIds) {
       const levels = controls
         .filter((control) => control.dimension === dimension)
@@ -400,6 +406,41 @@ describe('benchmark catalog', () => {
     expect(schema.properties?.attestations?.propertyNames?.pattern).toBe(
       '^ADRB-[A-Z]{3}-[0-9]{3}$',
     );
+  });
+
+  it('keeps the published v0.5 record schemas aligned with runtime validation', async () => {
+    type JsonObject = { properties: Record<string, unknown>; required: string[] };
+    type Published = JsonObject & { $defs: { trend_method: JsonObject } };
+    const read = async (name: string) =>
+      JSON.parse(await readFile(resolve(benchmarkFixture('v0.5'), name), 'utf8')) as Published;
+    const runtime = [
+      [await read('agent-evidence-schema.json'), AgentEvidenceFileV05Schema],
+      [await read('attestation-schema.json'), AttestationFileV05Schema],
+    ] as const;
+    for (const [published, schema] of runtime) {
+      expect(Object.keys(published.properties).sort()).toEqual(Object.keys(schema.shape).sort());
+      const method = published.$defs.trend_method;
+      expect(Object.keys(method.properties)).toEqual(Object.keys(TrendMethodSchema.shape));
+      expect(method.required).toEqual(
+        Object.entries(TrendMethodSchema.shape)
+          .filter(([, field]) => !field.isOptional())
+          .map(([name]) => name),
+      );
+    }
+    expect((await read('report-schema.json')).required).toContain('findings');
+  });
+
+  it('covers every dimension and level with the 51 v0.5 controls', async () => {
+    const { benchmark, controls } = await loadBenchmark(benchmarkFixture('v0.5'));
+    expect(benchmark.version).toBe('0.5.0');
+    expect(controls).toHaveLength(51);
+    expect(benchmark.findings).toHaveLength(4);
+    for (const dimension of dimensionIds) {
+      const levels = controls
+        .filter((control) => control.dimension === dimension)
+        .map(({ level }) => level);
+      expect(new Set(levels)).toEqual(new Set([1, 2, 3, 4]));
+    }
   });
 
   it('uses an unmistakable unbound commit placeholder in the static evidence template', async () => {

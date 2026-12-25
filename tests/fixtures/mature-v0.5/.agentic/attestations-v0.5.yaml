@@ -1,0 +1,140 @@
+benchmark_version: 0.5.0
+target:
+  repository: https://example.invalid/acme/repository.git
+attestations:
+  ADRB-TOL-003:
+    status: met
+    evidence: https://example.invalid/evidence/tool-authorization
+    owner: Platform owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-SEC-005:
+    status: met
+    evidence: https://example.invalid/evidence/security-controls
+    owner: Security owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-TST-005:
+    status: met
+    evidence: https://example.invalid/evidence/required-checks
+    owner: Quality owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-GOV-003:
+    status: met
+    evidence: https://example.invalid/evidence/branch-protection
+    owner: Repository owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-GOV-006:
+    status: met
+    evidence: https://example.invalid/evidence/agent-identity
+    owner: Repository owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-OBS-003:
+    status: met
+    evidence: https://example.invalid/evidence/run-capture
+    owner: Observability owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-RES-003:
+    status: met
+    evidence: https://example.invalid/evidence/recovery-exercise
+    owner: Operations owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-RES-005:
+    status: met
+    evidence: https://example.invalid/evidence/run-and-round-caps
+    owner: Operations owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  ADRB-SPC-005:
+    status: met
+    evidence: https://example.invalid/evidence/specification-gate
+    owner: Product operations owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+merge_rules:
+  - branch: main
+    required_checks: [check]
+    required_approvals: 1
+    drift_check:
+      enabled: true
+      last_success: 2026-12-14T06:04:00Z
+    evidence: https://example.invalid/evidence/live-merge-rules
+    owner: Repository owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+containment:
+  - environment: Local checkout
+    components:
+      filesystem_scope:
+        state: contained
+        enforcement: managed-configuration
+        enforced_by: managed agent configuration
+      network_egress:
+        state: contained
+        enforcement: managed-configuration
+        enforced_by: managed agent configuration
+      credential_placement:
+        state: contained
+        enforcement: managed-configuration
+        enforced_by: managed agent configuration
+    evidence: https://example.invalid/evidence/containment
+    owner: Security owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  - environment: Hosted sandbox
+    components:
+      filesystem_scope:
+        state: contained
+        enforcement: hosted-environment
+        enforced_by: hosted environment configuration
+      network_egress:
+        state: contained
+        enforcement: hosted-environment
+        enforced_by: hosted environment configuration
+      credential_placement:
+        state: contained
+        enforcement: hosted-environment
+        enforced_by: hosted environment configuration
+    evidence: https://example.invalid/evidence/containment
+    owner: Security owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+  - environment: CI runner
+    components:
+      filesystem_scope:
+        state: contained
+        enforcement: hosted-environment
+        enforced_by: hosted environment configuration
+      network_egress:
+        state: contained
+        enforcement: hosted-environment
+        enforced_by: hosted environment configuration
+      credential_placement:
+        state: contained
+        enforcement: hosted-environment
+        enforced_by: hosted environment configuration
+    evidence: https://example.invalid/evidence/containment
+    owner: Security owner
+    reviewed_at: 2026-12-01
+    expires_at: 2027-06-01
+authority:
+  agent_identity: acme-agent
+  actions:
+    create-branch: permitted
+    push-branch: permitted
+    open-pull-request: permitted
+    leave-draft: permitted
+    request-review: permitted
+    merge: denied
+    bypass-rules: denied
+    deploy: denied
+    read-secrets: denied
+  evidence: https://example.invalid/evidence/agent-authority
+  owner: Repository owner
+  reviewed_at: 2026-12-01
+  expires_at: 2027-06-01

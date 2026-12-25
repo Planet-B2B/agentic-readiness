@@ -1,0 +1,15 @@
+name: Branch rules drift
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/check-branch-rules.mjs
+        env:
+          GH_TOKEN: ${{ secrets.BRANCH_RULES_TOKEN }}

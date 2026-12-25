@@ -1,4 +1,11 @@
-import type { AssessmentReport, ControlResult, EvidenceScope } from './schema.js';
+import type {
+  AssessmentReport,
+  AuthorityActionRow,
+  AuthorityProfileResult,
+  ControlResult,
+  EvidenceScope,
+  FindingResult,
+} from './schema.js';
 
 const statusIcon: Record<ControlResult['status'], string> = {
   met: 'PASS',
@@ -30,11 +37,23 @@ function references(values: string[]): string {
   return values.map((value) => `\`${value.replaceAll('`', "'").replace(/\s+/g, ' ')}\``).join(', ');
 }
 
+function evidenceLabel(evidence: ControlResult['evidence'][number]): string {
+  if (!evidence.enforcement) {
+    return evidence.confirmed_by ? ` (${evidence.confirmed_by} record)` : '';
+  }
+  if (evidence.confirmed_by) {
+    return ` (${evidence.enforcement}, confirmed by ${evidence.confirmed_by} session evidence)`;
+  }
+  return evidence.status === 'unknown'
+    ? ` (${evidence.enforcement}, declared default)`
+    : ` (${evidence.enforcement})`;
+}
+
 function evidenceLines(control: ControlResult): string[] {
   const lines = control.evidence.flatMap((evidence) => {
     const evidenceReferences =
       evidence.references.length > 0 ? ` References: ${references(evidence.references)}.` : '';
-    return `- **${evidence.scope}/${evidence.type}:** ${evidence.status} — ${sentence(evidence.summary)}${evidenceReferences}`;
+    return `- **${evidence.scope}/${evidence.type}:** ${evidence.status}${evidenceLabel(evidence)} — ${sentence(evidence.summary)}${evidenceReferences}`;
   });
   if (control.agent_evidence) {
     lines.push(
@@ -116,8 +135,101 @@ function appendControlDetails(
   }
 }
 
+function authorityPlatformCell(row: AuthorityActionRow): string {
+  if (row.platform === 'unknown') return 'unknown';
+  const until = row.platform_expires_at ? `, until ${row.platform_expires_at}` : '';
+  return `${row.platform} (${row.platform_source ?? 'unknown source'}${until})`;
+}
+
+function authorityHarnessCell(row: AuthorityActionRow): string {
+  const confirmation = (disposition: string) =>
+    disposition === 'confirmed' ? 'session-confirmed' : 'declared default';
+  let cell: string;
+  if (row.harness_denies === 'unsupported' || row.harness_blocks === 'unsupported') {
+    cell = 'rules not parsed';
+  } else if (row.harness_denies !== 'none') {
+    cell = `denied (${confirmation(row.harness_denies)})`;
+  } else if (row.harness_blocks !== 'none') {
+    cell = `partly denied (${confirmation(row.harness_blocks)})`;
+  } else {
+    cell = row.harness_rules.length > 0 ? 'not denied' : '—';
+  }
+  return row.harness_rules.length > 0
+    ? `${cell}: ${row.harness_rules.map((rule) => safeText(rule)).join('; ')}`
+    : cell;
+}
+
+function authorityProfileCell(profile: AuthorityProfileResult, action: string): string {
+  let role: string;
+  if (profile.needs.includes(action)) role = 'needed';
+  else if (profile.excludes.includes(action)) role = 'excluded';
+  else return '—';
+  if (profile.failing.some((entry) => entry.action === action)) return `${role}: FAIL`;
+  if (profile.unresolved.some((entry) => entry.action === action)) return `${role}: UNKNOWN`;
+  return `${role}: PASS`;
+}
+
+function authorityLines(control: ControlResult): string[] {
+  const authority = control.authority;
+  if (!authority) return [];
+  const target = authority.profiles.find(({ id }) => id === authority.target_profile);
+  if (!target) return [];
+  const others = authority.profiles
+    .filter(({ id }) => id !== target.id)
+    .map(({ id, status }) => `${id} ${statusIcon[status]}`)
+    .join(', ');
+  const reasons = [...target.failing, ...target.unresolved].map(
+    ({ action, reason }) => `- **${action}:** ${sentence(reason)}`,
+  );
+  const identity = authority.agent_identity
+    ? `Agent identity: \`${authority.agent_identity.replaceAll('`', "'")}\`.`
+    : 'Agent identity: not recorded.';
+  return [
+    '',
+    `## Agent authority (${control.id})`,
+    '',
+    `${identity} Judged for \`${target.id}\`: **${statusIcon[target.status]}**. Other profiles: ${others}.`,
+    '',
+    `| Action | Platform | Harness rules | ${target.id} |`,
+    '| --- | --- | --- | --- |',
+    ...authority.actions.map(
+      (row) =>
+        `| ${row.action} — ${safeText(row.title)} | ${authorityPlatformCell(row)} | ${authorityHarnessCell(row)} | ${authorityProfileCell(target, row.action)} |`,
+    ),
+    '',
+    ...reasons,
+    ...(reasons.length > 0 ? [''] : []),
+    '> Each profile is judged against the actions it needs and excludes. Harness rules count only as session-level, harness-enforced settings, never as platform enforcement.',
+  ];
+}
+
+const findingLabels: Record<FindingResult['status'], string> = {
+  present: 'FOUND',
+  absent: 'NOT FOUND',
+  unknown: 'UNKNOWN',
+};
+
+/** Every finding is listed, so a clear result is as visible as a reported one. */
+function findingLines(findings: FindingResult[] | undefined): string[] {
+  if (!findings) return [];
+  return [
+    '',
+    '## Report-only findings',
+    '',
+    '> Findings never change a control, the score or a readiness floor.',
+    '',
+    ...findings.flatMap((finding) => [
+      `- **${findingLabels[finding.status]}: ${finding.title}** (\`${finding.id}\`). ${sentence(finding.summary)}`,
+      ...finding.details.map((detail) => `  - ${safeText(detail)}`),
+      ...(finding.status === 'present'
+        ? [`  - Risk: ${finding.risk}`, `  - Improve: ${finding.remediation}`]
+        : []),
+    ]),
+  ];
+}
+
 export function toMarkdown(report: AssessmentReport): string {
-  const showCheckSummary = report.benchmark.version === '0.4.0';
+  const showCheckSummary = ['0.4.0', '0.5.0'].includes(report.benchmark.version);
   const target = report.profiles.find(({ id }) => id === report.target.profile);
   const targetDependencies = target?.evidence_dependencies;
   const dependencyCount =
@@ -149,8 +261,11 @@ export function toMarkdown(report: AssessmentReport): string {
   );
   const outcomeControls = requiredControls.filter((control) => controlScope(control) === 'outcome');
   const repositoryOnlyBaseline = !report.controls.some(
-    ({ agent_evidence: agentEvidence, attestation }) =>
-      agentEvidence !== null || attestation !== null,
+    ({ agent_evidence: agentEvidence, attestation, authority, evidence }) =>
+      agentEvidence !== null ||
+      attestation !== null ||
+      evidence.some(({ confirmed_by: confirmedBy }) => confirmedBy !== undefined) ||
+      (authority?.actions.some(({ platform_source: source }) => source !== null) ?? false),
   );
   const resolvedEvidence =
     report.evidence_summary.resolved !== undefined && report.evidence_summary.total !== undefined
@@ -213,7 +328,13 @@ export function toMarkdown(report: AssessmentReport): string {
     }
   }
 
-  lines.push('', '## Established controls', '');
+  lines.push(
+    ...report.controls.flatMap(authorityLines),
+    ...findingLines(report.findings),
+    '',
+    '## Established controls',
+    '',
+  );
   if (established.length === 0) {
     lines.push('None.');
   } else {

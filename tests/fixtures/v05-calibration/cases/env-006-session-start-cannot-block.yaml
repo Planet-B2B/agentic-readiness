@@ -33,7 +33,7 @@ evidence:
     collected_at: 2026-12-12T09:00:00Z
     expires_at: 2027-01-12T09:00:00Z
     claims:
-      project_hooks_trusted: true
+      project_settings_trusted: true
       effective_hooks:
         - event: SessionStart
           command: bash scripts/agent-preflight.sh
@@ -45,6 +45,6 @@ note: >-
   The harness reports a failed session-start hook but starts the session anyway, so the preflight
   cannot stop work. The adapter declares which hook events can block and with which exit code.
 review: >-
-  Maintainer decision 2026-12-13, open to RFC 004 review: blocking is judged by its effect before the
+  Maintainer decision 2026-12-13, stated in RFC 004: blocking is judged by its effect before the
   first work-bearing action, not by the hook's name, and a warning surfaced into the agent's context
   does not count.

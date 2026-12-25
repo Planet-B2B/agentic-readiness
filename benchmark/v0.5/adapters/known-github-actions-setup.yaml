@@ -1,0 +1,61 @@
+id: known-github-actions-setup
+benchmark_version: 0.5.0
+extensions:
+  - control_id: ADRB-ENV-003
+    evidence_index: 0
+    ci_runtime_setups:
+      - action: actions/setup-node
+        version_inputs: [node-version]
+        version_file_inputs: [node-version-file]
+        version_outputs: [node-version]
+      - action: actions/setup-python
+        version_inputs: [python-version]
+        version_file_inputs: [python-version-file]
+        version_outputs: [python-version]
+      - action: actions/setup-go
+        version_inputs: [go-version]
+        version_file_inputs: [go-version-file]
+        version_outputs: [go-version]
+      - action: actions/setup-java
+        version_inputs: [java-version]
+        version_file_inputs: [java-version-file]
+        version_outputs: [version]
+      - action: actions/setup-dotnet
+        version_inputs: [dotnet-version]
+        version_file_inputs: [global-json-file]
+        version_outputs: [dotnet-version]
+  - control_id: ADRB-ENV-003
+    evidence_index: 0
+    ci_cache_guards:
+      - action: actions/cache
+        hit_output: cache-hit
+        path_input: path
+        key_input: key
+        lookup_only_input: lookup-only
+        installed_paths: [node_modules]
+        lockfiles: [package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, bun.lock]
+        runtime_files: [.nvmrc, .node-version, .tool-versions]
+      - action: actions/cache/restore
+        hit_output: cache-hit
+        path_input: path
+        key_input: key
+        lookup_only_input: lookup-only
+        installed_paths: [node_modules]
+        lockfiles: [package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock, bun.lock]
+        runtime_files: [.nvmrc, .node-version, .tool-versions]
+      - action: actions/cache
+        hit_output: cache-hit
+        path_input: path
+        key_input: key
+        lookup_only_input: lookup-only
+        installed_paths: [.venv]
+        lockfiles: [uv.lock, poetry.lock, Pipfile.lock]
+        runtime_files: [.python-version, .tool-versions]
+      - action: actions/cache/restore
+        hit_output: cache-hit
+        path_input: path
+        key_input: key
+        lookup_only_input: lookup-only
+        installed_paths: [.venv]
+        lockfiles: [uv.lock, poetry.lock, Pipfile.lock]
+        runtime_files: [.python-version, .tool-versions]

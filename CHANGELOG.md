@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.0 - 2026-12-25
+
+Benchmark v0.5.0 asks whether an agent can finish a pull request end to end. v0.4 and v0.5 scores
+are not directly comparable. The reasons are in RFC 004, and
+[`benchmark/v0.5/migration.md`](benchmark/v0.5/migration.md) lists what each profile has to add.
+
+**Repositories that pass a profile on v0.4 can fail it on v0.5** until they add the new Level 2
+guidance: `ADRB-CTX-002` for `planning`; also `ADRB-ENV-005` for `local-implementation`; also
+`ADRB-GOV-005` and `ADRB-RES-002` for `pr-creation`. No readiness floor number changed.
+
+- Add six controls: declared agent environments (`ADRB-ENV-005`), a mechanical preflight
+  (`ADRB-ENV-006`), authority that matches the profile (`ADRB-SEC-008`), owners for agent
+  configuration (`ADRB-GOV-005`), a distinct agent identity (`ADRB-GOV-006`), and caps on unattended
+  runs and review loops (`ADRB-RES-005`). The catalog has 51 controls.
+- Require `ADRB-CTX-002` to settle conflicts between repository files, installed instruction packs and
+  organisation-managed instructions, and `ADRB-RES-002` to bound review rounds.
+- Require `ADRB-GOV-003` to match declared merge rules with a recent successful drift check, and
+  `ADRB-SEC-007` to rest on a containment record for every agent environment.
+- Accept structured records in evidence bundles: `sessions`, `authority`, `merge_rules` and
+  `containment`. `init` and `init-evidence` show each format.
+- Refuse records whose names are shaped like a credential or whose timestamps cannot be right.
+- Report `unknown`, not a pass, when a tracked file the new checks need is too large or unreadable.
+- Require a documented method for every `met` claim on a Level 4 control.
+- Judge every readiness profile with its own `ADRB-SEC-008` result.
+- Report four findings that never change a score: required checks that skip draft pull requests,
+  guidance larger than a harness loads, entry files that name the canonical guidance only in prose, and
+  tool-server definitions with unpinned packages or inline secrets.
+- Accept verification split across jobs of one GitHub Actions workflow, installs guarded by a complete
+  cache key, validators named in a tracked control-binding file, and computed exit codes. Refs #13,
+  #14, #15 and #16.
+- Resolve `uses: $/` references to workflows and actions in the same repository.
+- Lower the repository-detected ceiling from 23 to 22, because `ADRB-ENV-006` needs session evidence.
+- Publish the 61-case calibration matrix and a pilot on four public repositories.
+- Assess benchmark v0.5.0 by default. Benchmarks v0.1 to v0.4 are unchanged; use 0.4.1 to reproduce
+  a v0.4 result.
+
 ## 0.4.1 - 2026-12-13
 
 Reporting-only patch: benchmark v0.4.0, its evidence rules and every score are unchanged.

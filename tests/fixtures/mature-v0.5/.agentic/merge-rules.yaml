@@ -1,0 +1,6 @@
+branch: main
+required_checks: [check]
+required_approvals: 1
+drift_check:
+  workflow: branch-rules-drift.yml
+  freshness_days: 7

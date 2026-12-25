@@ -1,60 +1,41 @@
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
-import { basename, resolve, sep } from 'node:path';
+import { resolve, sep } from 'node:path';
 import fg from 'fast-glob';
 import { parse } from 'yaml';
+import { z } from 'zod';
 
+import { evaluateAuthority, type AuthorityInput, type PermissionRuleFile } from './authority.js';
+import { evaluateContainment } from './containment.js';
+import { unreadNote, type FileReader, type TrackedFiles, type UnreadFile } from './findings.js';
+import { evaluateMergeRules } from './mergerules.js';
+import {
+  githubRunDefaults,
+  githubShellSemantics,
+  githubWorkingDirectoryIsRoot,
+  mergeGithubRunDefaults,
+  type GitHubRunDefaults,
+} from './githubrun.js';
+import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
+import { evaluateRunCaps, runCapScriptPaths } from './runcaps.js';
+import { ownershipCoverage, ownershipEntries } from './ownership.js';
 import { generatedEvidenceIgnores, type RepositoryContext } from './repository.js';
 import type {
   AgentEvidenceClaim,
   Attestation,
   AttestationFile,
+  ContainmentRecord,
   Control,
   ControlResult,
   EvidenceCheck,
   EvidenceResult,
   EvidenceScope,
+  HarnessSession,
+  MergeRulesRecord,
 } from './schema.js';
 
 const maxContentFileBytes = 512_000;
 const maxContentFiles = 250;
 const maxContentTotalBytes = 5_000_000;
-const namedOwnerRolePattern = /^(.{2,80})\s+(?:team|owners?|reviewers?|maintainers?)$/i;
-const ownerRoleAssignmentPattern = /^(?:owner|reviewer|maintainer|team)\s*[:=-]\s*(.{2,80})$/i;
-const repositoryWideOwnershipTargets = new Set([
-  'all files',
-  'default',
-  'entire repository',
-  'global',
-  'repo',
-  'repository',
-  'root',
-]);
-const namedOwnershipTargetPrefixes = new Set(['area', 'component', 'module', 'path', 'scope']);
-const placeholderOwnerValues = new Set([
-  'tbd',
-  'to be assigned',
-  'to be determined',
-  'not assigned',
-  'unassigned',
-  'n/a',
-  'na',
-  'not applicable',
-  'none',
-  'no owner',
-  'no owners',
-  'no designated owner',
-  'no designated owners',
-  'without owner',
-  'without owners',
-  'without a owner',
-  'without an owner',
-  'without a owners',
-  'without an owners',
-  'nobody',
-  'unknown',
-  'pending',
-  'vacant',
-]);
 const semanticPlaceholderQualifiers = [
   'n/a',
   'none',
@@ -135,10 +116,19 @@ const packageManagerDirectToolCommands = new Map([
   ['yarn', new Set(['install'])],
 ]);
 const matchCache = new WeakMap<RepositoryContext, Map<string, Promise<string[]>>>();
-const searchableFileCache = new WeakMap<
-  RepositoryContext,
-  Map<string, Promise<Array<{ path: string; text: string }>>>
->();
+interface SearchableFile {
+  path: string;
+  text: string;
+}
+
+interface SearchableFiles {
+  files: SearchableFile[];
+  unread: UnreadFile[];
+  /** Paths past the limit on the number of files. */
+  overCount: string[];
+}
+
+const searchableFileCache = new WeakMap<RepositoryContext, Map<string, Promise<SearchableFiles>>>();
 
 async function matches(context: RepositoryContext, patterns: string[]): Promise<string[]> {
   const cache = matchCache.get(context) ?? new Map<string, Promise<string[]>>();
@@ -226,6 +216,7 @@ async function evaluateOwnershipMap(
   context: RepositoryContext,
   check: Extract<EvidenceCheck, { type: 'ownership_map' }>,
 ): Promise<EvidenceResult> {
+  if (check.covers) return evaluateOwnershipCoverage(context, check, check.covers);
   const files = await readSearchableFiles(context, check.patterns);
   const inspected = files.map(({ path, text }) => ({
     path,
@@ -242,297 +233,66 @@ async function evaluateOwnershipMap(
   );
 }
 
-function ownershipEntries(path: string, text: string): number {
-  const name = basename(path).toLowerCase();
-  const lines = text.split(/\r?\n/).map((line) => line.trim());
-
-  if (name === 'codeowners') {
-    return lines
-      .filter((line) => !line.startsWith('#'))
-      .filter((line) => {
-        const fields = line.split(/\s+/);
-        const inlineComment = fields.findIndex(
-          (field, index) => index > 0 && field.startsWith('#'),
-        );
-        const ownerFields = fields.slice(1, inlineComment < 0 ? undefined : inlineComment);
-        return (
-          ownerFields.length > 0 &&
-          isCodeownersTarget(fields[0] ?? '') &&
-          ownerFields.every((field) => isOwnerHandle(field) || isExactEmailContact(field))
-        );
-      }).length;
+/** v0.5: every tracked path the check covers needs an owner under the map's matching rules. */
+async function evaluateOwnershipCoverage(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'ownership_map' }>,
+  covers: string[],
+): Promise<EvidenceResult> {
+  const covered = await coveredPaths(context, covers);
+  if (covered.length === 0) {
+    return result(
+      check.type,
+      check.scope,
+      'not_met',
+      'No tracked agent-configuration path was found for the ownership map to cover',
+      [],
+    );
   }
-
-  if (['owners', 'owners.md', 'maintainers', 'maintainers.md'].includes(name)) {
-    return conventionalOwnershipEntries(activeOwnershipLines(lines));
-  }
-
-  const contentLines = activeOwnershipLines(lines);
-  return markdownOwnershipRows(contentLines) + explicitOwnershipMappings(contentLines);
-}
-
-function conventionalOwnershipEntries(lines: string[]): number {
-  const listEntries = lines.filter(isConventionalOwnerListEntry).length;
-  return listEntries + markdownOwnershipRows(lines) + explicitOwnershipMappings(lines);
-}
-
-function activeOwnershipLines(lines: string[]): string[] {
-  const active: string[] = [];
-  let inactiveHeadingLevel: number | null = null;
-  for (const line of lines) {
-    const section = ownershipSectionState(line, inactiveHeadingLevel);
-    if (section.handled) {
-      inactiveHeadingLevel = section.inactiveHeadingLevel;
-      active.push('');
-      continue;
-    }
-    if (inactiveHeadingLevel === null) active.push(line);
-  }
-  return active;
-}
-
-interface OwnershipSectionState {
-  handled: boolean;
-  inactiveHeadingLevel: number | null;
-}
-
-function ownershipSectionState(
-  line: string,
-  inactiveHeadingLevel: number | null,
-): OwnershipSectionState {
-  const heading = markdownHeading(line);
-  if (heading) {
-    if (inactiveHeadingLevel !== null && heading.level > inactiveHeadingLevel) {
-      return { handled: true, inactiveHeadingLevel };
-    }
-    return {
-      handled: true,
-      inactiveHeadingLevel: inactiveOwnershipTitle(heading.title) ? heading.level : null,
-    };
-  }
-  const plainHeading = plainOwnershipHeading(line);
-  if (!plainHeading) return { handled: false, inactiveHeadingLevel };
-  if (inactiveHeadingLevel !== null && inactiveHeadingLevel <= 6) {
-    return { handled: true, inactiveHeadingLevel };
-  }
-  return {
-    handled: true,
-    inactiveHeadingLevel: inactiveOwnershipTitle(plainHeading) ? 7 : null,
-  };
-}
-
-function inactiveOwnershipTitle(value: string): boolean {
-  return /\b(?:former|inactive|past|retired)\b/i.test(value);
-}
-
-function plainOwnershipHeading(line: string): string | null {
-  if (!line.endsWith(':') || line.includes('@')) return null;
-  const title = line.slice(0, -1).trim();
-  return /^[a-z][a-z0-9 &/_-]{1,80}$/i.test(title) ? title : null;
-}
-
-function markdownHeading(line: string): { level: number; title: string } | null {
-  let level = 0;
-  while (level < 6 && line[level] === '#') level += 1;
-  if (level === 0 || !/\s/.test(line[level] ?? '')) return null;
-  const title = line.slice(level).trim();
-  return title.length > 0 ? { level, title } : null;
-}
-
-function markdownOwnershipRows(lines: string[]): number {
-  let entries = 0;
-  for (let index = 0; index < lines.length - 2; index += 1) {
-    const columns = ownershipTableColumns(lines[index] ?? '', lines[index + 1] ?? '');
-    if (!columns) continue;
-    entries += countOwnershipTableRows(lines, index + 2, columns);
-  }
-  return entries;
-}
-
-interface OwnershipTableColumns {
-  count: number;
-  owner: number;
-  scope: number;
-}
-
-function ownershipTableColumns(
-  headerLine: string,
-  separatorLine: string,
-): OwnershipTableColumns | null {
-  const header = markdownCells(headerLine);
-  const separator = markdownCells(separatorLine);
-  if (header.length < 2 || separator.length !== header.length) return null;
-  if (!separator.every((cell) => /^:?-{3,}:?$/.test(cell))) return null;
-  const scope = header.findIndex((cell) =>
-    /\b(path|component|module|area|scope|repository)\b/i.test(cell),
+  const { files, unread } = await trackedFiles(context, check.patterns);
+  const { sources, unowned, undecided } = ownershipCoverage(
+    files,
+    covered,
+    unread.map(({ path }) => path),
   );
-  const owner = header.findIndex((cell) => /\b(owner|reviewer|maintainer|team)\b/i.test(cell));
-  return scope < 0 || owner < 0 ? null : { count: header.length, owner, scope };
-}
-
-function countOwnershipTableRows(
-  lines: string[],
-  start: number,
-  columns: OwnershipTableColumns,
-): number {
-  let entries = 0;
-  for (let index = start; index < lines.length; index += 1) {
-    const row = markdownCells(lines[index] ?? '');
-    if (row.length !== columns.count) break;
-    const scope = row[columns.scope] ?? '';
-    const owner = row[columns.owner] ?? '';
-    if (isOwnershipTableTarget(scope) && isOwnerReference(owner)) entries += 1;
+  const decidedBy = sources.length > 0 ? ` under ${sources.join(', ')}` : '';
+  const owned = `${covered.length - unowned.length}/${covered.length} tracked agent-configuration path(s) have a named owner${decidedBy}`;
+  if (undecided.length > 0) {
+    const notes = unread.filter(({ path }) => undecided.includes(path)).map(unreadNote);
+    return result(
+      check.type,
+      check.scope,
+      'unknown',
+      `${owned}, but not every ownership map was read: ${notes.join('; ')}`,
+      undecided,
+    );
   }
-  return entries;
-}
-
-function isOwnershipTableTarget(value: string): boolean {
-  const target = value.trim();
-  if (isOwnershipTarget(target)) return true;
-  const firstSpace = target.indexOf(' ');
-  const prefix = firstSpace > 0 ? target.slice(0, firstSpace).toLowerCase() : '';
-  if (namedOwnershipTargetPrefixes.has(prefix)) return false;
-  if (/^(?:\.{0,2}\/|\/)/.test(target) || /[/*]/.test(target)) return false;
-  return (
-    !isPlaceholderOwner(target) &&
-    target.length >= 2 &&
-    target.length <= 100 &&
-    /^[a-z0-9][a-z0-9 _-]*$/i.test(target)
+  return result(
+    check.type,
+    check.scope,
+    unowned.length === 0 ? 'met' : 'not_met',
+    unowned.length === 0 ? owned : `${owned}; without an owner: ${limitedList(unowned, 10)}`,
+    unowned.length === 0 ? sources : unowned,
   );
 }
 
-function markdownCells(line: string): string[] {
-  if (!line.includes('|')) return [];
-  return line
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim());
-}
-
-function explicitOwnershipMappings(lines: string[]): number {
-  return lines.filter((line) => {
-    const mapping = parseOwnershipMapping(line);
-    if (!mapping) return false;
-    const { owner, target } = mapping;
-    return isOwnershipTarget(target) && isOwnerReference(owner);
-  }).length;
-}
-
-function isOwnershipTarget(value: string): boolean {
-  const target = value.trim();
-  if (repositoryWideOwnershipTargets.has(target.toLowerCase())) return true;
-  const firstSpace = target.indexOf(' ');
-  if (firstSpace > 0) {
-    const prefix = target.slice(0, firstSpace).toLowerCase();
-    if (namedOwnershipTargetPrefixes.has(prefix)) {
-      const namedScope = target.slice(firstSpace + 1);
-      return !isPlaceholderOwner(namedScope) && /[a-z0-9_-]/i.test(namedScope);
-    }
-  }
-  if (/^(?:\.{0,2}\/|\/)/.test(target) || /[/*]/.test(target)) {
-    return /[a-z0-9_-]/i.test(target.replace(/^\.{0,2}\//, ''));
-  }
-  return /^[a-z0-9_.-]+\.[a-z0-9]{1,10}$/i.test(target);
-}
-
-function isCodeownersTarget(value: string): boolean {
-  const target = value.trim();
-  if (['*', '**', '/*', '/**'].includes(target)) return true;
-  return (
-    target.length > 0 &&
-    target.length <= 200 &&
-    !target.startsWith('!') &&
-    !target.includes('@') &&
-    /^[^\s]+$/.test(target) &&
-    /[a-z0-9_]/i.test(target)
-  );
-}
-
-function parseOwnershipMapping(line: string): { owner: string; target: string } | null {
-  const normalized = line.replace(/^[-*]\s*/, '').trim();
-  const separators = ['=>', '->', ':'];
-  const separator = separators
-    .map((value) => ({ index: normalized.indexOf(value), value }))
-    .filter(({ index }) => index > 0)
-    .sort((left, right) => left.index - right.index)[0];
-  if (!separator) return null;
-  const target = normalized.slice(0, separator.index).trim();
-  const owner = normalized.slice(separator.index + separator.value.length).trim();
-  if (target.length === 0 || target.length > 100 || owner.length === 0 || owner.length > 120) {
-    return null;
-  }
-  return { owner, target };
-}
-
-function isOwnerReference(value: string): boolean {
-  const normalized = value
-    .replace(/^[-*]\s*/, '')
-    .replace(/[*_`]/g, '')
-    .trim();
-  if (isPlaceholderOwner(normalized) || hasNegativeOwnerAssignment(normalized)) return false;
-  if (isDirectOwnerContact(normalized)) return true;
-  const namedRole = namedOwnerRolePattern.exec(normalized);
-  if (namedRole) return isNamedOwnerIdentity(namedRole[1] ?? '');
-  const roleAssignment = ownerRoleAssignmentPattern.exec(normalized);
-  return roleAssignment ? isNamedOwnerIdentity(roleAssignment[1] ?? '') : false;
-}
-
-function isConventionalOwnerListEntry(value: string): boolean {
-  const normalized = value.replace(/^[-*]\s*/, '').trim();
-  return !hasNegativeOwnerAssignment(normalized) && isDirectOwnerContact(normalized);
-}
-
-function isDirectOwnerContact(value: string): boolean {
-  const namedEmail = /^([^<>]+?)\s*<([^<>\s]+)>$/.exec(value.trim());
-  if (namedEmail) {
-    return isNamedOwnerIdentity(namedEmail[1] ?? '') && isExactEmailContact(namedEmail[2] ?? '');
-  }
-  const contacts = value
-    .replace(/\band\b/gi, ' ')
-    .split(/[\s,&]+/)
-    .filter(Boolean);
-  return (
-    contacts.length > 0 &&
-    contacts.every((contact) => isOwnerHandle(contact) || isExactEmailContact(contact))
-  );
-}
-
-function isOwnerHandle(value: string): boolean {
-  return /^@[a-z0-9][a-z0-9_/-]*$/i.test(value);
-}
-
-function isExactEmailContact(value: string): boolean {
-  if (/\s/.test(value)) return false;
-  const at = value.indexOf('@');
-  if (at <= 0 || at !== value.lastIndexOf('@')) return false;
-  const domain = value.slice(at + 1);
-  const dot = domain.indexOf('.');
-  return dot > 0 && dot < domain.length - 1 && !domain.endsWith('.');
-}
-
-function isNamedOwnerIdentity(value: string): boolean {
-  const normalized = value.trim();
-  return (
-    !isPlaceholderOwner(normalized) &&
-    !hasNegativeOwnerAssignment(normalized) &&
-    /^[a-z0-9][a-z0-9 ._/-]{1,79}$/i.test(normalized)
-  );
-}
-
-function hasNegativeOwnerAssignment(value: string): boolean {
-  const inactiveRole = /\b(?:former|inactive|retired|unassigned|vacant|deprecated)\b/i.test(value);
-  const absentRole =
-    /\b(?:no|without)\s+(?:designated\s+)?(?:owner|maintainer|reviewer|team)s?\b/i.test(value);
-  return inactiveRole || absentRole;
-}
-
-function isPlaceholderOwner(value: string): boolean {
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
-  return (
-    placeholderOwnerValues.has(normalized) ||
-    (normalized.length > 0 && normalized.replaceAll('-', '').length === 0)
-  );
+/** Lists tracked links too: repointing an agent-configuration link changes what agents read. */
+async function coveredPaths(context: RepositoryContext, patterns: string[]): Promise<string[]> {
+  const entries = await fg(patterns, {
+    cwd: context.metadata.root,
+    dot: true,
+    onlyFiles: false,
+    objectMode: true,
+    unique: true,
+    followSymbolicLinks: false,
+    ignore: generatedEvidenceIgnores,
+  });
+  return entries
+    .filter(({ dirent }) => !dirent.isDirectory())
+    .map(({ path }) => path)
+    .filter((path) => context.includedPaths === null || context.includedPaths.has(path))
+    .filter((path) => !context.excludedPaths.has(path))
+    .sort();
 }
 
 async function readSearchableFiles(
@@ -540,10 +300,17 @@ async function readSearchableFiles(
   patterns: string[],
   maxFilesPerPattern?: number,
   preserveCase = false,
-): Promise<Array<{ path: string; text: string }>> {
-  const cache =
-    searchableFileCache.get(context) ??
-    new Map<string, Promise<Array<{ path: string; text: string }>>>();
+): Promise<SearchableFile[]> {
+  return (await searchableFiles(context, patterns, maxFilesPerPattern, preserveCase)).files;
+}
+
+async function searchableFiles(
+  context: RepositoryContext,
+  patterns: string[],
+  maxFilesPerPattern?: number,
+  preserveCase = false,
+): Promise<SearchableFiles> {
+  const cache = searchableFileCache.get(context) ?? new Map<string, Promise<SearchableFiles>>();
   searchableFileCache.set(context, cache);
   const key = JSON.stringify([patterns, maxFilesPerPattern ?? null, preserveCase]);
   const cached = cache.get(key);
@@ -553,55 +320,106 @@ async function readSearchableFiles(
   return read;
 }
 
+/** Files with their letter case, and the matching ones that a limit or a failure left unread. */
+async function trackedFiles(context: RepositoryContext, patterns: string[]): Promise<TrackedFiles> {
+  if (patterns.length === 0) return { files: [], unread: [] };
+  const { files, unread, overCount } = await searchableFiles(context, patterns, undefined, true);
+  const sizes = await Promise.all(
+    overCount.map(async (path): Promise<UnreadFile[]> => {
+      try {
+        const file = await readableFile(context.metadata.root, path);
+        return file ? [{ path, bytes: file.size }] : [];
+      } catch (error) {
+        return isMissing(error) ? [] : [{ path, bytes: null }];
+      }
+    }),
+  );
+  return { files, unread: [...unread, ...sizes.flat()] };
+}
+
+function trackedFilesAt(context: RepositoryContext, paths: string[]): Promise<TrackedFiles> {
+  return trackedFiles(
+    context,
+    paths.map((path) => fg.escapePath(path)),
+  );
+}
+
+/** File access for report-only findings, under the same limits as scored evidence. */
+export function repositoryFileReader(context: RepositoryContext): FileReader {
+  return {
+    matching: async (patterns) => trackedFiles(context, patterns),
+    exactly: async (paths) => trackedFilesAt(context, paths),
+  };
+}
+
 async function readSearchableFilesUncached(
   context: RepositoryContext,
   patterns: string[],
   maxFilesPerPattern?: number,
   preserveCase = false,
-): Promise<Array<{ path: string; text: string }>> {
+): Promise<SearchableFiles> {
   const root = context.metadata.root;
-  const paths = maxFilesPerPattern
+  const matched = maxFilesPerPattern
     ? await prioritizedMatches(context, patterns, maxFilesPerPattern)
-    : (await matches(context, patterns)).slice(0, maxContentFiles);
-  const files: Array<{ path: string; text: string }> = [];
+    : await matches(context, patterns);
+  const files: SearchableFile[] = [];
+  const unread: UnreadFile[] = [];
   const seenCanonicalPaths = new Set<string>();
   const readCandidate = (path: string, remainingBytes: number) =>
     readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
-  for (const path of paths) {
+  for (const path of matched.slice(0, maxContentFiles)) {
     // Sequential on purpose: the shared byte budget and duplicate-path set depend on earlier reads.
     const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes); // NOSONAR
     if (!candidate) continue;
+    if (candidate.text === null) {
+      unread.push({ path, bytes: candidate.size });
+      continue;
+    }
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
   }
-  return files;
+  return { files, unread, overCount: matched.slice(maxContentFiles) };
 }
 
+/** A regular, non-empty file inside the root; null for links and for anything else. */
+async function readableFile(
+  root: string,
+  path: string,
+): Promise<{ canonicalPath: string; size: number } | null> {
+  const requestedPath = resolve(root, path);
+  if ((await lstat(requestedPath)).isSymbolicLink()) return null;
+  const canonicalPath = await realpath(requestedPath);
+  if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep}`)) return null;
+  const metadata = await stat(canonicalPath);
+  if (!metadata.isFile() || metadata.size === 0) return null;
+  return { canonicalPath, size: metadata.size };
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+/** The text is null when the file was not read: past a size limit, or without a size on a failure. */
 async function readSearchableFile(
   root: string,
   path: string,
   preserveCase: boolean,
   seenCanonicalPaths: Set<string>,
   remainingBytes: number,
-): Promise<{ size: number; text: string } | null> {
+): Promise<{ size: number; text: string } | { size: number | null; text: null } | null> {
   try {
-    const requestedPath = resolve(root, path);
-    if ((await lstat(requestedPath)).isSymbolicLink()) return null;
-    const canonicalPath = await realpath(requestedPath);
-    if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep}`)) return null;
-    if (seenCanonicalPaths.has(canonicalPath)) return null;
-    const metadata = await stat(canonicalPath);
-    if (!metadata.isFile() || metadata.size === 0 || metadata.size > maxContentFileBytes)
-      return null;
-    if (metadata.size > remainingBytes) return null;
+    const file = await readableFile(root, path);
+    if (!file || seenCanonicalPaths.has(file.canonicalPath)) return null;
+    const { canonicalPath, size } = file;
+    if (size > Math.min(maxContentFileBytes, remainingBytes)) return { size, text: null };
     const rawText = await readFile(canonicalPath, 'utf8');
     if (isGeneratedAssessment(rawText)) return null;
     seenCanonicalPaths.add(canonicalPath);
-    return { size: metadata.size, text: preserveCase ? rawText : rawText.toLowerCase() };
-  } catch {
-    // Races, unreadable files, and binary content are unavailable evidence.
-    return null;
+    return { size, text: preserveCase ? rawText : rawText.toLowerCase() };
+  } catch (error) {
+    // A file that is gone by now is no evidence; one that cannot be read is unavailable evidence.
+    return isMissing(error) ? null : { size: null, text: null };
   }
 }
 
@@ -754,18 +572,24 @@ async function evaluateContentGroups(
   );
 }
 
+type ContentGroup = Extract<EvidenceCheck, { type: 'content_groups' }>['groups'][number];
+
+function lineMatchesGroup(line: string, group: ContentGroup): boolean {
+  return group.terms.some((term) =>
+    group.allow_negated ? containsStatedTerm(line, term) : containsPositiveTerm(line, term),
+  );
+}
+
 function strongestGroupMatch(
   text: string,
-  groups: Array<{ id: string; terms: string[] }>,
+  groups: ContentGroup[],
   minGroups: number,
   maxSpanLines?: number,
 ): { matchedGroups: string[]; qualifies: boolean } {
   if (!maxSpanLines) {
     const lines = text.split(/\r?\n/);
     const matchedGroups = groups
-      .filter(({ terms }) =>
-        terms.some((term) => lines.some((line) => containsPositiveTerm(line, term))),
-      )
+      .filter((group) => lines.some((line) => lineMatchesGroup(line, group)))
       .map(({ id }) => id);
     return { matchedGroups, qualifies: matchedGroups.length >= minGroups };
   }
@@ -775,8 +599,8 @@ function strongestGroupMatch(
   let strongestGroups: string[] = [];
 
   const update = (line: string, direction: 1 | -1) => {
-    groups.forEach(({ terms }, index) => {
-      if (terms.some((term) => containsPositiveTerm(line, term))) {
+    groups.forEach((group, index) => {
+      if (lineMatchesGroup(line, group)) {
         groupCounts[index] = (groupCounts[index] ?? 0) + direction;
       }
     });
@@ -796,8 +620,11 @@ function strongestGroupMatch(
 
 async function evaluateCiCommand(
   context: RepositoryContext,
-  check: Extract<EvidenceCheck, { type: 'ci_command' }>,
+  declaredCheck: Extract<EvidenceCheck, { type: 'ci_command' }>,
+  controlId: string,
 ): Promise<EvidenceResult> {
+  const declaredScripts = await declaredControlScripts(context, declaredCheck, controlId);
+  const check = effectiveCiCommandCheck(declaredCheck, declaredScripts.scripts);
   const bindings = await repositoryCommandBindings(context, check.tools);
   const patterns = check.providers.flatMap(({ files }) => files);
   const files = await readSearchableFiles(context, patterns, check.max_files_per_pattern, true);
@@ -807,27 +634,26 @@ async function evaluateCiCommand(
       paths: new Set(await matches(context, provider.files)),
     })),
   );
+  const githubOptions: GithubCiOptions = {
+    cacheGuards: check.cache_guards,
+    runtimeSetups: check.runtime_setups,
+  };
   const exclusions: CiExclusion[] = [];
   const countedInvocations: CiInvocation[] = [];
+  let ineligibleJobs = 0;
   const inspected = files.map(({ path, text }) => {
     const sink: CiExclusionSink = { path, exclusions };
     const invocations = providerPaths.flatMap(({ id, paths }) =>
-      paths.has(path) ? ciIntegrationInvocations(id, text, sink) : [],
+      paths.has(path) ? ciIntegrationInvocations(id, text, sink, githubOptions) : [],
     );
     countedInvocations.push(...invocations);
-    const matchesByExecution = new Map<string, Set<string>>();
-    for (const invocation of invocations) {
-      const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
-      for (const tool of check.tools) {
-        if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
-          matches.add(tool.id);
-        }
-      }
-      matchesByExecution.set(invocation.executionGroup, matches);
-    }
+    const executions = ciExecutionMatches(invocations, check, bindings);
+    const { matchesByExecution } = executions;
     const matchedToolIds = new Set(
       [...matchesByExecution.values()].flatMap((identities) => [...identities]),
     );
+    const { workflowMatches, ineligible } = ciWorkflowMatches(executions, check);
+    ineligibleJobs += ineligible;
     return {
       path,
       matchedTools: check.tools.filter(({ id }) => matchedToolIds.has(id)),
@@ -835,6 +661,7 @@ async function evaluateCiCommand(
         0,
         ...[...matchesByExecution.values()].map(({ size }) => size),
       ),
+      strongestWorkflowMatch: Math.max(0, ...[...workflowMatches.values()].map(({ size }) => size)),
     };
   });
   const matchedToolIds = new Set(
@@ -845,27 +672,264 @@ async function evaluateCiCommand(
     0,
     ...inspected.map(({ strongestExecutionMatch }) => strongestExecutionMatch),
   );
-  const passed =
-    check.tool_match_mode === 'same-execution'
-      ? strongestExecutionMatch >= check.min_tools
-      : matchedToolIds.size >= check.min_tools;
-  const matchSummary =
-    check.tool_match_mode === 'same-execution'
-      ? `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}`
-      : `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  const strongestWorkflowMatch = Math.max(
+    0,
+    ...inspected.map(({ strongestWorkflowMatch }) => strongestWorkflowMatch),
+  );
+  const passed = (() => {
+    if (check.tool_match_mode === 'same-execution')
+      return strongestExecutionMatch >= check.min_tools;
+    if (check.tool_match_mode === 'same-workflow') {
+      return Math.max(strongestExecutionMatch, strongestWorkflowMatch) >= check.min_tools;
+    }
+    return matchedToolIds.size >= check.min_tools;
+  })();
+  const matchSummary = (() => {
+    if (check.tool_match_mode === 'same-execution') {
+      return `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}`;
+    }
+    if (check.tool_match_mode === 'same-workflow') {
+      return `strongest execution-group command-class match ${strongestExecutionMatch}/${check.tools.length}; strongest same-workflow command-class match ${strongestWorkflowMatch}/${check.tools.length}`;
+    }
+    return `aggregate command-class match ${matchedToolIds.size}/${check.tools.length}`;
+  })();
   const explanation = passed
     ? ''
     : ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, {
         aggregate: matchedToolIds.size,
         strongestExecution: strongestExecutionMatch,
+        strongestWorkflow: strongestWorkflowMatch,
+        ineligibleJobs,
       });
+  const bindingSummary = declaredScripts.summary ? `; ${declaredScripts.summary}` : '';
   return result(
     check.type,
     check.scope,
     passed ? 'met' : 'not_met',
-    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${explanation}`,
-    contributing.map(({ path }) => path),
+    `${contributing.length} contributing CI configuration file(s) contain enabled integration-triggered recognized commands; ${matchSummary} across ${files.length} candidate file(s); threshold ${check.min_tools}${bindingSummary}${explanation}`,
+    [...contributing.map(({ path }) => path), ...declaredScripts.references],
   );
+}
+
+type CiCommandCheck = Extract<EvidenceCheck, { type: 'ci_command' }>;
+
+interface CiExecutionMatches {
+  matchesByExecution: Map<string, Set<string>>;
+  pinnedExecutions: Set<string>;
+}
+
+function ciExecutionMatches(
+  invocations: CiInvocation[],
+  check: CiCommandCheck,
+  bindings: RepositoryCommandBindings,
+): CiExecutionMatches {
+  const matchesByExecution = new Map<string, Set<string>>();
+  const pinnedExecutions = new Set<string>();
+  for (const invocation of invocations) {
+    const matches = matchesByExecution.get(invocation.executionGroup) ?? new Set<string>();
+    for (const tool of check.tools) {
+      if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
+        matches.add(tool.id);
+      }
+    }
+    matchesByExecution.set(invocation.executionGroup, matches);
+    if (invocationPinsRuntime(invocation, check.runtime_setups)) {
+      pinnedExecutions.add(invocation.executionGroup);
+    }
+  }
+  return { matchesByExecution, pinnedExecutions };
+}
+
+/**
+ * Combines the jobs of one workflow file and trigger event for the same-workflow mode. A job
+ * contributes only when it proves every job-required tool and, when required, a pinned runtime.
+ */
+function ciWorkflowMatches(
+  { matchesByExecution, pinnedExecutions }: CiExecutionMatches,
+  check: CiCommandCheck,
+): { workflowMatches: Map<string, Set<string>>; ineligible: number } {
+  const workflowMatches = new Map<string, Set<string>>();
+  let ineligible = 0;
+  if (check.tool_match_mode !== 'same-workflow') return { workflowMatches, ineligible };
+  for (const [executionGroup, identities] of matchesByExecution) {
+    if (identities.size === 0) continue;
+    const eligible =
+      (!check.job_requires_pinned_runtime || pinnedExecutions.has(executionGroup)) &&
+      check.job_required_tools.every((id) => identities.has(id));
+    if (!eligible) {
+      ineligible += 1;
+      continue;
+    }
+    const partition = ciEventPartition(executionGroup);
+    const combined = workflowMatches.get(partition) ?? new Set<string>();
+    identities.forEach((id) => combined.add(id));
+    workflowMatches.set(partition, combined);
+  }
+  return { workflowMatches, ineligible };
+}
+
+interface GithubCiOptions {
+  cacheGuards: CiCommandCheck['cache_guards'];
+  runtimeSetups: CiCommandCheck['runtime_setups'];
+}
+
+const emptyGithubCiOptions: GithubCiOptions = { cacheGuards: [], runtimeSetups: [] };
+
+function ciEventPartition(executionGroup: string): string {
+  const marker = executionGroup.lastIndexOf(':event-');
+  return marker === -1 ? executionGroup : executionGroup.slice(marker + 1);
+}
+
+function actionIdentity(value: string): string | null {
+  const action = /^([^@\s]+)@([^@\s]+)$/.exec(value.trim());
+  return action ? (action[1]?.toLowerCase() ?? null) : null;
+}
+
+function invocationPinsRuntime(
+  invocation: CiInvocation,
+  setups: CiCommandCheck['runtime_setups'],
+): boolean {
+  if (invocation.kind !== 'action' || !invocation.inputs) return false;
+  const identity = actionIdentity(invocation.value);
+  const setup = setups.find(({ action }) => action.toLowerCase() === identity);
+  if (!setup) return false;
+  const inputs = invocation.inputs;
+  return (
+    setup.version_file_inputs.some((input) => isStaticPathInput(inputs[input])) ||
+    setup.version_inputs.some((input) => isPinnedVersionInput(inputs[input]))
+  );
+}
+
+function isStaticPathInput(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('${{');
+}
+
+function isPinnedVersionInput(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'string') return false;
+  const version = value.trim();
+  return /^v?\d/.test(version) && !version.includes('${{') && !/[*^~<>|]/.test(version);
+}
+
+interface DeclaredControlScripts {
+  references: string[];
+  scripts: string[];
+  summary: string;
+}
+
+const ControlBindingFileSchema = z
+  .object({
+    bindings: z
+      .array(
+        z
+          .object({
+            control: z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/),
+            script: z.string().min(1),
+          })
+          .strict(),
+      )
+      .default([]),
+  })
+  .strict();
+
+async function declaredControlScripts(
+  context: RepositoryContext,
+  check: CiCommandCheck,
+  controlId: string,
+): Promise<DeclaredControlScripts> {
+  const none: DeclaredControlScripts = { references: [], scripts: [], summary: '' };
+  if (check.binding_declarations.length === 0) return none;
+  const files = await readSearchableFiles(context, check.binding_declarations, undefined, true);
+  const references: string[] = [];
+  const scripts: string[] = [];
+  const rejected: string[] = [];
+  for (const { path, text } of files) {
+    const found = fileControlBindings(path, text, controlId);
+    rejected.push(...found.rejected);
+    if (found.scripts.length > 0 && !references.includes(path)) references.push(path);
+    for (const script of found.scripts) {
+      if (!scripts.includes(script)) scripts.push(script);
+    }
+  }
+  const notes = [
+    ...(scripts.length > 0
+      ? [`declared binding(s) for ${controlId}: ${limitedList(scripts, ciMissingScriptLimit)}`]
+      : []),
+    ...rejected,
+  ];
+  return { references, scripts, summary: notes.join('; ') };
+}
+
+function fileControlBindings(
+  path: string,
+  text: string,
+  controlId: string,
+): { scripts: string[]; rejected: string[] } {
+  let parsed: z.infer<typeof ControlBindingFileSchema>;
+  try {
+    parsed = ControlBindingFileSchema.parse(parse(text, { maxAliasCount: 50 }) ?? {});
+  } catch {
+    return { scripts: [], rejected: [`${path} is not a valid control-binding file`] };
+  }
+  const scripts: string[] = [];
+  const rejected: string[] = [];
+  for (const binding of parsed.bindings) {
+    if (binding.control !== controlId) continue;
+    const script = binding.script.trim().replace(/^\.\//, '');
+    if (isRepositoryRelativeScript(script)) {
+      scripts.push(script);
+    } else {
+      rejected.push(`${path} binds ${controlId} to an unsupported script path ${binding.script}`);
+    }
+  }
+  return { scripts, rejected };
+}
+
+function isRepositoryRelativeScript(path: string): boolean {
+  if (path.length === 0 || path.includes('${{') || /\s/.test(path)) return false;
+  if (path.startsWith('/') || path.startsWith('~') || /^[a-z]:[\\/]/i.test(path)) return false;
+  return !path.split(/[\\/]+/).some((segment) => segment === '..' || segment === '');
+}
+
+function scriptLanguage(path: string): string | null {
+  if (/\.[cm]?[jt]sx?$/i.test(path)) return 'javascript';
+  if (/\.py$/i.test(path)) return 'python';
+  if (/\.(?:ba)?sh$/i.test(path)) return 'shell';
+  return null;
+}
+
+function effectiveCiCommandCheck(check: CiCommandCheck, declaredScripts: string[]): CiCommandCheck {
+  if (declaredScripts.length === 0 && !check.resolve_computed_exit_codes) return check;
+  return {
+    ...check,
+    tools: check.tools.map((tool) => ({
+      ...tool,
+      commands: tool.commands.map((signature) => {
+        const scriptGroupIndex = signature.argument_groups.findIndex((group) =>
+          group.some(isRepositoryCommandPath),
+        );
+        const languages = new Set(
+          (signature.argument_groups[scriptGroupIndex] ?? [])
+            .filter(isRepositoryCommandPath)
+            .map(scriptLanguage),
+        );
+        const additions = declaredScripts
+          .filter((script) => languages.has(scriptLanguage(script)))
+          .map((script) => `./${script}`);
+        return {
+          ...signature,
+          resolve_computed_exit_codes:
+            signature.resolve_computed_exit_codes || check.resolve_computed_exit_codes,
+          argument_groups:
+            additions.length === 0
+              ? signature.argument_groups
+              : signature.argument_groups.map((group, index) =>
+                  index === scriptGroupIndex ? [...new Set([...group, ...additions])] : group,
+                ),
+        };
+      }),
+    })),
+  };
 }
 
 type CiExclusionReason =
@@ -876,6 +940,7 @@ type CiExclusionReason =
   | 'job-shape'
   | 'step-disabled'
   | 'step-condition'
+  | 'cache-guard'
   | 'checkout'
   | 'working-directory'
   | 'shell'
@@ -902,6 +967,8 @@ const ciExclusionDescriptions: Record<CiExclusionReason, string> = {
   'step-disabled': 'step is disabled or allowed to fail',
   'step-condition':
     'step condition is not statically known to run on pull requests, for example a cache-hit guard',
+  'cache-guard':
+    'step is skipped on a cache hit, and that cache does not restore the installed dependency tree keyed on both the lockfile and the runtime',
   checkout: 'step runs without a preceding checkout of the change under review',
   'working-directory': 'step runs outside the repository root',
   shell:
@@ -918,7 +985,7 @@ function ciNotCountedExplanation(
   bindings: RepositoryCommandBindings,
   exclusions: CiExclusion[],
   countedInvocations: CiInvocation[],
-  matches: { aggregate: number; strongestExecution: number },
+  matches: CiMatchCounts,
 ): string {
   const notes: string[] = [];
   const relevant = new Map<CiExclusionReason, string[]>();
@@ -938,15 +1005,8 @@ function ciNotCountedExplanation(
       `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${limitedList(locations, ciExclusionLocationLimit)})`,
     );
   }
-  if (
-    check.tool_match_mode === 'same-execution' &&
-    matches.aggregate >= check.min_tools &&
-    matches.strongestExecution < check.min_tools
-  ) {
-    notes.push(
-      `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`,
-    );
-  }
+  const splitNote = ciSplitMatchNote(check, matches);
+  if (splitNote) notes.push(splitNote);
   const rootInvocations = exclusions
     .filter(({ reason }) => reason !== 'working-directory')
     .flatMap(({ invocations }) => invocations);
@@ -961,6 +1021,34 @@ function ciNotCountedExplanation(
     );
   }
   return notes.length > 0 ? `. Not counted: ${notes.join('; ')}` : '';
+}
+
+interface CiMatchCounts {
+  aggregate: number;
+  strongestExecution: number;
+  strongestWorkflow?: number;
+  ineligibleJobs?: number;
+}
+
+function ciSplitMatchNote(check: CiCommandCheck, matches: CiMatchCounts): string | null {
+  if (matches.aggregate < check.min_tools) return null;
+  if (check.tool_match_mode === 'same-execution') {
+    if (matches.strongestExecution >= check.min_tools) return null;
+    return `recognized command classes are split across separate jobs or trigger events (aggregate ${matches.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`;
+  }
+  if (check.tool_match_mode !== 'same-workflow') return null;
+  if (Math.max(matches.strongestExecution, matches.strongestWorkflow ?? 0) >= check.min_tools) {
+    return null;
+  }
+  const requirements = [
+    ...check.job_required_tools,
+    ...(check.job_requires_pinned_runtime ? ['a pinned runtime'] : []),
+  ];
+  const ineligible =
+    (matches.ineligibleJobs ?? 0) > 0
+      ? `; ${matches.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(', ')}`
+      : '';
+  return `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches.aggregate}/${check.tools.length})${ineligible}`;
 }
 
 function limitedList(items: string[], limit: number): string {
@@ -1075,6 +1163,7 @@ interface CiInvocation {
   executionGroup: string;
   kind: 'action' | 'command';
   failFast?: boolean;
+  inputs?: Record<string, unknown>;
   value: string;
 }
 
@@ -1144,11 +1233,14 @@ function ciIntegrationInvocations(
   provider: CiProviderId,
   text: string,
   sink?: CiExclusionSink,
+  githubOptions: GithubCiOptions = emptyGithubCiOptions,
 ): CiInvocation[] {
   try {
     const document = asRecord(parse(text, { maxAliasCount: 50 }));
     if (!document) return [];
-    if (provider === 'github-actions') return githubIntegrationInvocations(document, sink);
+    if (provider === 'github-actions') {
+      return githubIntegrationInvocations(document, sink, githubOptions);
+    }
     if (provider === 'gitlab-ci') return gitlabIntegrationInvocations(document);
     return azureIntegrationInvocations(document);
   } catch {
@@ -1159,6 +1251,7 @@ function ciIntegrationInvocations(
 function githubIntegrationInvocations(
   document: Record<string, unknown>,
   sink?: CiExclusionSink,
+  options: GithubCiOptions = emptyGithubCiOptions,
 ): CiInvocation[] {
   const jobs = asRecord(document.jobs);
   const potentialWorkflowInvocations = () =>
@@ -1177,7 +1270,7 @@ function githubIntegrationInvocations(
     return [];
   }
   return Object.entries(jobs).flatMap(([name, job]) =>
-    githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name),
+    githubJobInvocations(job, events, workflowDefaults, `github:${name}`, sink, name, options),
   );
 }
 
@@ -1188,6 +1281,7 @@ function githubJobInvocations(
   executionGroup: string,
   sink?: CiExclusionSink,
   jobName = executionGroup,
+  options: GithubCiOptions = emptyGithubCiOptions,
 ): CiInvocation[] {
   const job = asRecord(value);
   if (!job) return [];
@@ -1211,10 +1305,24 @@ function githubJobInvocations(
   if (!jobDefaults.valid) return excludeJob('run-defaults');
   const runDefaults = mergeGithubRunDefaults(workflowDefaults, jobDefaults);
   const checkoutEvents = new Set<string>();
+  const priorSteps = new Map<string, GithubPriorStep>();
   return steps.flatMap((stepValue, stepIndex) => {
     const step = asRecord(stepValue);
     if (!step) return [];
-    const condition = githubConditionEvents(step.if, events);
+    const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
+    const condition =
+      cacheGuard === 'qualified'
+        ? { certain: true, events: new Set(events) }
+        : githubConditionEvents(step.if, events);
+    if (typeof step.id === 'string' && step.id.trim().length > 0) {
+      priorSteps.set(step.id.trim(), {
+        step,
+        unconditional:
+          !isDisabledCiNode(step) &&
+          condition.certain &&
+          [...events].every((event) => condition.events.has(event)),
+      });
+    }
     const checkout = githubCheckoutDisposition(step);
     if (checkout) {
       if (checkout === 'preserve') return [];
@@ -1237,6 +1345,7 @@ function githubJobInvocations(
       return [];
     };
     if (isDisabledCiNode(step)) return excludeStep('step-disabled');
+    if (cacheGuard === 'unqualified') return excludeStep('cache-guard');
     if (!condition.certain) return excludeStep('step-condition');
     const stepEvents = condition.events;
     if (stepEvents.size === 0) return excludeStep('step-condition');
@@ -1304,36 +1413,6 @@ function githubCheckoutPathIsSeparate(value: unknown): boolean {
   return !normalized.split(/[\\/]+/).includes('..');
 }
 
-interface GitHubRunDefaults {
-  shell: unknown;
-  valid: boolean;
-  workingDirectory: unknown;
-}
-
-function githubRunDefaults(value: unknown): GitHubRunDefaults {
-  if (value === undefined) return { shell: undefined, valid: true, workingDirectory: undefined };
-  const defaults = asRecord(value);
-  if (!defaults) return { shell: undefined, valid: false, workingDirectory: undefined };
-  if (defaults.run === undefined) {
-    return { shell: undefined, valid: true, workingDirectory: undefined };
-  }
-  const run = asRecord(defaults.run);
-  return run
-    ? { shell: run.shell, valid: true, workingDirectory: run['working-directory'] }
-    : { shell: undefined, valid: false, workingDirectory: undefined };
-}
-
-function mergeGithubRunDefaults(
-  workflow: GitHubRunDefaults,
-  job: GitHubRunDefaults,
-): GitHubRunDefaults {
-  return {
-    valid: workflow.valid && job.valid,
-    shell: job.shell ?? workflow.shell,
-    workingDirectory: job.workingDirectory ?? workflow.workingDirectory,
-  };
-}
-
 function githubStepInvocations(
   value: unknown,
   defaultWorkingDirectory: unknown,
@@ -1346,7 +1425,9 @@ function githubStepInvocations(
   const step = asRecord(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== undefined && step.run !== undefined) return [];
-  const action = invocationFromField(step, 'uses', 'action', executionGroup);
+  const baseAction = invocationFromField(step, 'uses', 'action', executionGroup);
+  const actionInputs = asRecord(step.with);
+  const action = baseAction && actionInputs ? { ...baseAction, inputs: actionInputs } : baseAction;
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
   const atRoot = githubWorkingDirectoryIsRoot(step['working-directory'] ?? defaultWorkingDirectory);
   const command =
@@ -1366,45 +1447,6 @@ function githubStepInvocations(
       ...invocation,
       executionGroup: `${executionGroup}:event-${event}`,
     })),
-  );
-}
-
-function githubShellSemantics(
-  value: unknown,
-  runner: unknown,
-): { failFast: boolean; supported: boolean } {
-  if (value === undefined) {
-    return githubRunnerUsesFailFastDefaultShell(runner)
-      ? { failFast: true, supported: true }
-      : { failFast: false, supported: false };
-  }
-  if (typeof value !== 'string') return { failFast: false, supported: false };
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (['bash', 'sh'].includes(normalized)) return { failFast: true, supported: true };
-  if (['bash {0}', 'sh {0}'].includes(normalized)) {
-    return { failFast: false, supported: true };
-  }
-  return { failFast: false, supported: false };
-}
-
-function githubRunnerUsesFailFastDefaultShell(value: unknown): boolean {
-  const labels = (Array.isArray(value) ? value : [value]).filter(
-    (label): label is string => typeof label === 'string',
-  );
-  if (labels.length === 0 || labels.some((label) => label.includes('${{'))) return false;
-  const normalized = labels.map((label) => label.trim().toLowerCase());
-  if (normalized.some((label) => label.includes('windows'))) return false;
-  return normalized.some((label) =>
-    ['ubuntu', 'linux', 'macos'].some((operatingSystem) => label.includes(operatingSystem)),
-  );
-}
-
-function githubWorkingDirectoryIsRoot(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (typeof value !== 'string') return false;
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, '');
-  return ['.', './', '${{github.workspace}}', '$github_workspace', '${github_workspace}'].includes(
-    normalized,
   );
 }
 
@@ -1677,6 +1719,128 @@ function githubTriggerAllowsIntegration(value: unknown, name: string): boolean {
 interface GitHubConditionEvents {
   certain: boolean;
   events: Set<string>;
+}
+
+interface GithubPriorStep {
+  step: Record<string, unknown>;
+  unconditional: boolean;
+}
+
+/**
+ * Recognises `steps.<id>.<hit output> != 'true'` on a step. Returns `qualified` only when `<id>` is
+ * an earlier, unconditional cache step from a configured guard that restores the installed
+ * dependency tree under a key bound to both a lockfile hash and the runtime; `unqualified` for any
+ * other cache-miss guard; and null when the condition is not a cache-miss guard at all.
+ */
+function githubCacheMissGuard(
+  value: unknown,
+  priorSteps: Map<string, GithubPriorStep>,
+  options: GithubCiOptions,
+  events: Set<string>,
+): 'qualified' | 'unqualified' | null {
+  if (options.cacheGuards.length === 0 || typeof value !== 'string' || events.size === 0) {
+    return null;
+  }
+  const expression =
+    /^\s*(?:\$\{\{\s*)?steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)\s*!=\s*(['"])true\3\s*(?:\}\}\s*)?$/i.exec(
+      value,
+    );
+  if (!expression) return null;
+  const [, stepId = '', output = ''] = expression;
+  const prior = priorSteps.get(stepId);
+  if (!prior?.unconditional || typeof prior.step.uses !== 'string') return 'unqualified';
+  const identity = actionIdentity(prior.step.uses);
+  const inputs = asRecord(prior.step.with);
+  if (!inputs) return 'unqualified';
+  const qualifies = options.cacheGuards
+    .filter(
+      ({ action, hit_output: hitOutput }) =>
+        action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase(),
+    )
+    .some((guard) => githubCacheStepQualifies(guard, inputs, priorSteps, options));
+  return qualifies ? 'qualified' : 'unqualified';
+}
+
+function githubCacheStepQualifies(
+  guard: GithubCiOptions['cacheGuards'][number],
+  inputs: Record<string, unknown>,
+  priorSteps: Map<string, GithubPriorStep>,
+  options: GithubCiOptions,
+): boolean {
+  if (guard.lookup_only_input && githubInputIsEnabled(inputs[guard.lookup_only_input])) {
+    return false;
+  }
+  const paths = inputs[guard.path_input];
+  const key = inputs[guard.key_input];
+  if (typeof paths !== 'string' || typeof key !== 'string') return false;
+  const restoresInstalledTree = paths
+    .split(/\r?\n/)
+    .map((entry) => trimTrailingSlashes(entry.trim().replace(/^\.\//, '')))
+    .some((entry) =>
+      guard.installed_paths.some((installed) => entry === installed || entry === `**/${installed}`),
+    );
+  const hashedFiles = githubHashedFiles(key);
+  const keyedOnLockfile = hashedFiles.some((file) => guard.lockfiles.includes(file));
+  const keyedOnRuntime =
+    hashedFiles.some((file) => guard.runtime_files.includes(file)) ||
+    githubStepOutputReferences(key).some(({ stepId: setupId, output: setupOutput }) => {
+      const setupStep = priorSteps.get(setupId);
+      if (!setupStep?.unconditional || typeof setupStep.step.uses !== 'string') return false;
+      const setupIdentity = actionIdentity(setupStep.step.uses);
+      return options.runtimeSetups.some(
+        ({ action, version_outputs: outputs }) =>
+          action.toLowerCase() === setupIdentity &&
+          outputs.some((candidate) => candidate.toLowerCase() === setupOutput),
+      );
+    });
+  return restoresInstalledTree && keyedOnLockfile && keyedOnRuntime;
+}
+
+function githubInputIsEnabled(value: unknown): boolean {
+  if (value === true) return true;
+  return typeof value === 'string' && value.trim().toLowerCase() !== 'false';
+}
+
+const githubLiteral = `'(?:[^']|'')*'`;
+
+/**
+ * The `${{ ... }}` expressions in a value that always contribute what they name. Text outside them
+ * is constant, and one with an operator may choose another value.
+ */
+function githubExpressions(value: string): string[] {
+  const expression = new RegExp(String.raw`\$\{\{((?:${githubLiteral}|[^'}])*)\}\}`, 'g');
+  return [...value.matchAll(expression)]
+    .map((match) => match[1] ?? '')
+    .filter((body) => !/[&|!=<>]/.test(body.replace(new RegExp(githubLiteral, 'g'), '')));
+}
+
+/** What a pattern finds in a value's expressions, outside their quoted literals. */
+function githubExpressionMatches(value: string, pattern: string): RegExpExecArray[] {
+  return githubExpressions(value).flatMap((body) =>
+    [...body.matchAll(new RegExp(`${githubLiteral}|${pattern}`, 'gi'))].filter(
+      ([text]) => !text.startsWith("'"),
+    ),
+  );
+}
+
+function githubHashedFiles(key: string): string[] {
+  const calls = githubExpressionMatches(
+    key,
+    String.raw`\bhashfiles\s*\(((?:${githubLiteral}|[^')])*)\)`,
+  );
+  return calls.flatMap(([, files = '']) =>
+    (files.match(new RegExp(githubLiteral, 'g')) ?? [])
+      .map((literal) => literal.slice(1, -1))
+      .map((file) => file.replace(/^(?:\*\*\/)+/, '').replace(/^\.\//, ''))
+      .filter((file) => file.length > 0 && !/[*?[\]{}]/.test(file)),
+  );
+}
+
+function githubStepOutputReferences(key: string): Array<{ output: string; stepId: string }> {
+  return githubExpressionMatches(
+    key,
+    String.raw`\bsteps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_-]+)`,
+  ).map(([, stepId = '', output = '']) => ({ stepId, output: output.toLowerCase() }));
 }
 
 function githubConditionEvents(value: unknown, parentEvents: Set<string>): GitHubConditionEvents {
@@ -2147,14 +2311,21 @@ function commandSourceMatches(
     .flat()
     .filter(isRepositoryCommandPath)
     .map(normalizeCommandPath)
-    .filter((path) => arguments_.some((argument) => normalizeCommandPath(argument) === path));
+    .filter((path) =>
+      arguments_.some(
+        (argument) => normalizeCommandPath(argument).toLowerCase() === path.toLowerCase(),
+      ),
+    );
   return sourcePaths.some((path) => {
     const source = bindings.commandSources.get(path);
     if (source === undefined) return false;
     const uncommented = stripSourceComments(source, path);
     if (hasUnresolvedJavascriptCallable(uncommented, path)) return false;
     if (hasObviouslyUnreachableBranch(uncommented, path)) return false;
-    const executableSource = executableValidationSource(uncommented, path);
+    const reachableSource = executableValidationSource(uncommented, path);
+    const executableSource = signature.resolve_computed_exit_codes
+      ? resolveComputedExitCodes(reachableSource, path)
+      : reachableSource;
     return (
       sourceGroupsAreCoLocated(
         executableSource,
@@ -2174,6 +2345,80 @@ interface SourceFunctionBlock {
   end: number;
   name: string;
   start: number;
+}
+
+/**
+ * Rewrites `process.exit(run())`, `process.exitCode = run()`, `sys.exit(main())` and
+ * `raise SystemExit(main())` to a literal non-zero exit when the named function, read without its
+ * nested functions, has a `return` of a non-zero integer literal. Line count is preserved so the
+ * co-location windows of the source checks are unchanged.
+ */
+function resolveComputedExitCodes(source: string, path: string): string {
+  const lines = source.split(/\r?\n/);
+  const blocks = sourceFunctionBlocks(lines, path);
+  const python = /\.py$/i.test(path);
+  const javascript = /\.[cm]?[jt]sx?$/i.test(path);
+  if (!python && !javascript) return source;
+  const returnsNonZero = (name: string): boolean =>
+    blocks
+      .filter((block) => block.name === name)
+      .some((block) =>
+        lines.slice(block.start, block.end + 1).some((line, offset) => {
+          const index = block.start + offset;
+          const nested = blocks.some(
+            (other) =>
+              other !== block &&
+              other.start > block.start &&
+              other.end <= block.end &&
+              index >= other.start &&
+              index <= other.end,
+          );
+          return !nested && returnsNonZeroLiteral(line);
+        }),
+      );
+  const calls = javascript
+    ? [
+        {
+          pattern: /\bprocess\.exit\s*\(\s*(?:await\s+)?([a-z_$][\w$]*)\s*\(\s*\)\s*\)/gi,
+          replacement: 'process.exit(1)',
+        },
+        {
+          pattern: /\bprocess\.exitcode\s*=\s*(?:await\s+)?([a-z_$][\w$]*)\s*\(\s*\)/gi,
+          replacement: 'process.exitCode = 1',
+        },
+      ]
+    : [
+        {
+          pattern: /\bsys\.exit\s*\(\s*([a-z_]\w*)\s*\(\s*\)\s*\)/gi,
+          replacement: 'sys.exit(1)',
+        },
+        {
+          pattern: /\braise\s+systemexit\s*\(\s*([a-z_]\w*)\s*\(\s*\)\s*\)/gi,
+          replacement: 'sys.exit(1)',
+        },
+      ];
+  return lines
+    .map((line) =>
+      calls.reduce(
+        (current, { pattern, replacement }) =>
+          current.replace(pattern, (match: string, name: string) =>
+            returnsNonZero(name) ? replacement : match,
+          ),
+        line,
+      ),
+    )
+    .join('\n');
+}
+
+/** True when a source line ends in `return <non-zero integer>`, optionally parenthesised. */
+function returnsNonZeroLiteral(line: string): boolean {
+  return /\breturn\s[\s(]*[-+]?[1-9]\d*[\s)]*;?$/.test(line.trim());
+}
+
+function trimTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end -= 1;
+  return path.slice(0, end);
 }
 
 function executableValidationSource(source: string, path: string): string {
@@ -2764,23 +3009,33 @@ function containsTerm(text: string, term: string): boolean {
 }
 
 function containsPositiveTerm(text: string, term: string): boolean {
-  const pattern = termPattern(term);
-  const expression = new RegExp(`(^|[^a-z0-9])(${pattern})(?=$|[^a-z0-9])`, 'gi');
-  for (const match of text.matchAll(expression)) {
-    const termStart = match.index + (match[1]?.length ?? 0);
-    const prefix = containingClausePrefix(text, termStart);
-    const suffix = containingClauseSuffix(text, termStart + (match[2]?.length ?? 0));
-    if (
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) =>
       !hasNegativePrefix(prefix) &&
       !hasNegativeSuffix(suffix) &&
       !hasExplicitlyUnboundedQualifier(prefix, suffix) &&
       !hasPlaceholderQualifier(prefix, suffix) &&
-      !hasNonHumanAuthorityPrefix(prefix, term)
-    ) {
-      return true;
-    }
-  }
-  return false;
+      !hasNonHumanAuthorityPrefix(prefix, term),
+  );
+}
+
+/** A statement about the term, affirmed or negated, that is not left as a placeholder. */
+function containsStatedTerm(text: string, term: string): boolean {
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) => !hasPlaceholderQualifier(prefix, suffix),
+  );
+}
+
+function termOccurrences(text: string, term: string): Array<{ prefix: string; suffix: string }> {
+  const pattern = termPattern(term);
+  const expression = new RegExp(`(^|[^a-z0-9])(${pattern})(?=$|[^a-z0-9])`, 'gi');
+  return [...text.matchAll(expression)].map((match) => {
+    const termStart = match.index + (match[1]?.length ?? 0);
+    return {
+      prefix: containingClausePrefix(text, termStart),
+      suffix: containingClauseSuffix(text, termStart + (match[2]?.length ?? 0)),
+    };
+  });
 }
 
 function hasExplicitlyUnboundedQualifier(prefix: string, suffix: string): boolean {
@@ -2933,9 +3188,160 @@ function result(
   return { type, scope, status, summary, references };
 }
 
+/** Evidence a check may need beyond the repository: active session records and the clock. */
+interface CheckSupplement {
+  sessions: HarnessSession[];
+  records: PlatformRecords;
+  now: Date;
+}
+
+type RecordSource = 'agent-collected' | 'attested' | null;
+
+export interface ActiveRecords<Entry> {
+  records: Entry[];
+  /** The weakest provenance behind the records. */
+  source: RecordSource;
+  /** What the records cite: a collector's references or an owner's evidence. */
+  references: string[];
+}
+
+/** Active platform records of each kind. */
+export interface PlatformRecords {
+  mergeRules: ActiveRecords<MergeRulesRecord>;
+  containment: ActiveRecords<ContainmentRecord>;
+}
+
+export const noPlatformRecords: PlatformRecords = {
+  mergeRules: { records: [], source: null, references: [] },
+  containment: { records: [], source: null, references: [] },
+};
+
+async function evaluateMergeRulesCheck(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'merge_rules' }>,
+  { records, now }: CheckSupplement,
+): Promise<EvidenceResult> {
+  const { files, unread } = await trackedFiles(context, check.declarations);
+  const outcome = evaluateMergeRules({
+    contractFiles: files,
+    unread: unread.map(unreadNote),
+    records: records.mergeRules.records,
+    now,
+  });
+  return recordResult(check, outcome, records.mergeRules);
+}
+
+async function evaluateContainmentCheck(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'containment' }>,
+  { records }: CheckSupplement,
+): Promise<EvidenceResult> {
+  const paths = check.harnesses.flatMap(({ settings_files: files }) =>
+    files.map(({ path }) => fg.escapePath(path)),
+  );
+  const outcome = evaluateContainment({
+    records: records.containment.records,
+    harnesses: check.harnesses,
+    settingsFiles:
+      paths.length > 0 ? await readSearchableFiles(context, paths, undefined, true) : [],
+  });
+  return recordResult(check, outcome, records.containment);
+}
+
+/** An unresolved check names what to collect; a resolved one names where its record came from. */
+function recordResult(
+  check: Extract<EvidenceCheck, { type: 'merge_rules' | 'containment' }>,
+  outcome: { status: EvidenceResult['status']; summary: string; references: string[] },
+  { source, references }: Pick<ActiveRecords<unknown>, 'source' | 'references'>,
+): EvidenceResult {
+  const summary =
+    outcome.status === 'unknown' ? `${outcome.summary}. ${check.prompt}` : outcome.summary;
+  const cited = [...new Set([...outcome.references, ...references])];
+  return {
+    ...result(check.type, check.scope, outcome.status, summary, cited),
+    ...(source && outcome.status !== 'unknown' ? { confirmed_by: source } : {}),
+  };
+}
+
+async function evaluateHarnessConfig(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'harness_config' }>,
+  supplement: CheckSupplement,
+): Promise<EvidenceResult> {
+  if (check.facet === 'permission-rules') {
+    return result(
+      'harness_config',
+      check.scope,
+      'unknown',
+      'Harness permission rules are judged with the authority matrix of the same control',
+      [],
+    );
+  }
+  const unreadProviderFiles: UnreadFile[] = [];
+  const providers = await Promise.all(
+    check.providers.map(async ({ id, files: patterns }) => {
+      const { files, unread } = await trackedFiles(context, patterns);
+      unreadProviderFiles.push(...unread);
+      return { id, files };
+    }),
+  );
+  const unreadEntryPaths = unreadProviderFiles.map(unreadNote);
+  if (check.facet === 'run-caps') {
+    const scriptPaths = runCapScriptPaths(providers, check.run_cap_harnesses);
+    const scripts = await trackedFilesAt(context, scriptPaths);
+    const outcome = evaluateRunCaps({
+      harnesses: check.run_cap_harnesses,
+      providers,
+      scripts: new Map(scripts.files.map(({ path, text }) => [path, text])),
+      unread: [...unreadEntryPaths, ...scripts.unread.map(unreadNote)],
+      roundTerms: check.round_terms,
+      decisionTerms: check.decision_terms,
+    });
+    return {
+      ...result('harness_config', check.scope, outcome.status, outcome.summary, outcome.references),
+      ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
+    };
+  }
+  const hookFiles = await trackedFilesAt(
+    context,
+    check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path)),
+  );
+  const unsupportedFiles = await trackedFilesAt(
+    context,
+    check.harnesses.flatMap(({ unsupported_hook_files: files }) => files.map(({ path }) => path)),
+  );
+  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles.files).hooks.flatMap((hook) => {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    return 'script' in resolution ? [resolution.script] : [];
+  });
+  const scripts = await trackedFilesAt(context, [...new Set(scriptPaths)]);
+  const outcome = evaluateHarnessPreflight({
+    harnesses: check.harnesses,
+    hookFiles: hookFiles.files,
+    unsupportedFiles: unsupportedFiles.files,
+    scripts: new Map(scripts.files.map(({ path, text }) => [path, text])),
+    providers,
+    unread: new Set(
+      [hookFiles, unsupportedFiles, scripts]
+        .flatMap(({ unread }) => unread)
+        .map(({ path }) => path),
+    ),
+    unreadEntryPaths,
+    sessions: supplement.sessions,
+    now: supplement.now,
+  });
+  return {
+    ...result('harness_config', check.scope, outcome.status, outcome.summary, outcome.references),
+    ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
+    ...(outcome.confirmed_by ? { confirmed_by: outcome.confirmed_by } : {}),
+  };
+}
+
 async function evaluateCheck(
   context: RepositoryContext,
   check: EvidenceCheck,
+  controlId: string,
+  supplement: CheckSupplement,
 ): Promise<EvidenceResult> {
   switch (check.type) {
     case 'path_any':
@@ -2952,12 +3358,99 @@ async function evaluateCheck(
     case 'content_groups':
       return evaluateContentGroups(context, check);
     case 'ci_command':
-      return evaluateCiCommand(context, check);
+      return evaluateCiCommand(context, check, controlId);
+    case 'harness_config':
+      return evaluateHarnessConfig(context, check, supplement);
     case 'max_bytes':
       return evaluateMaxBytes(context, check);
+    case 'merge_rules':
+      return evaluateMergeRulesCheck(context, check, supplement);
+    case 'containment':
+      return evaluateContainmentCheck(context, check, supplement);
+    case 'authority_matrix':
     case 'manual':
-      return result('manual', check.scope, 'unknown', check.prompt, []);
+      return result(check.type, check.scope, 'unknown', check.prompt, []);
   }
+}
+
+/** What the scorer knows that a profile-bound authority control needs beyond the repository. */
+export type AuthorityContext = Pick<
+  AuthorityInput,
+  'actions' | 'profiles' | 'targetProfile' | 'collected' | 'attested'
+>;
+
+async function readPermissionRuleFiles(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'harness_config' }>,
+): Promise<PermissionRuleFile[]> {
+  const files = await Promise.all(
+    check.permission_harnesses.flatMap((harness) =>
+      harness.rule_files.map(async ({ pattern, format }) => {
+        const matching = await trackedFiles(context, [pattern]);
+        return [
+          ...matching.files.map(({ path, text }) => ({ harness, format, path, text })),
+          ...matching.unread.map(({ path }) => ({ harness, format, path, text: null })),
+        ];
+      }),
+    ),
+  );
+  return files.flat();
+}
+
+async function evaluateAuthorityControl(
+  context: RepositoryContext,
+  control: Control,
+  authority: AuthorityContext | null,
+  supplement: CheckSupplement,
+): Promise<ControlResult> {
+  if (!authority) {
+    throw new Error(`${control.id} is profile-bound and needs the benchmark's authority actions`);
+  }
+  const permissionChecks = control.evidence.filter(
+    (check): check is Extract<EvidenceCheck, { type: 'harness_config' }> =>
+      check.type === 'harness_config' && check.facet === 'permission-rules',
+  );
+  const ruleFiles = (
+    await Promise.all(
+      permissionChecks.map(async (check) => readPermissionRuleFiles(context, check)),
+    )
+  ).flat();
+  const actionCommands: Record<string, string[]> = {};
+  for (const check of permissionChecks) {
+    for (const [action, commands] of Object.entries(check.action_commands)) {
+      actionCommands[action] = [...new Set([...(actionCommands[action] ?? []), ...commands])];
+    }
+  }
+  const outcome = evaluateAuthority({
+    ...authority,
+    ruleFiles,
+    actionCommands,
+    sessions: supplement.sessions,
+    now: supplement.now,
+  });
+  const evidence = control.evidence.map((check): EvidenceResult => {
+    const side = check.type === 'authority_matrix' ? outcome.matrix : outcome.harness;
+    return {
+      ...result(check.type, check.scope, side.status, side.summary, side.references),
+      ...(side.enforcement ? { enforcement: side.enforcement } : {}),
+      ...(side.confirmed_by ? { confirmed_by: side.confirmed_by } : {}),
+    };
+  });
+  return {
+    id: control.id,
+    dimension: control.dimension,
+    level: control.level,
+    title: control.title,
+    outcome: control.outcome,
+    risk: control.risk,
+    status: outcome.status,
+    confidence: outcome.confidence,
+    evidence,
+    agent_evidence: null,
+    attestation: null,
+    authority: outcome.result,
+    remediation: control.remediation,
+  };
 }
 
 function activeAttestation(
@@ -2983,6 +3476,57 @@ function activeAgentEvidence(
   return claim;
 }
 
+/** v0.5: a trend reported as met without its measurement method leaves the control unresolved. */
+function lacksMethod(control: Control, claim: Attestation | AgentEvidenceClaim | null): boolean {
+  return control.requires_method === true && claim?.status === 'met' && !claim.method;
+}
+
+function measuredClaim<Claim extends Attestation | AgentEvidenceClaim>(
+  control: Control,
+  claim: Claim | null,
+): Claim | null {
+  return claim && lacksMethod(control, claim) ? { ...claim, status: 'unknown' } : claim;
+}
+
+/**
+ * A blocking preflight is a session-level outcome. A claim that one exists counts only beside
+ * session records that show it, and never against a hook or workflow the scanner has judged itself.
+ */
+function lacksSession(
+  control: Control,
+  evidence: EvidenceResult[],
+  claim: AgentEvidenceClaim | null,
+  { sessions, now }: CheckSupplement,
+): boolean {
+  const preflight = control.evidence.findIndex(
+    (check) => check.type === 'harness_config' && check.facet === 'blocking-preflight',
+  );
+  const judged = evidence[preflight];
+  if (!judged || claim?.status !== 'met') return false;
+  const active = sessions.filter(({ expires_at: expiry }) => new Date(expiry) >= now);
+  const shown = active.every(
+    ({ project_settings_trusted: trusted, effective_hooks: hooks }) => trusted && hooks.length > 0,
+  );
+  const refuted = judged.status === 'not_met' && judged.references.length > 0;
+  return active.length === 0 || !shown || refuted;
+}
+
+function withMissingSessionNote(evidence: EvidenceResult): EvidenceResult {
+  if (evidence.type !== 'harness_config') return evidence;
+  return {
+    ...evidence,
+    summary: `The supplied claim does not count without session records that show a trusted, blocking preflight. ${evidence.summary}`,
+  };
+}
+
+function withMissingMethodNote(evidence: EvidenceResult): EvidenceResult {
+  if (evidence.type !== 'manual') return evidence;
+  return {
+    ...evidence,
+    summary: `The supplied claim cites no measurement method, so the trend stays unknown. ${evidence.summary}`,
+  };
+}
+
 interface ControlResolution {
   confidence: ControlResult['confidence'];
   status: ControlResult['status'];
@@ -3000,10 +3544,28 @@ function repositoryEvidencePasses(
   checksPassed: boolean,
 ): boolean {
   const hasRepositoryMatch = evidence.some(
-    ({ scope, status }) => scope === 'repository' && status === 'met',
+    ({ confirmed_by: confirmedBy, scope, status }) =>
+      scope === 'repository' && status === 'met' && confirmedBy === undefined,
   );
   const hasManualCheck = control.evidence.some(({ type }) => type === 'manual');
   return checksPassed && hasRepositoryMatch && (!hasManualCheck || control.evidence_mode === 'any');
+}
+
+/**
+ * A harness_config match that agent-collected session evidence confirms is not repository-detected:
+ * it scores as agent-collected, and only when every check passes.
+ */
+function sessionConfirmedEvidencePasses(
+  control: Control,
+  evidence: EvidenceResult[],
+  checksPassed: boolean,
+): boolean {
+  if (!checksPassed || control.evidence_mode === 'any') return false;
+  if (control.evidence.some(({ type }) => type === 'manual')) return false;
+  return evidence.some(
+    ({ confirmed_by: confirmedBy, status }) =>
+      status === 'met' && confirmedBy === 'agent-collected',
+  );
 }
 
 function externalEvidenceConflicts(
@@ -3142,15 +3704,42 @@ function decisiveAlternativeConfidence(
   return 'none';
 }
 
+/**
+ * A platform record is judged by the scanner, so a status claim can add to it but never replace
+ * it: a failed or missing record decides the control before any claim is read.
+ */
+function platformRecordResolution(
+  control: Control,
+  evidence: EvidenceResult[],
+  attestation: Attestation | null,
+  agentEvidence: AgentEvidenceClaim | null,
+): ControlResolution | null {
+  const record = evidence.find(({ type }) => type === 'merge_rules' || type === 'containment');
+  if (!record) return null;
+  if (record.status === 'unknown') return { confidence: 'none', status: 'unknown' };
+  const confidence = record.confirmed_by ?? 'none';
+  if (record.status === 'not_met') return { confidence, status: 'not_met' };
+  if (control.evidence.length === 1) return { confidence, status: 'met' };
+  const claimed = supplementalResolution(attestation, agentEvidence);
+  if (claimed?.status !== 'met') return claimed ?? { confidence: 'none', status: 'unknown' };
+  // The control passes on the record and the claim together, so it is attested if either one is.
+  return confidence === 'attested' ? { confidence, status: 'met' } : claimed;
+}
+
 function resolveControl(
   control: Control,
   evidence: EvidenceResult[],
   attestation: Attestation | null,
   agentEvidence: AgentEvidenceClaim | null,
 ): ControlResolution {
+  const recorded = platformRecordResolution(control, evidence, attestation, agentEvidence);
+  if (recorded) return recorded;
   const checksPassed = evidenceChecksPass(control, evidence);
   if (repositoryEvidencePasses(control, evidence, checksPassed)) {
     return { confidence: 'repository-detected', status: 'met' };
+  }
+  if (sessionConfirmedEvidencePasses(control, evidence, checksPassed)) {
+    return { confidence: 'agent-collected', status: 'met' };
   }
   if (control.evidence_mode === 'any') {
     return alternativeSupplementalResolution(evidence, attestation, agentEvidence);
@@ -3162,19 +3751,40 @@ function resolveControl(
   return { confidence: 'none', status: checksPassed ? 'met' : 'not_met' };
 }
 
+/** Structured records an assessment supplies beyond the claims for one control. */
+export interface RecordedEvidence {
+  sessions?: HarnessSession[];
+  authority?: AuthorityContext | null;
+  records?: PlatformRecords;
+}
+
 export async function evaluateControl(
   context: RepositoryContext,
   control: Control,
   attestations: AttestationFile | null,
   agentClaim: AgentEvidenceClaim | null,
   now = new Date(),
+  { sessions = [], authority = null, records = noPlatformRecords }: RecordedEvidence = {},
 ): Promise<ControlResult> {
-  const evidence = await Promise.all(
-    control.evidence.map(async (check) => evaluateCheck(context, check)),
-  );
+  const supplement: CheckSupplement = { sessions, records, now };
+  if (control.evidence.some(({ type }) => type === 'authority_matrix')) {
+    return evaluateAuthorityControl(context, control, authority, supplement);
+  }
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);
-  const { confidence, status } = resolveControl(control, evidence, attestation, agentEvidence);
+  const unmeasured = [attestation, agentEvidence].some((claim) => lacksMethod(control, claim));
+  const checked = await Promise.all(
+    control.evidence.map(async (check) => evaluateCheck(context, check, control.id, supplement)),
+  );
+  const unshown = lacksSession(control, checked, agentEvidence, supplement);
+  const noted = unshown ? checked.map(withMissingSessionNote) : checked;
+  const evidence = unmeasured ? noted.map(withMissingMethodNote) : noted;
+  const { confidence, status } = resolveControl(
+    control,
+    evidence,
+    measuredClaim(control, attestation),
+    unshown ? null : measuredClaim(control, agentEvidence),
+  );
 
   return {
     id: control.id,

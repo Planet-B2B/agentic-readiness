@@ -30,7 +30,7 @@ files:
     import { readdirSync, readFileSync } from 'node:fs';
 
     for (const name of readdirSync('specs')) {
-      const spec = readFileSync(`specs/${name}`, 'utf8');
+      const spec = readFileSync('specs/' + name, 'utf8');
       const task = /^Work item: (\S+)$/m.exec(spec)?.[1];
       const implementation = /^Implementation: (\S+)$/m.exec(spec)?.[1];
       const verification = /^Verification: (\S+)$/m.exec(spec)?.[1];

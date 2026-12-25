@@ -6,15 +6,29 @@ import type {
   AgentEvidenceFile,
   AssessmentScope,
   AttestationFile,
+  AttestedAuthority,
   Benchmark,
+  CollectedAuthority,
+  CollectedRecord,
+  ContainmentRecord,
   Control,
   ControlResult,
   DimensionId,
+  HarnessSession,
   DimensionResult,
   Level,
+  MergeRulesRecord,
   ProfileResult,
 } from './schema.js';
-import { evaluateControl } from './evidence.js';
+import { hasTokenPrefix, looksLikeCredential } from './authority.js';
+import {
+  evaluateControl,
+  repositoryFileReader,
+  type AuthorityContext,
+  type ActiveRecords,
+  type PlatformRecords,
+} from './evidence.js';
+import { evaluateFindings } from './findings.js';
 import {
   createRepositoryContext,
   normalizeRepositoryTarget,
@@ -26,8 +40,12 @@ function controlPasses(control: ControlResult): boolean {
   return control.status === 'met' || control.status === 'not_applicable';
 }
 
-function usesModernEvidence(version: string): version is '0.3.0' | '0.4.0' {
-  return version === '0.3.0' || version === '0.4.0';
+function usesModernEvidence(version: string): version is '0.3.0' | '0.4.0' | '0.5.0' {
+  return version === '0.3.0' || version === '0.4.0' || version === '0.5.0';
+}
+
+function usesTargetedAttestations(version: string): boolean {
+  return version === '0.4.0' || version === '0.5.0';
 }
 
 function reportSchemaVersion(version: string): AssessmentReport['schema_version'] {
@@ -49,8 +67,14 @@ function dimensionScore(controls: ControlResult[], dimension: DimensionId): Leve
   return score;
 }
 
+/** Hook and permission settings score only once a session record confirms they were in effect. */
+function scoresFromTrackedFiles(check: Control['evidence'][number]): boolean {
+  const needsSession = check.type === 'harness_config' && check.facet !== 'run-caps';
+  return check.scope === 'repository' && !needsSession;
+}
+
 function isRepositoryDetectable(control: Control): boolean {
-  const repositoryChecks = control.evidence.filter(({ scope }) => scope === 'repository');
+  const repositoryChecks = control.evidence.filter(scoresFromTrackedFiles);
   return control.evidence_mode === 'any'
     ? repositoryChecks.length > 0
     : repositoryChecks.length === control.evidence.length;
@@ -104,14 +128,22 @@ function repositoryScore(
   };
 }
 
-function assessProfiles(
-  benchmark: Benchmark,
-  dimensions: DimensionResult[],
-  controls: ControlResult[],
-): ProfileResult[] {
+/**
+ * A profile-bound control (ADRB-SEC-008) carries a result for every profile; each profile's floor
+ * check uses its own result, so a pass for one profile never carries over to another.
+ */
+function profileControls(controls: ControlResult[], profileId: string): ControlResult[] {
+  return controls.map((control) => {
+    const bound = control.authority?.profiles.find(({ id }) => id === profileId);
+    return bound ? { ...control, status: bound.status, confidence: bound.confidence } : control;
+  });
+}
+
+function assessProfiles(benchmark: Benchmark, allControls: ControlResult[]): ProfileResult[] {
   return benchmark.readiness_profiles.map((profile) => {
+    const controls = profileControls(allControls, profile.id);
     const blockers = benchmark.dimensions.flatMap(({ id }) => {
-      const actual = dimensions.find((dimension) => dimension.id === id)?.score ?? 0;
+      const actual = dimensionScore(controls, id);
       const required = profile.floors[id];
       if (actual >= required) return [];
       return [
@@ -151,6 +183,32 @@ function assessProfiles(
   });
 }
 
+interface Baseline {
+  controls: ControlResult[];
+  authority: AuthorityContext | null;
+  records: PlatformRecords;
+}
+
+/** What limits how far the result can be reproduced or read as a whole. */
+function evidenceWarnings(
+  context: RepositoryContext,
+  scope: AssessmentScope,
+  { controls, authority, records }: Baseline,
+): string[] {
+  const warnings: string[] = [];
+  if (scope === 'tracked' && context.metadata.tracked_tree_dirty) {
+    warnings.push(
+      'Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence.',
+    );
+  }
+  if (isRepositoryOnlyBaseline(controls, authority, records)) {
+    warnings.push(
+      'Repository-only baseline: no active agent-collected or human-attested evidence was supplied. Platform, organization, and outcome evidence remains unresolved until authorized evidence is collected with init-evidence or supplied by accountable owners.',
+    );
+  }
+  return warnings;
+}
+
 export async function assess(
   repo: string,
   benchmark: Benchmark,
@@ -180,6 +238,8 @@ export async function assess(
   validateAttestations(benchmark, catalog, context, options.attestations ?? null, now);
   await validateAgentEvidence(benchmark, catalog, context, options.agentEvidence ?? null, now);
 
+  const authority = authorityContext(benchmark, profileId, options);
+  const records = platformRecords(options, now);
   const controls = await Promise.all(
     catalog.map(async (control) =>
       evaluateControl(
@@ -188,32 +248,20 @@ export async function assess(
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
         now,
+        { sessions: harnessSessions(options.agentEvidence ?? null), authority, records },
       ),
     ),
   );
+  const findings = benchmark.findings
+    ? await evaluateFindings(
+        benchmark.findings,
+        repositoryFileReader(context),
+        records.mergeRules.records,
+      )
+    : undefined;
   const warnings = [...(options.warnings ?? [])];
   if (modernEvidence) {
-    if (scope === 'tracked' && context.metadata.tracked_tree_dirty) {
-      warnings.push(
-        'Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence.',
-      );
-    }
-    const hasActiveSupplementalEvidence = controls.some(
-      ({ agent_evidence: agentEvidence, attestation }) =>
-        agentEvidence !== null || attestation !== null,
-    );
-    const unresolvedExternalOrOutcome = controls.some(
-      ({ evidence, status }) =>
-        (status === 'unknown' || status === 'not_met') &&
-        evidence.some(({ scope: evidenceScope }) =>
-          ['platform', 'organization', 'outcome'].includes(evidenceScope),
-        ),
-    );
-    if (!hasActiveSupplementalEvidence && unresolvedExternalOrOutcome) {
-      warnings.push(
-        'Repository-only baseline: no active agent-collected or human-attested evidence was supplied. Platform, organization, and outcome evidence remains unresolved until authorized evidence is collected with init-evidence or supplied by accountable owners.',
-      );
-    }
+    warnings.push(...evidenceWarnings(context, scope, { controls, authority, records }));
   }
   const dimensions: DimensionResult[] = benchmark.dimensions.map(({ id, title }) => {
     const dimensionControls = controls.filter((control) => control.dimension === id);
@@ -225,7 +273,7 @@ export async function assess(
       controls_total: dimensionControls.length,
     };
   });
-  const profiles = assessProfiles(benchmark, dimensions, controls);
+  const profiles = assessProfiles(benchmark, controls);
   const total = dimensions.reduce((sum, { score }) => sum + score, 0);
   const repository = modernEvidence
     ? repositoryScore(catalog, controls, benchmark.dimensions)
@@ -273,6 +321,7 @@ export async function assess(
     },
     dimensions,
     controls,
+    ...(findings ? { findings } : {}),
     profiles,
     readiness: { highest_profile: highestProfile, target_passed: targetPassed },
     limitations: [
@@ -287,6 +336,11 @@ export async function assess(
           ]
         : []),
       'Agent-collected evidence and human attestations are reported separately and are not independently verified.',
+      ...(findings
+        ? [
+            'Report-only findings are observations from tracked files. They never change a control, the score or a readiness floor.',
+          ]
+        : []),
       'This assessment does not grant production access, deployment authority, or certification.',
     ],
   };
@@ -299,7 +353,7 @@ function validateAttestations(
   attestations: AttestationFile | null,
   now: Date,
 ): void {
-  if (!attestations || benchmark.version !== '0.4.0') return;
+  if (!attestations || !usesTargetedAttestations(benchmark.version)) return;
   if (attestations.benchmark_version !== benchmark.version) {
     throw new Error(
       `Attestation benchmark ${attestations.benchmark_version} does not match ${benchmark.version}`,
@@ -309,11 +363,14 @@ function validateAttestations(
     repositoryEvidenceTarget(context.metadata).repository,
   );
   if (!attestations.target) {
-    throw new Error('ADRB v0.4 attestations require a repository target');
+    throw new Error(`ADRB v${benchmark.version} attestations require a repository target`);
   }
   if (normalizeRepositoryTarget(attestations.target.repository) !== expectedTarget) {
     throw new Error('Attestation target does not match the assessed repository');
   }
+  if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
+  validateAttestedRecords(attestations, now);
+  rejectRecordOnlyAttestations(catalog, attestations);
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
@@ -331,6 +388,245 @@ function validateAttestations(
     ) {
       throw new Error(`${controlId} contains unresolved TODO attestation evidence`);
     }
+  }
+}
+
+/** No supplied evidence is active while a control still needs evidence from outside the repository. */
+function isRepositoryOnlyBaseline(
+  controls: ControlResult[],
+  authority: AuthorityContext | null,
+  records: PlatformRecords,
+): boolean {
+  const hasActiveSupplementalEvidence =
+    authority?.collected != null ||
+    authority?.attested != null ||
+    records.mergeRules.source !== null ||
+    records.containment.source !== null ||
+    controls.some(
+      ({ agent_evidence: agentEvidence, attestation, evidence }) =>
+        agentEvidence !== null ||
+        attestation !== null ||
+        evidence.some(({ confirmed_by: confirmedBy }) => confirmedBy !== undefined),
+    );
+  if (hasActiveSupplementalEvidence) return false;
+  return controls.some(
+    ({ evidence, status }) =>
+      (status === 'unknown' || status === 'not_met') &&
+      evidence.some(({ scope }) => ['platform', 'organization', 'outcome'].includes(scope)),
+  );
+}
+
+function harnessSessions(evidence: AgentEvidenceFile | null): HarnessSession[] {
+  return evidence && 'sessions' in evidence ? evidence.sessions : [];
+}
+
+function collectedAuthority(evidence: AgentEvidenceFile | null): CollectedAuthority | null {
+  return evidence && 'authority' in evidence ? (evidence.authority ?? null) : null;
+}
+
+function collectedRecords(evidence: AgentEvidenceFile): CollectedRecord[] {
+  if (!('sessions' in evidence)) return [];
+  return [...(evidence.merge_rules ?? []), ...(evidence.containment ?? [])];
+}
+
+function authorityContext(
+  benchmark: Benchmark,
+  profileId: string,
+  options: { attestations?: AttestationFile | null; agentEvidence?: AgentEvidenceFile | null },
+): AuthorityContext | null {
+  if (!benchmark.authority_actions) return null;
+  return {
+    actions: benchmark.authority_actions,
+    profiles: benchmark.readiness_profiles,
+    targetProfile: profileId,
+    collected: collectedAuthority(options.agentEvidence ?? null),
+    attested: options.attestations?.authority ?? null,
+  };
+}
+
+/** Active records of one kind: every one must agree, whichever side it came from. */
+function activeRecords<Entry>(
+  collected: (Entry & { expires_at: string; references: string[] })[] | undefined,
+  attested: (Entry & { expires_at: string; evidence: string })[] | undefined,
+  now: Date,
+): ActiveRecords<Entry> {
+  const active = ({ expires_at: expiry }: { expires_at: string }) => new Date(expiry) >= now;
+  const fromCollector = (collected ?? []).filter(active);
+  const fromOwner = (attested ?? []).filter(active);
+  const collectedOnly = fromCollector.length > 0 ? 'agent-collected' : null;
+  return {
+    records: [...fromCollector, ...fromOwner],
+    // A result that rests partly on an owner's statement is no stronger than that statement.
+    source: fromOwner.length > 0 ? 'attested' : collectedOnly,
+    references: [
+      ...fromCollector.flatMap(({ references }) => references),
+      ...fromOwner.map(({ evidence }) => evidence),
+    ],
+  };
+}
+
+function platformRecords(
+  options: { attestations?: AttestationFile | null; agentEvidence?: AgentEvidenceFile | null },
+  now: Date,
+): PlatformRecords {
+  const evidence = options.agentEvidence ?? null;
+  const collected = evidence && 'sessions' in evidence ? evidence : null;
+  return {
+    mergeRules: activeRecords<MergeRulesRecord>(
+      collected?.merge_rules,
+      options.attestations?.merge_rules,
+      now,
+    ),
+    containment: activeRecords<ContainmentRecord>(
+      collected?.containment,
+      options.attestations?.containment,
+      now,
+    ),
+  };
+}
+
+function validateAttestedRecords(attestations: AttestationFile, now: Date): void {
+  const records = [...(attestations.merge_rules ?? []), ...(attestations.containment ?? [])];
+  for (const record of records) {
+    const label = `The attested ${recordLabel(record)}`;
+    refuseCredentials(label, record);
+    if (new Date(`${record.reviewed_at}T00:00:00.000Z`) > now) {
+      throw new Error(`${label} has a future review date`);
+    }
+    if ([record.owner, record.evidence].some((value) => /^\s*TODO(?:\b|:)/i.test(value))) {
+      throw new Error(`${label} contains unresolved TODO evidence`);
+    }
+  }
+}
+
+function validateCollectedRecords(records: CollectedRecord[], now: Date): void {
+  for (const record of records) {
+    const label = `The agent-collected ${recordLabel(record)}`;
+    refuseCredentials(label, record);
+    if (new Date(record.collected_at) > new Date(record.expires_at)) {
+      throw new Error(`${label} expires before it was collected`);
+    }
+    if (new Date(record.collected_at) > now) {
+      throw new Error(`${label} has a future collection timestamp`);
+    }
+    if (record.references.some((reference) => reference.startsWith('TODO'))) {
+      throw new Error(`${label} contains unresolved TODO evidence`);
+    }
+  }
+}
+
+function validateSessions(sessions: HarnessSession[], now: Date): void {
+  for (const session of sessions) {
+    if (looksLikeCredential(session.entry_path)) {
+      throw new Error('A session record must name its entry path, never a credential value');
+    }
+    const label = `The session record for ${session.entry_path}`;
+    if (new Date(session.collected_at) > new Date(session.expires_at)) {
+      throw new Error(`${label} expires before it was collected`);
+    }
+    if (new Date(session.collected_at) > now) {
+      throw new Error(`${label} has a future collection timestamp`);
+    }
+  }
+}
+
+/** Names a record in an error, without repeating a name that may be a credential. */
+function recordLabel(record: MergeRulesRecord | ContainmentRecord): string {
+  if ('branch' in record) {
+    const name = hasTokenPrefix(record.branch) ? '' : ` for ${record.branch}`;
+    return `merge-rules record${name}`;
+  }
+  const name = looksLikeCredential(record.environment) ? '' : ` for ${record.environment}`;
+  return `containment record${name}`;
+}
+
+/** Records name branches, checks, environments and boundaries; reports print those names. */
+function refuseCredentials(label: string, record: MergeRulesRecord | ContainmentRecord): void {
+  if ('branch' in record) {
+    if ([record.branch, ...record.required_checks].some(hasTokenPrefix)) {
+      throw new Error(`${label} must name branches and checks, never a credential value`);
+    }
+    return;
+  }
+  if (looksLikeCredential(record.environment)) {
+    throw new Error(`${label} must name the environment, never a credential value`);
+  }
+  const stated = Object.values(record.components).flatMap(({ enforced_by: name, detail }) => [
+    name,
+    detail ?? '',
+  ]);
+  if (stated.flatMap((text) => text.split(/\s+/)).some(looksLikeCredential)) {
+    throw new Error(`${label} must describe containment, never carry a credential value`);
+  }
+}
+
+/** These controls are judged from a structured record, never from a status attestation. */
+function rejectRecordOnlyAttestations(catalog: Control[], attestations: AttestationFile): void {
+  const profileBound = catalog.find(
+    ({ id, evidence }) =>
+      id in attestations.attestations && evidence.some(({ type }) => type === 'authority_matrix'),
+  );
+  if (profileBound) {
+    throw new Error(
+      `${profileBound.id} is judged per profile from the authority record; attest the authority record instead of a status`,
+    );
+  }
+  const recordOnly = catalog.find(
+    ({ id, evidence }) =>
+      id in attestations.attestations && evidence.every(({ type }) => type === 'containment'),
+  );
+  if (recordOnly) {
+    throw new Error(
+      `${recordOnly.id} is judged from containment records; attest a containment record instead of a status`,
+    );
+  }
+}
+
+function validateAttestedAuthority(
+  benchmark: Benchmark,
+  authority: AttestedAuthority,
+  now: Date,
+): void {
+  validateAuthorityRecord(benchmark, 'The attested authority record', authority);
+  if (new Date(`${authority.reviewed_at}T00:00:00.000Z`) > now) {
+    throw new Error('The attested authority record has a future review date');
+  }
+  if ([authority.owner, authority.evidence].some((value) => /^\s*TODO(?:\b|:)/i.test(value))) {
+    throw new Error('The attested authority record contains unresolved TODO evidence');
+  }
+}
+
+function validateCollectedAuthority(
+  benchmark: Benchmark,
+  authority: CollectedAuthority,
+  now: Date,
+): void {
+  validateAuthorityRecord(benchmark, 'The agent-collected authority record', authority);
+  if (new Date(authority.collected_at) > new Date(authority.expires_at)) {
+    throw new Error('The agent-collected authority record expires before it was collected');
+  }
+  if (new Date(authority.collected_at) > now) {
+    throw new Error('The agent-collected authority record has a future collection timestamp');
+  }
+  if (authority.references.some((reference) => reference.startsWith('TODO'))) {
+    throw new Error('The agent-collected authority record contains unresolved TODO evidence');
+  }
+}
+
+/** Authority records name actions the benchmark declares and identities, never credentials. */
+function validateAuthorityRecord(
+  benchmark: Benchmark,
+  label: string,
+  record: { agent_identity: string; actions: Record<string, unknown> },
+): void {
+  const actions = new Set((benchmark.authority_actions ?? []).map(({ id }) => id));
+  if (actions.size === 0) {
+    throw new Error(`ADRB v${benchmark.version} does not define authority actions for ${label}`);
+  }
+  const unknown = Object.keys(record.actions).find((action) => !actions.has(action));
+  if (unknown) throw new Error(`${label} names unknown authority action ${unknown}`);
+  if (looksLikeCredential(record.agent_identity)) {
+    throw new Error(`${label} must name the agent identity, never a credential value`);
   }
 }
 
@@ -363,11 +659,21 @@ async function validateAgentEvidence(
   }
 
   const controls = new Map(catalog.map((control) => [control.id, control]));
+  const authority = collectedAuthority(evidence);
+  if (authority) validateCollectedAuthority(benchmark, authority, now);
+  const records = collectedRecords(evidence);
+  validateCollectedRecords(records, now);
+  validateSessions(harnessSessions(evidence), now);
   if (
-    Object.keys(evidence.claims).length > 0 &&
+    (Object.keys(evidence.claims).length > 0 ||
+      harnessSessions(evidence).length > 0 ||
+      records.length > 0 ||
+      authority !== null) &&
     (evidence.collector.name.startsWith('TODO') || evidence.collector.version.startsWith('TODO'))
   ) {
-    throw new Error('Agent evidence with claims must identify the collector name and version');
+    throw new Error(
+      'Agent evidence with claims, sessions or records must identify the collector name and version',
+    );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {
     const control = controls.get(controlId);

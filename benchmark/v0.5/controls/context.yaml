@@ -1,0 +1,171 @@
+dimension: context
+controls:
+  - id: ADRB-CTX-001
+    level: 1
+    title: Agent guidance is discoverable
+    outcome: A contributor or agent can locate the repository's authoritative operating guidance.
+    risk: Agents infer repository rules from generic practice or stale neighboring files.
+    evidence:
+      - type: path_any
+        scope: repository
+        patterns:
+          [
+            AGENTS.md,
+            Agents.md,
+            agents.md,
+            .ai/AGENTS.md,
+            .ai/Agents.md,
+            .ai/constitution.md,
+            .ai/instructions/**,
+            .ai/rules/**,
+            .agents/**,
+          ]
+    remediation: Add a tracked, non-empty agent entry point that names the authoritative guidance.
+  - id: ADRB-CTX-002
+    level: 2
+    title: Guidance scope and precedence are explicit
+    outcome: Instructions state where they apply, how conflicts are settled across repository files, installed skill or plugin packs and organisation-managed instructions, and which constraints are not negotiable.
+    risk: Conflicting or nested guidance produces plausible changes that violate local invariants.
+    allow_agent_evidence: true
+    agent_evidence_scopes: [repository]
+    evidence:
+      - type: content_groups
+        scope: repository
+        files:
+          [
+            AGENTS.md,
+            Agents.md,
+            agents.md,
+            .ai/AGENTS.md,
+            .ai/Agents.md,
+            .ai/constitution.md,
+            .ai/instructions/**/*.md,
+            .ai/rules/**/*.md,
+            .ai/skills/**/*.md,
+            .agents/**/*.md,
+          ]
+        groups:
+          - id: scope
+            terms:
+              [
+                'scope:',
+                scope and precedence,
+                scope of this file,
+                scope of these instructions,
+                apply to,
+                applies to,
+                apply across,
+                applies across,
+                apply repository-wide,
+                applies repository-wide,
+                narrow scope,
+                narrow the scope,
+                narrows the scope,
+              ]
+          - id: conflict-policy
+            allow_negated: true
+            terms:
+              [
+                precedence,
+                precedes,
+                rank above,
+                ranks above,
+                rank below,
+                ranks below,
+                come first,
+                comes first,
+                wins over,
+                override,
+                overrides,
+                conflict,
+                conflicts,
+                conflicting,
+                disagree,
+                disagrees,
+                contradict,
+                contradicts,
+              ]
+          - id: installed-packs
+            allow_negated: true
+            terms:
+              [
+                skill pack,
+                skill packs,
+                plugin pack,
+                plugin packs,
+                skill or plugin packs,
+                skills or plugins,
+                skills and plugins,
+                plugins and skills,
+                installed skill,
+                installed skills,
+                installed plugin,
+                installed plugins,
+                extension pack,
+                extension packs,
+                guidance pack,
+                guidance packs,
+              ]
+          - id: managed-instructions
+            allow_negated: true
+            terms:
+              [
+                organisation managed,
+                organization managed,
+                organisation level instructions,
+                organization level instructions,
+                organisation wide instructions,
+                organization wide instructions,
+                company managed instructions,
+                enterprise managed,
+                centrally managed instructions,
+                managed instructions,
+                managed policy,
+                managed guidance,
+              ]
+          - id: hard-constraints
+            allow_negated: true
+            terms:
+              [
+                must,
+                must not,
+                never,
+                do not,
+                non-negotiable,
+                constraints,
+                invariant,
+                invariants,
+                prohibited,
+                forbidden,
+              ]
+        min_groups: 5
+        max_span_lines: 120
+        max_files_per_pattern: 50
+    remediation: State where the guidance applies, which source wins when repository files, installed skill or plugin packs and organisation-managed instructions disagree (or that a channel is not supported), and the constraints that are not negotiable.
+  - id: ADRB-CTX-003
+    level: 3
+    title: Agent guidance integrity is mechanically checked
+    outcome: Automated validation detects missing, broken, stale, or structurally invalid agent guidance.
+    risk: Critical instructions silently drift while agents continue treating them as authoritative.
+    allow_agent_evidence: true
+    agent_evidence_scopes: [repository]
+    evidence:
+      - type: ci_command
+        scope: repository
+        binding_declarations: [.agentic/control-bindings.yaml]
+        resolve_computed_exit_codes: true
+        min_tools: 1
+    remediation: Add a CI check for required agent files, links, ownership, and structural invariants.
+  - id: ADRB-CTX-004
+    level: 4
+    title: Guidance effectiveness drives improvement
+    outcome: Retrieval failures, repeated instruction errors, and correction latency are trended and improve guidance.
+    risk: Documentation volume grows without evidence that agents find and apply the right context.
+    allow_attestation: true
+    allow_agent_evidence: true
+    requires_method: true
+    evidence:
+      - type: manual
+        scope: outcome
+        prompt: Provide time-series guidance-quality outcomes and a recent instruction change driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
+    remediation: Measure context retrieval and recurring instruction failures, then update guidance from the results.
