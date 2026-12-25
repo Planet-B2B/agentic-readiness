@@ -75,7 +75,7 @@ controls:
     evidence:
       - type: manual
         scope: platform
-        prompt: Show automated run-envelope capture, completeness monitoring, retention controls, and access controls.
+        prompt: Show automated run-envelope capture, including approval decisions and denials as run-record fields, completeness monitoring, retention controls, and access controls.
     remediation: Emit structured run and outcome records automatically while minimizing sensitive content.
   - id: ADRB-OBS-004
     level: 4
@@ -84,8 +84,9 @@ controls:
     risk: Token use or completion rate becomes a misleading proxy for engineering value and safety.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide outcome trends segmented by task and risk class and an autonomy or harness decision they changed.
+        prompt: Provide outcome trends segmented by task and risk class and an autonomy or harness decision they changed. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Evaluate quality and total effort by task class and use results to narrow or expand autonomy.

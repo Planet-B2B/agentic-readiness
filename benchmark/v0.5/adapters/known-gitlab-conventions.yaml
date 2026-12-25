@@ -1,0 +1,6 @@
+id: known-gitlab-conventions
+benchmark_version: 0.5.0
+extensions:
+  - control_id: ADRB-GOV-005
+    evidence_index: 0
+    patterns: [.gitlab/CODEOWNERS]

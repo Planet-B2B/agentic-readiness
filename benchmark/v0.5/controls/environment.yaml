@@ -88,10 +88,11 @@ controls:
     risk: Environment friction and nondeterminism remain anecdotal and repeatedly consume agent time.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide environment reliability trends and a recent setup or CI improvement driven by them.
+        prompt: Provide environment reliability trends and a recent setup or CI improvement driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Track clean-setup and CI-environment outcomes, then prioritize the largest sources of drift.
   - id: ADRB-ENV-005
     level: 2

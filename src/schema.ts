@@ -44,6 +44,8 @@ const OwnershipMapSchema = z.object({
   type: z.literal('ownership_map'),
   scope: z.literal('repository').default('repository'),
   patterns: z.array(z.string().min(1)).min(1),
+  /** v0.5: tracked paths that must each resolve to a named owner under the map's rules. */
+  covers: z.array(z.string().min(1)).min(1).optional(),
 });
 
 const ContentAnySchema = z.object({
@@ -80,6 +82,8 @@ const ContentGroupsSchema = z.object({
       z.object({
         id: z.string().regex(/^[a-z0-9-]+$/),
         terms: z.array(z.string().min(1)).min(1),
+        /** v0.5: a negated statement counts, for prohibitions and "not supported here". */
+        allow_negated: z.boolean().optional(),
       }),
     )
     .min(1),
@@ -332,6 +336,52 @@ const AuthorityMatrixSchema = z.object({
   prompt: z.string().min(1),
 });
 
+/**
+ * The live merge rules of a protected branch, read from a platform record and compared with the
+ * contract the repository tracks, including whether the scheduled comparison still succeeds.
+ */
+const MergeRulesSchema = z.object({
+  type: z.literal('merge_rules'),
+  scope: z.literal('platform').default('platform'),
+  declarations: z.array(z.string().min(1)).min(1),
+  prompt: z.string().min(1),
+});
+
+export const containmentComponents = [
+  'filesystem_scope',
+  'network_egress',
+  'credential_placement',
+] as const;
+export type ContainmentComponent = (typeof containmentComponents)[number];
+
+const ContainmentSettingsFileSchema = z
+  .object({
+    path: z.string().min(1),
+    format: z.enum(['json', 'toml']),
+    keys: z.record(z.enum(containmentComponents), z.array(z.string().min(1)).min(1)),
+  })
+  .strict();
+
+/** Committed settings that describe containment. They are reported as defaults and never score. */
+export const ContainmentHarnessSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    settings_files: z.array(ContainmentSettingsFileSchema).min(1),
+  })
+  .strict();
+export type ContainmentHarness = z.infer<typeof ContainmentHarnessSchema>;
+
+/** Filesystem scope, network egress and credential placement, each judged from a record. */
+const ContainmentSchema = z.object({
+  type: z.literal('containment'),
+  scope: z.literal('organization').default('organization'),
+  prompt: z.string().min(1),
+  harnesses: z.array(ContainmentHarnessSchema).default([]),
+});
+
 const MaxBytesSchema = z.object({
   type: z.literal('max_bytes'),
   scope: z.literal('repository').default('repository'),
@@ -356,6 +406,8 @@ export const EvidenceCheckSchema = z.discriminatedUnion('type', [
   CiCommandSchema,
   HarnessConfigSchema,
   AuthorityMatrixSchema,
+  MergeRulesSchema,
+  ContainmentSchema,
   MaxBytesSchema,
   ManualSchema,
 ]);
@@ -375,6 +427,8 @@ const RawControlSchema = z.object({
   allow_not_applicable: z.boolean().default(false),
   allow_agent_evidence: z.boolean().default(false),
   agent_evidence_scopes: z.array(EvidenceScopeSchema).default([]),
+  /** v0.5: a met claim or attestation counts only when it cites how the trend was measured. */
+  requires_method: z.boolean().optional(),
 });
 
 const LegacyRawControlSchema = RawControlSchema.extend({
@@ -399,6 +453,7 @@ const DetectorAdapterExtensionSchema = z
     evidence_index: z.number().int().nonnegative(),
     patterns: z.array(z.string().min(1)).min(1).optional(),
     files: z.array(z.string().min(1)).min(1).optional(),
+    covers: z.array(z.string().min(1)).min(1).optional(),
     terms: z.array(z.string().min(1)).min(1).optional(),
     required_any_terms: z.array(z.string().min(1)).min(1).optional(),
     ci_providers: z.array(CiProviderSchema).min(1).optional(),
@@ -408,6 +463,8 @@ const DetectorAdapterExtensionSchema = z
     harnesses: z.array(HarnessSchema).min(1).optional(),
     permission_harnesses: z.array(PermissionHarnessSchema).min(1).optional(),
     run_cap_harnesses: z.array(RunCapHarnessSchema).min(1).optional(),
+    containment_harnesses: z.array(ContainmentHarnessSchema).min(1).optional(),
+    declarations: z.array(z.string().min(1)).min(1).optional(),
     action_commands: z
       .record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1))
       .refine((commands) => Object.keys(commands).length > 0, 'Declare at least one action')
@@ -418,6 +475,7 @@ const DetectorAdapterExtensionSchema = z
     const extensionKinds = [
       extension.patterns,
       extension.files,
+      extension.covers,
       extension.terms,
       extension.required_any_terms,
       extension.ci_providers,
@@ -427,16 +485,112 @@ const DetectorAdapterExtensionSchema = z
       extension.harnesses,
       extension.permission_harnesses,
       extension.run_cap_harnesses,
+      extension.containment_harnesses,
+      extension.declarations,
       extension.action_commands,
     ].filter(Boolean).length;
     if (extensionKinds !== 1) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          'A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, or action_commands',
+          'A detector extension must declare exactly one of patterns, files, covers, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, containment_harnesses, declarations, or action_commands',
       });
     }
   });
+
+const FindingIdSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+
+/** How much always-loaded guidance a harness reads before it drops the rest. */
+const GuidanceLimitSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    /** The guidance file names in one directory, first match wins. */
+    file_names: z.array(z.string().regex(/^[^/*]+$/)).min(1),
+    /** The limit applies to the files from the repository root down to one directory together. */
+    max_bytes: z.number().int().positive(),
+    /** A tracked setting that raises or lowers the limit. */
+    limit_setting: z
+      .object({ path: z.string().min(1), format: z.enum(['json', 'toml']), key: z.string().min(1) })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type GuidanceLimit = z.infer<typeof GuidanceLimitSchema>;
+
+/** A harness that loads its own entry files, and canonical guidance only through an import. */
+const GuidanceEntrySchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9-]+$/),
+    name: z.string().min(1),
+    contract_source: z.string().url(),
+    contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    /** Entry files relative to each directory that has canonical guidance. */
+    entry_files: z.array(z.string().min(1)).min(1),
+    import_syntax: z.literal('at-path'),
+    max_import_depth: z.number().int().positive().max(10),
+  })
+  .strict();
+export type GuidanceEntry = z.infer<typeof GuidanceEntrySchema>;
+
+const ToolServerFileSchema = z
+  .object({
+    pattern: z.string().min(1),
+    format: z.enum(['json', 'toml']),
+    servers_key: z.string().min(1),
+  })
+  .strict();
+export type ToolServerFile = z.infer<typeof ToolServerFileSchema>;
+
+/** A command that downloads and runs a package, and how that package is named and pinned. */
+const PackageLauncherSchema = z
+  .object({
+    executable: z.string().regex(/^[^\s/]+$/),
+    subcommands: z.array(z.string().min(1)).default([]),
+    package_options: z.array(z.string().regex(/^-/)).default([]),
+    options_with_values: z.array(z.string().regex(/^-/)).default([]),
+    ecosystem: z.enum(['npm', 'python', 'container']),
+  })
+  .strict();
+export type PackageLauncher = z.infer<typeof PackageLauncherSchema>;
+
+/** v0.5: something every report shows that never scores and never blocks a floor. */
+const FindingRuleSchema = z
+  .object({
+    id: FindingIdSchema,
+    type: z.enum([
+      'draft_skipped_check',
+      'guidance_load_limit',
+      'guidance_pointer',
+      'tool_server_definitions',
+    ]),
+    title: z.string().min(1),
+    risk: z.string().min(1),
+    remediation: z.string().min(1),
+    canonical_guidance: z.array(z.string().min(1)).default([]),
+    declarations: z.array(z.string().min(1)).default([]),
+    ci_files: z.array(z.string().min(1)).default([]),
+    guidance_limits: z.array(GuidanceLimitSchema).default([]),
+    guidance_entries: z.array(GuidanceEntrySchema).default([]),
+    tool_server_files: z.array(ToolServerFileSchema).default([]),
+    package_launchers: z.array(PackageLauncherSchema).default([]),
+  })
+  .strict();
+export type FindingRule = z.infer<typeof FindingRuleSchema>;
+
+const FindingExtensionSchema = z
+  .object({
+    finding_id: FindingIdSchema,
+    declarations: z.array(z.string().min(1)).default([]),
+    ci_files: z.array(z.string().min(1)).default([]),
+    guidance_limits: z.array(GuidanceLimitSchema).default([]),
+    guidance_entries: z.array(GuidanceEntrySchema).default([]),
+    tool_server_files: z.array(ToolServerFileSchema).default([]),
+    package_launchers: z.array(PackageLauncherSchema).default([]),
+  })
+  .strict();
 
 export const DetectorAdapterSchema = z
   .object({
@@ -444,10 +598,12 @@ export const DetectorAdapterSchema = z
     benchmark_version: z.string().regex(/^\d+\.\d+\.\d+$/),
     ci_invocation_grammar: CiInvocationGrammarSchema.optional(),
     extensions: z.array(DetectorAdapterExtensionSchema).default([]),
+    finding_extensions: z.array(FindingExtensionSchema).default([]),
   })
   .strict()
   .superRefine((adapter, context) => {
-    if (adapter.extensions.length === 0 && !adapter.ci_invocation_grammar) {
+    const extensionCount = adapter.extensions.length + adapter.finding_extensions.length;
+    if (extensionCount === 0 && !adapter.ci_invocation_grammar) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'A detector adapter must declare extensions or CI invocation grammar',
@@ -501,6 +657,7 @@ export const BenchmarkSchema = z.object({
   dimensions: z.array(DimensionSchema).length(dimensionIds.length),
   readiness_profiles: z.array(ReadinessProfileSchema).min(1),
   authority_actions: z.array(AuthorityActionSchema).optional(),
+  findings: z.array(FindingRuleSchema).min(1).optional(),
   scoring: z.object({
     dimension_method: z.literal('consecutive-levels'),
     overall_method: z.literal('sum'),
@@ -558,6 +715,95 @@ export const AttestationFileV04Schema = targetedAttestationFileSchema('0.4.0');
 export const AuthorityPermissionSchema = z.enum(['permitted', 'denied', 'unknown']);
 export type AuthorityPermission = z.infer<typeof AuthorityPermissionSchema>;
 
+/** The live rules of one protected branch and the state of the scheduled drift check. */
+const mergeRulesShape = {
+  branch: z.string().min(1).max(200),
+  required_checks: z.array(z.string().min(1).max(200)),
+  required_approvals: z.number().int().nonnegative(),
+  drift_check: z
+    .object({
+      enabled: z.boolean(),
+      last_success: z.string().datetime().nullable(),
+    })
+    .strict()
+    .optional(),
+};
+
+const ContainmentStateSchema = z
+  .object({
+    state: z.enum(['contained', 'open', 'unknown']),
+    enforcement: z.enum(['managed-configuration', 'hosted-environment', 'committed-settings']),
+    enforced_by: z.string().min(1).max(100),
+    detail: z.string().min(1).max(300).optional(),
+  })
+  .strict();
+
+/** How one agent environment contains a run: what holds each boundary, never its credentials. */
+const containmentShape = {
+  environment: z.string().min(1).max(100),
+  components: z
+    .object({
+      filesystem_scope: ContainmentStateSchema,
+      network_egress: ContainmentStateSchema,
+      credential_placement: ContainmentStateSchema,
+    })
+    .strict(),
+};
+
+const collectedProvenance = {
+  references: z.array(z.string().min(1)).min(1),
+  collected_at: z.string().datetime(),
+  expires_at: z.string().datetime(),
+};
+const attestedProvenance = {
+  evidence: z.string().min(1),
+  owner: z.string().min(1),
+  reviewed_at: z.string().date(),
+  expires_at: z.string().date(),
+};
+
+const CollectedMergeRulesSchema = z.object({ ...mergeRulesShape, ...collectedProvenance }).strict();
+const AttestedMergeRulesSchema = z.object({ ...mergeRulesShape, ...attestedProvenance }).strict();
+const CollectedContainmentSchema = z
+  .object({ ...containmentShape, ...collectedProvenance })
+  .strict();
+const AttestedContainmentSchema = z.object({ ...containmentShape, ...attestedProvenance }).strict();
+
+export type MergeRulesRecord = Pick<
+  z.infer<typeof CollectedMergeRulesSchema>,
+  'branch' | 'required_checks' | 'required_approvals' | 'drift_check'
+>;
+export type ContainmentRecord = Pick<
+  z.infer<typeof CollectedContainmentSchema>,
+  'environment' | 'components'
+>;
+export type CollectedRecord =
+  z.infer<typeof CollectedMergeRulesSchema> | z.infer<typeof CollectedContainmentSchema>;
+export type AttestedRecord =
+  z.infer<typeof AttestedMergeRulesSchema> | z.infer<typeof AttestedContainmentSchema>;
+
+const MethodTextSchema = z.string().min(1).max(500);
+
+/**
+ * How a Level 4 trend was measured. A reference and definitions only: no pull-request text, prompts
+ * or log content.
+ */
+export const TrendMethodSchema = z
+  .object({
+    reference: MethodTextSchema,
+    denominator: MethodTextSchema,
+    exclusions: MethodTextSchema,
+    failure_classes: MethodTextSchema,
+    unclassified_results: MethodTextSchema,
+    corrections: MethodTextSchema,
+    trial_count: z.number().int().positive(),
+    repeat_metric: MethodTextSchema.optional(),
+    grader: MethodTextSchema,
+    infrastructure_failures: MethodTextSchema,
+  })
+  .strict();
+export type TrendMethod = z.infer<typeof TrendMethodSchema>;
+
 /** Names an identity; never a credential. Presence and scope only. */
 const AuthorityIdentitySchema = z
   .string()
@@ -582,7 +828,13 @@ export const AttestedAuthoritySchema = z
 export type AttestedAuthority = z.infer<typeof AttestedAuthoritySchema>;
 
 export const AttestationFileV05Schema = targetedAttestationFileSchema('0.5.0').extend({
+  attestations: z.record(
+    AttestationControlIdV04Schema,
+    AttestationV04Schema.extend({ method: TrendMethodSchema.optional() }),
+  ),
   authority: AttestedAuthoritySchema.optional(),
+  merge_rules: z.array(AttestedMergeRulesSchema).min(1).optional(),
+  containment: z.array(AttestedContainmentSchema).min(1).optional(),
 });
 
 export const LegacyAttestationFileSchema = z.object({
@@ -590,13 +842,16 @@ export const LegacyAttestationFileSchema = z.object({
   attestations: z.record(z.string(), LegacyAttestationSchema).default({}),
 });
 
-export type Attestation =
-  z.infer<typeof AttestationSchema> | z.infer<typeof LegacyAttestationSchema>;
+export type Attestation = (
+  z.infer<typeof AttestationSchema> | z.infer<typeof LegacyAttestationSchema>
+) & { method?: TrendMethod | undefined };
 export interface AttestationFile {
   benchmark_version: string;
   target?: { repository: string };
   attestations: Record<string, Attestation>;
   authority?: AttestedAuthority | undefined;
+  merge_rules?: z.infer<typeof AttestedMergeRulesSchema>[] | undefined;
+  containment?: z.infer<typeof AttestedContainmentSchema>[] | undefined;
 }
 
 export const AgentEvidenceClaimSchema = z
@@ -640,7 +895,7 @@ export const AgentEvidenceFileSchema = z
   })
   .strict();
 
-export const AgentEvidenceClaimV03Schema = z
+const ModernClaimSchema = z
   .object({
     status: z.enum(['met', 'not_met', 'unknown']),
     scope: EvidenceScopeSchema,
@@ -650,26 +905,36 @@ export const AgentEvidenceClaimV03Schema = z
     expires_at: z.string().datetime(),
     error: z.string().min(1).nullable().default(null),
   })
-  .strict()
-  .superRefine((claim, context) => {
-    if (claim.error && claim.status !== 'unknown') {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'A claim with an error must have unknown status',
-        path: ['status'],
-      });
-    }
-    if (
-      claim.scope === 'repository' &&
-      claim.references.some((reference) => !reference.startsWith('repo:'))
-    ) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Repository claims must use repo:<tracked-path>[#Lx-Ly] references',
-        path: ['references'],
-      });
-    }
-  });
+  .strict();
+
+function refineModernClaim(
+  claim: z.infer<typeof ModernClaimSchema>,
+  context: z.RefinementCtx,
+): void {
+  if (claim.error && claim.status !== 'unknown') {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'A claim with an error must have unknown status',
+      path: ['status'],
+    });
+  }
+  if (
+    claim.scope === 'repository' &&
+    claim.references.some((reference) => !reference.startsWith('repo:'))
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Repository claims must use repo:<tracked-path>[#Lx-Ly] references',
+      path: ['references'],
+    });
+  }
+}
+
+export const AgentEvidenceClaimV03Schema = ModernClaimSchema.superRefine(refineModernClaim);
+
+export const AgentEvidenceClaimV05Schema = ModernClaimSchema.extend({
+  method: TrendMethodSchema.optional(),
+}).superRefine(refineModernClaim);
 
 function modernAgentEvidenceFileSchema<const Version extends '0.3.0' | '0.4.0' | '0.5.0'>(
   version: Version,
@@ -742,12 +1007,16 @@ export const CollectedAuthoritySchema = z
 export type CollectedAuthority = z.infer<typeof CollectedAuthoritySchema>;
 
 export const AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema('0.5.0').extend({
+  claims: z.record(z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/), AgentEvidenceClaimV05Schema),
   sessions: z.array(HarnessSessionSchema).default([]),
   authority: CollectedAuthoritySchema.optional(),
+  merge_rules: z.array(CollectedMergeRulesSchema).min(1).optional(),
+  containment: z.array(CollectedContainmentSchema).min(1).optional(),
 });
 
-export type AgentEvidenceClaim =
-  z.infer<typeof AgentEvidenceClaimSchema> | z.infer<typeof AgentEvidenceClaimV03Schema>;
+export type AgentEvidenceClaim = (
+  z.infer<typeof AgentEvidenceClaimSchema> | z.infer<typeof AgentEvidenceClaimV03Schema>
+) & { method?: TrendMethod | undefined };
 export type AgentEvidenceFile =
   | z.infer<typeof AgentEvidenceFileSchema>
   | z.infer<typeof AgentEvidenceFileV03Schema>
@@ -766,8 +1035,8 @@ export interface EvidenceResult {
   references: string[];
   /** Set when the match relies on committed agent-harness settings rather than a merge gate. */
   enforcement?: 'harness-enforced';
-  /** Set when a met result depends on agent-collected session evidence. */
-  confirmed_by?: 'agent-collected';
+  /** Set when the result depends on a session or platform record rather than on tracked files. */
+  confirmed_by?: 'agent-collected' | 'attested';
 }
 
 export interface ControlResult {
@@ -844,6 +1113,18 @@ export interface ProfileResult {
   };
 }
 
+/** A report-only observation: `unknown` means the scanner could not tell, and says why. */
+export interface FindingResult {
+  id: string;
+  title: string;
+  status: 'present' | 'absent' | 'unknown';
+  risk: string;
+  remediation: string;
+  summary: string;
+  details: string[];
+  references: string[];
+}
+
 export interface AssessmentReport {
   schema_version: '0.2.0' | '0.3.0' | '0.4.0' | '0.5.0';
   benchmark: { id: string; version: string };
@@ -878,6 +1159,8 @@ export interface AssessmentReport {
   };
   dimensions: DimensionResult[];
   controls: ControlResult[];
+  /** v0.5: shown in every report, never scored and never part of a floor. */
+  findings?: FindingResult[];
   profiles: ProfileResult[];
   readiness: { highest_profile: string | null; target_passed: boolean };
   limitations: string[];

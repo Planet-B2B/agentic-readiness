@@ -51,8 +51,9 @@ const durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
 const scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
 const scriptExtensions = ['.sh', '.bash', '.mjs', '.cjs', '.js', '.mts', '.ts', '.py'];
 
-interface Workflow {
+export interface Workflow {
   path: string;
+  on: unknown;
   triggers: Set<string>;
   jobs: Map<string, Record<string, unknown>>;
   serialised: boolean;
@@ -468,7 +469,7 @@ function jobSteps(job: Record<string, unknown>): Record<string, unknown>[] {
   });
 }
 
-function jobNeeds(job: Record<string, unknown>): string[] {
+export function jobNeeds(job: Record<string, unknown>): string[] {
   if (typeof job.needs === 'string') return [job.needs];
   if (Array.isArray(job.needs)) {
     return job.needs.filter((need): need is string => typeof need === 'string');
@@ -497,7 +498,7 @@ function githubWorkflows(providers: HarnessProviderFiles[]): {
   return { workflows, problems };
 }
 
-function parseWorkflow(file: HarnessFile): { workflow: Workflow } | { problem: string } {
+export function parseWorkflow(file: HarnessFile): { workflow: Workflow } | { problem: string } {
   let document: unknown;
   try {
     document = parse(file.text, { maxAliasCount: 50 });
@@ -513,6 +514,7 @@ function parseWorkflow(file: HarnessFile): { workflow: Workflow } | { problem: s
   return {
     workflow: {
       path: file.path,
+      on: root.on,
       triggers: workflowTriggers(root.on),
       jobs,
       serialised: root.concurrency !== undefined,

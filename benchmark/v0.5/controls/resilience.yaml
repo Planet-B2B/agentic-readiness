@@ -225,8 +225,9 @@ controls:
     risk: The same failure patterns repeat because recovery performance and residual impact are unknown.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide recovery outcome trends and a recent containment or rollback improvement driven by them.
+        prompt: Provide recovery outcome trends and a recent containment or rollback improvement driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Trend containment and recovery outcomes and feed them into autonomy and tool design.

@@ -75,8 +75,9 @@ controls:
     risk: Test count and coverage rise while meaningful defects still escape.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide verification outcome trends by task class and a recent test-strategy improvement driven by them.
+        prompt: Provide verification outcome trends by task class and a recent test-strategy improvement driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Trend escaped defects and signal quality, then invest in the weakest verification layers.

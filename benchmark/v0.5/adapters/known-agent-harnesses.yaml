@@ -219,6 +219,53 @@ extensions:
         .cursor/skills/**/*.md,
         .opencode/**/*.md,
       ]
+  - control_id: ADRB-GOV-005
+    evidence_index: 0
+    covers:
+      [
+        '**/AGENTS.override.md',
+        '**/CLAUDE.md',
+        '**/GEMINI.md',
+        '**/.claude/**',
+        '**/.codex/**',
+        '**/.cursor/**',
+        '**/.gemini/**',
+        '**/.opencode/**',
+        .cursorrules,
+        .github/agents/**,
+        .github/copilot-instructions.md,
+        .github/instructions/**,
+        .github/prompts/**,
+        '**/.mcp.json',
+        .vscode/mcp.json,
+        opencode.json,
+        opencode.jsonc,
+      ]
+  - control_id: ADRB-SEC-007
+    evidence_index: 0
+    containment_harnesses:
+      - id: claude-code
+        name: Claude Code
+        contract_source: https://code.claude.com/docs/en/settings-reference
+        contract_reviewed: '2026-12-25'
+        settings_files:
+          - path: .claude/settings.json
+            format: json
+            keys:
+              filesystem_scope: [sandbox.enabled, sandbox.filesystem]
+              network_egress: [sandbox.network]
+              credential_placement: [sandbox.credentials]
+      - id: codex
+        name: Codex
+        contract_source: https://developers.openai.com/codex/agent-approvals-security
+        contract_reviewed: '2026-12-25'
+        settings_files:
+          - path: .codex/config.toml
+            format: toml
+            keys:
+              filesystem_scope: [sandbox_mode, default_permissions]
+              network_egress: [sandbox_workspace_write.network_access, features.network_proxy]
+              credential_placement: [shell_environment_policy]
   - control_id: ADRB-LRN-001
     evidence_index: 0
     patterns: [.claude/memory/**, .codex/memory/**, .cursor/memory/**, .opencode/memory/**]
@@ -353,3 +400,48 @@ extensions:
         rule_files:
           - pattern: .codex/rules/*.rules
             format: codex-prefix-rules
+finding_extensions:
+  - finding_id: guidance-over-load-limit
+    guidance_limits:
+      - id: codex
+        name: Codex
+        contract_source: https://developers.openai.com/codex/guides/agents-md
+        contract_reviewed: '2026-12-25'
+        file_names: [AGENTS.override.md, AGENTS.md]
+        max_bytes: 32768
+        limit_setting:
+          path: .codex/config.toml
+          format: toml
+          key: project_doc_max_bytes
+  - finding_id: prose-only-guidance-pointer
+    guidance_entries:
+      - id: claude-code
+        name: Claude Code
+        contract_source: https://code.claude.com/docs/en/memory
+        contract_reviewed: '2026-12-25'
+        entry_files: [CLAUDE.md, .claude/CLAUDE.md]
+        import_syntax: at-path
+        max_import_depth: 4
+  - finding_id: tool-server-unpinned-or-inline-secret
+    tool_server_files:
+      - pattern: '**/.mcp.json'
+        format: json
+        servers_key: mcpServers
+      - pattern: .cursor/mcp.json
+        format: json
+        servers_key: mcpServers
+      - pattern: .vscode/mcp.json
+        format: json
+        servers_key: servers
+      - pattern: .vscode/mcp.json
+        format: json
+        servers_key: mcpServers
+      - pattern: .gemini/settings.json
+        format: json
+        servers_key: mcpServers
+      - pattern: opencode.json
+        format: json
+        servers_key: mcp
+      - pattern: .codex/config.toml
+        format: toml
+        servers_key: mcp_servers

@@ -193,3 +193,27 @@ scoring:
   maximum_score: 40
   readiness_method: non-compensating-floors
   attestation_counts_as_verified: false
+
+findings:
+  - id: draft-skipped-required-check
+    type: draft_skipped_check
+    title: A required check skips draft pull requests
+    risk: Agents open drafts, so the check first reports after the pull request leaves draft, or a skipped job counts as a pass.
+    remediation: Run required checks on draft pull requests too, or keep a check that must wait out of the required set until it runs.
+    declarations: [.agentic/merge-rules.yaml]
+  - id: guidance-over-load-limit
+    type: guidance_load_limit
+    title: Always-loaded guidance is larger than a harness loads
+    risk: The end of the guidance is dropped without a warning, so agents miss rules the repository relies on.
+    remediation: Move detail into files that load on demand and keep the always-loaded guidance under the limit.
+  - id: prose-only-guidance-pointer
+    type: guidance_pointer
+    title: A harness entry file names the canonical guidance only in prose
+    risk: The harness loads its entry file but not the guidance it mentions, so an agent works without it unless it decides to open the file.
+    remediation: Import or link the canonical guidance in the form the harness resolves, or remove the entry file where the harness reads the canonical file directly.
+    canonical_guidance: [AGENTS.md, .ai/AGENTS.md]
+  - id: tool-server-unpinned-or-inline-secret
+    type: tool_server_definitions
+    title: A tracked tool-server definition runs an unpinned package or carries an inline secret
+    risk: Opening the project can start whatever version was published last, and a committed secret is readable by everyone with access to the repository.
+    remediation: Pin every tool-server package to an exact version or digest, pass secrets by reference to the environment, and rotate any secret that was committed.

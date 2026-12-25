@@ -73,8 +73,9 @@ controls:
     risk: Knowledge grows without evidence that it changes agent behavior.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide recurring-error and knowledge-quality trends plus a recent curation improvement driven by them.
+        prompt: Provide recurring-error and knowledge-quality trends plus a recent curation improvement driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Measure whether promoted knowledge prevents repeated mistakes and prioritize weak guidance.

@@ -9,16 +9,25 @@ import type {
   AttestedAuthority,
   Benchmark,
   CollectedAuthority,
+  CollectedRecord,
+  ContainmentRecord,
   Control,
   ControlResult,
   DimensionId,
   HarnessSession,
   DimensionResult,
   Level,
+  MergeRulesRecord,
   ProfileResult,
 } from './schema.js';
 import { looksLikeCredential } from './authority.js';
-import { evaluateControl, type AuthorityContext } from './evidence.js';
+import {
+  evaluateControl,
+  repositoryFileReader,
+  type AuthorityContext,
+  type PlatformRecords,
+} from './evidence.js';
+import { evaluateFindings } from './findings.js';
 import {
   createRepositoryContext,
   normalizeRepositoryTarget,
@@ -197,6 +206,7 @@ export async function assess(
   await validateAgentEvidence(benchmark, catalog, context, options.agentEvidence ?? null, now);
 
   const authority = authorityContext(benchmark, profileId, options);
+  const records = platformRecords(options, now);
   const controls = await Promise.all(
     catalog.map(async (control) =>
       evaluateControl(
@@ -207,9 +217,17 @@ export async function assess(
         now,
         harnessSessions(options.agentEvidence ?? null),
         authority,
+        records,
       ),
     ),
   );
+  const findings = benchmark.findings
+    ? await evaluateFindings(
+        benchmark.findings,
+        repositoryFileReader(context),
+        records.mergeRules.records,
+      )
+    : undefined;
   const warnings = [...(options.warnings ?? [])];
   if (modernEvidence) {
     if (scope === 'tracked' && context.metadata.tracked_tree_dirty) {
@@ -220,6 +238,8 @@ export async function assess(
     const hasActiveSupplementalEvidence =
       authority?.collected != null ||
       authority?.attested != null ||
+      records.mergeRules.source !== null ||
+      records.containment.source !== null ||
       controls.some(
         ({ agent_evidence: agentEvidence, attestation }) =>
           agentEvidence !== null || attestation !== null,
@@ -295,6 +315,7 @@ export async function assess(
     },
     dimensions,
     controls,
+    ...(findings ? { findings } : {}),
     profiles,
     readiness: { highest_profile: highestProfile, target_passed: targetPassed },
     limitations: [
@@ -309,6 +330,11 @@ export async function assess(
           ]
         : []),
       'Agent-collected evidence and human attestations are reported separately and are not independently verified.',
+      ...(findings
+        ? [
+            'Report-only findings are observations from tracked files. They never change a control, the score or a readiness floor.',
+          ]
+        : []),
       'This assessment does not grant production access, deployment authority, or certification.',
     ],
   };
@@ -337,7 +363,8 @@ function validateAttestations(
     throw new Error('Attestation target does not match the assessed repository');
   }
   if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
-  rejectProfileBoundAttestations(catalog, attestations);
+  validateAttestedRecords(attestations, now);
+  rejectRecordOnlyAttestations(catalog, attestations);
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
@@ -366,6 +393,11 @@ function collectedAuthority(evidence: AgentEvidenceFile | null): CollectedAuthor
   return evidence && 'authority' in evidence ? (evidence.authority ?? null) : null;
 }
 
+function collectedRecords(evidence: AgentEvidenceFile): CollectedRecord[] {
+  if (!('sessions' in evidence)) return [];
+  return [...(evidence.merge_rules ?? []), ...(evidence.containment ?? [])];
+}
+
 function authorityContext(
   benchmark: Benchmark,
   profileId: string,
@@ -381,8 +413,95 @@ function authorityContext(
   };
 }
 
-/** A profile-bound control is judged from the authority record, never from a status attestation. */
-function rejectProfileBoundAttestations(catalog: Control[], attestations: AttestationFile): void {
+type PlatformRecordSource = Exclude<PlatformRecords['mergeRules']['source'], null>;
+
+/** Active records of one kind: every one must agree, whichever side it came from. */
+function activeRecords<Entry extends { expires_at: string }>(
+  collected: Entry[] | undefined,
+  attested: Entry[] | undefined,
+  now: Date,
+): { records: Entry[]; source: PlatformRecordSource | null } {
+  const active = (entries: Entry[] | undefined) =>
+    (entries ?? []).filter(({ expires_at: expiry }) => new Date(expiry) >= now);
+  const fromCollector = active(collected);
+  const fromOwner = active(attested);
+  const ownerOnly = fromOwner.length > 0 ? 'attested' : null;
+  return {
+    records: [...fromCollector, ...fromOwner],
+    source: fromCollector.length > 0 ? 'agent-collected' : ownerOnly,
+  };
+}
+
+function platformRecords(
+  options: { attestations?: AttestationFile | null; agentEvidence?: AgentEvidenceFile | null },
+  now: Date,
+): PlatformRecords {
+  const evidence = options.agentEvidence ?? null;
+  const collected = evidence && 'sessions' in evidence ? evidence : null;
+  return {
+    mergeRules: activeRecords<MergeRulesRecord & { expires_at: string }>(
+      collected?.merge_rules,
+      options.attestations?.merge_rules,
+      now,
+    ),
+    containment: activeRecords<ContainmentRecord & { expires_at: string }>(
+      collected?.containment,
+      options.attestations?.containment,
+      now,
+    ),
+  };
+}
+
+function validateAttestedRecords(attestations: AttestationFile, now: Date): void {
+  const records = [...(attestations.merge_rules ?? []), ...(attestations.containment ?? [])];
+  for (const record of records) {
+    const label = `The attested ${recordLabel(record)}`;
+    refuseCredentials(label, record);
+    if (new Date(`${record.reviewed_at}T00:00:00.000Z`) > now) {
+      throw new Error(`${label} has a future review date`);
+    }
+    if ([record.owner, record.evidence].some((value) => /^\s*TODO(?:\b|:)/i.test(value))) {
+      throw new Error(`${label} contains unresolved TODO evidence`);
+    }
+  }
+}
+
+function validateCollectedRecords(records: CollectedRecord[], now: Date): void {
+  for (const record of records) {
+    const label = `The agent-collected ${recordLabel(record)}`;
+    refuseCredentials(label, record);
+    if (new Date(record.collected_at) > new Date(record.expires_at)) {
+      throw new Error(`${label} expires before it was collected`);
+    }
+    if (new Date(record.collected_at) > now) {
+      throw new Error(`${label} has a future collection timestamp`);
+    }
+    if (record.references.some((reference) => reference.startsWith('TODO'))) {
+      throw new Error(`${label} contains unresolved TODO evidence`);
+    }
+  }
+}
+
+function recordLabel(record: MergeRulesRecord | ContainmentRecord): string {
+  return 'branch' in record
+    ? `merge-rules record for ${record.branch}`
+    : `containment record for ${record.environment}`;
+}
+
+/** A containment record says where credentials are placed, never what they are. */
+function refuseCredentials(label: string, record: MergeRulesRecord | ContainmentRecord): void {
+  if ('branch' in record) return;
+  const stated = Object.values(record.components).flatMap(({ enforced_by: name, detail }) => [
+    name,
+    detail ?? '',
+  ]);
+  if (stated.flatMap((text) => text.split(/\s+/)).some(looksLikeCredential)) {
+    throw new Error(`${label} must describe containment, never carry a credential value`);
+  }
+}
+
+/** These controls are judged from a structured record, never from a status attestation. */
+function rejectRecordOnlyAttestations(catalog: Control[], attestations: AttestationFile): void {
   const profileBound = catalog.find(
     ({ id, evidence }) =>
       id in attestations.attestations && evidence.some(({ type }) => type === 'authority_matrix'),
@@ -390,6 +509,15 @@ function rejectProfileBoundAttestations(catalog: Control[], attestations: Attest
   if (profileBound) {
     throw new Error(
       `${profileBound.id} is judged per profile from the authority record; attest the authority record instead of a status`,
+    );
+  }
+  const recordOnly = catalog.find(
+    ({ id, evidence }) =>
+      id in attestations.attestations && evidence.every(({ type }) => type === 'containment'),
+  );
+  if (recordOnly) {
+    throw new Error(
+      `${recordOnly.id} is judged from containment records; attest a containment record instead of a status`,
     );
   }
 }
@@ -473,14 +601,17 @@ async function validateAgentEvidence(
   const controls = new Map(catalog.map((control) => [control.id, control]));
   const authority = collectedAuthority(evidence);
   if (authority) validateCollectedAuthority(benchmark, authority, now);
+  const records = collectedRecords(evidence);
+  validateCollectedRecords(records, now);
   if (
     (Object.keys(evidence.claims).length > 0 ||
       harnessSessions(evidence).length > 0 ||
+      records.length > 0 ||
       authority !== null) &&
     (evidence.collector.name.startsWith('TODO') || evidence.collector.version.startsWith('TODO'))
   ) {
     throw new Error(
-      'Agent evidence with claims, sessions or an authority record must identify the collector name and version',
+      'Agent evidence with claims, sessions or records must identify the collector name and version',
     );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {

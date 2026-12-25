@@ -4,6 +4,7 @@ import type {
   AuthorityProfileResult,
   ControlResult,
   EvidenceScope,
+  FindingResult,
 } from './schema.js';
 
 const statusIcon: Record<ControlResult['status'], string> = {
@@ -37,7 +38,9 @@ function references(values: string[]): string {
 }
 
 function evidenceLabel(evidence: ControlResult['evidence'][number]): string {
-  if (!evidence.enforcement) return '';
+  if (!evidence.enforcement) {
+    return evidence.confirmed_by ? ` (${evidence.confirmed_by} record)` : '';
+  }
   if (evidence.confirmed_by) {
     return ` (${evidence.enforcement}, confirmed by ${evidence.confirmed_by} session evidence)`;
   }
@@ -200,6 +203,31 @@ function authorityLines(control: ControlResult): string[] {
   ];
 }
 
+const findingLabels: Record<FindingResult['status'], string> = {
+  present: 'FOUND',
+  absent: 'NOT FOUND',
+  unknown: 'UNKNOWN',
+};
+
+/** Every finding is listed, so a clear result is as visible as a reported one. */
+function findingLines(findings: FindingResult[] | undefined): string[] {
+  if (!findings) return [];
+  return [
+    '',
+    '## Report-only findings',
+    '',
+    '> Findings never change a control, the score or a readiness floor.',
+    '',
+    ...findings.flatMap((finding) => [
+      `- **${findingLabels[finding.status]}: ${finding.title}** (\`${finding.id}\`). ${sentence(finding.summary)}`,
+      ...finding.details.map((detail) => `  - ${safeText(detail)}`),
+      ...(finding.status === 'present'
+        ? [`  - Risk: ${finding.risk}`, `  - Improve: ${finding.remediation}`]
+        : []),
+    ]),
+  ];
+}
+
 export function toMarkdown(report: AssessmentReport): string {
   const showCheckSummary = ['0.4.0', '0.5.0'].includes(report.benchmark.version);
   const target = report.profiles.find(({ id }) => id === report.target.profile);
@@ -233,9 +261,10 @@ export function toMarkdown(report: AssessmentReport): string {
   );
   const outcomeControls = requiredControls.filter((control) => controlScope(control) === 'outcome');
   const repositoryOnlyBaseline = !report.controls.some(
-    ({ agent_evidence: agentEvidence, attestation, authority }) =>
+    ({ agent_evidence: agentEvidence, attestation, authority, evidence }) =>
       agentEvidence !== null ||
       attestation !== null ||
+      evidence.some(({ confirmed_by: confirmedBy }) => confirmedBy !== undefined) ||
       (authority?.actions.some(({ platform_source: source }) => source !== null) ?? false),
   );
   const resolvedEvidence =
@@ -300,6 +329,7 @@ export function toMarkdown(report: AssessmentReport): string {
   }
 
   for (const control of report.controls) lines.push(...authorityLines(control));
+  lines.push(...findingLines(report.findings));
 
   lines.push('', '## Established controls', '');
   if (established.length === 0) {

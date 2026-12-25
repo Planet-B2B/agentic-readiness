@@ -3531,20 +3531,6 @@ const v05ChangedControls = [
   'ADRB-SEC-007',
 ];
 const v05VocabularyControls = ['ADRB-TST-003'];
-// Controls whose v0.5 rules benchmark/v0.5 implements so far; the rest still carry v0.4 rules there.
-const v05ImplementedControls = [
-  'ADRB-CTX-003',
-  'ADRB-ENV-003',
-  'ADRB-ENV-005',
-  'ADRB-ENV-006',
-  'ADRB-GOV-006',
-  'ADRB-LRN-003',
-  'ADRB-RES-002',
-  'ADRB-RES-005',
-  'ADRB-SEC-008',
-  'ADRB-SPC-003',
-  'ADRB-TST-003',
-];
 const v05Findings = [
   'draft-skipped-required-check',
   'guidance-over-load-limit',
@@ -3782,23 +3768,18 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(mismatches).toEqual([]);
   }, 120_000);
 
-  it('reaches the expected v0.5 result for every control whose v0.5 rules are implemented', async () => {
-    const implemented = new Set(v05ImplementedControls);
-    const cases = (await loadCalibrationCases())
-      .map(({ calibration }) => calibration)
-      .filter((calibration) =>
-        Object.keys(calibration.expected['v0.5'].controls ?? {}).some((id) => implemented.has(id)),
-      );
-    expect(cases.length).toBeGreaterThan(17);
-    expect(await v05ControlMismatches(cases, implemented)).toEqual([]);
-  }, 120_000);
+  it('reaches the expected v0.5 controls, findings and readiness for every case', async () => {
+    const cases = (await loadCalibrationCases()).map(({ calibration }) => calibration);
+    expect(cases.length).toBeGreaterThanOrEqual(61);
+    expect(await v05Mismatches(cases)).toEqual([]);
+  }, 180_000);
 
   it('keeps the v0.5 CI evidence rules narrow at their edges', async () => {
-    expect(await v05ControlMismatches(v05EdgeCases, new Set(v05ImplementedControls))).toEqual([]);
+    expect(await v05Mismatches(v05EdgeCases)).toEqual([]);
   }, 60_000);
 
   it('judges a harness preflight by its blocking effect, entry paths and session evidence', async () => {
-    expect(await v05ControlMismatches(v05HarnessEdgeCases, new Set(['ADRB-ENV-006']))).toEqual([]);
+    expect(await v05Mismatches(v05HarnessEdgeCases)).toEqual([]);
   }, 60_000);
 
   it('judges CI agent run caps, the decision at a cap and round gates on loop triggers', async () => {
@@ -3825,9 +3806,7 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
   });
 
   it('judges agent authority per action from platform records and confirmed harness rules', async () => {
-    expect(await v05ControlMismatches(v05AuthorityEdgeCases, new Set(['ADRB-SEC-008']))).toEqual(
-      [],
-    );
+    expect(await v05Mismatches(v05AuthorityEdgeCases)).toEqual([]);
   }, 60_000);
 
   it('judges agent authority separately for every readiness profile', async () => {
@@ -3959,10 +3938,7 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
   });
 });
 
-async function v05ControlMismatches(
-  cases: CalibrationCase[],
-  implemented: Set<string>,
-): Promise<string[]> {
+async function v05Mismatches(cases: CalibrationCase[]): Promise<string[]> {
   const { benchmark, controls } = await loadBenchmark(v05Root);
   const mismatches: string[] = [];
   for (const calibration of cases) {
@@ -3980,7 +3956,6 @@ async function v05ControlMismatches(
         },
       );
       for (const [id, status] of Object.entries(calibration.expected['v0.5'].controls ?? {})) {
-        if (!implemented.has(id)) continue;
         const actual = controlStatus(report, id);
         if (actual?.status !== status) {
           const summaries = actual?.evidence.map(({ summary }) => summary).join(' | ');
@@ -3989,9 +3964,34 @@ async function v05ControlMismatches(
           );
         }
       }
+      mismatches.push(...v05OutcomeMismatches(calibration, report));
     } finally {
       await rm(repository, { recursive: true, force: true });
     }
+  }
+  return mismatches;
+}
+
+/** Compares the expected report-only findings and readiness with the report. */
+function v05OutcomeMismatches(
+  { id, expected }: CalibrationCase,
+  report: Awaited<ReturnType<typeof assess>>,
+): string[] {
+  const { findings, readiness } = expected['v0.5'];
+  const reported = new Map((report.findings ?? []).map((finding) => [finding.id, finding]));
+  const expectedFindings = [
+    ...(findings?.present ?? []).map((finding) => [finding, 'present'] as const),
+    ...(findings?.absent ?? []).map((finding) => [finding, 'absent'] as const),
+  ];
+  const mismatches = expectedFindings.flatMap(([finding, status]) => {
+    const actual = reported.get(finding);
+    return actual?.status === status
+      ? []
+      : [`${id}: ${finding} expected ${status}, got ${actual?.status}: ${actual?.summary}`];
+  });
+  const outcome = report.readiness.target_passed ? 'passes' : 'fails';
+  if (readiness && outcome !== readiness) {
+    mismatches.push(`${id}: readiness expected ${readiness}, got ${outcome}`);
   }
   return mismatches;
 }
@@ -4001,8 +4001,8 @@ const v05CorpusReference = 'https://example.invalid/acme/repository/settings';
 
 /**
  * Turns a case's agent-collected records into the v0.5 agent evidence the scanner reads: session
- * records, the platform authority matrix, and GOV-006 and RES-005 claims derived from the
- * identity and run-cap facts.
+ * records, the platform authority matrix, the live merge rules, and GOV-003, GOV-006 and RES-005
+ * claims derived from the merge-rule, identity and run-cap facts.
  */
 function v05AgentEvidence(
   calibration: CalibrationCase,
@@ -4018,7 +4018,8 @@ function v05AgentEvidence(
   const authority = platform.find(({ claims }) => 'actions' in claims);
   const identity = platform.find(({ claims }) => 'agent_identity_distinct_from_operator' in claims);
   const runCaps = platform.find(({ claims }) => 'managed_run_caps' in claims);
-  if (sessions.length === 0 && !authority && !identity && !runCaps) return null;
+  const mergeRules = platform.find(({ claims }) => 'live_rules_match_contract' in claims);
+  if (sessions.length === 0 && !authority && !identity && !runCaps && !mergeRules) return null;
   const gitHead = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
@@ -4030,7 +4031,9 @@ function v05AgentEvidence(
     claims: {
       ...(identity ? { 'ADRB-GOV-006': v05IdentityClaim(identity) } : {}),
       ...(runCaps ? { 'ADRB-RES-005': v05RunCapClaim(runCaps) } : {}),
+      ...(mergeRules ? { 'ADRB-GOV-003': v05MergeProtectionClaim(mergeRules) } : {}),
     },
+    ...(mergeRules ? { merge_rules: [v05MergeRulesRecord(calibration, mergeRules)] } : {}),
     sessions: sessions.map(({ collected_at: collectedAt, expires_at: expiresAt, claims }) => ({
       collected_at: collectedAt,
       expires_at: expiresAt,
@@ -4086,25 +4089,112 @@ function v05RunCapClaim({
   };
 }
 
-/** Turns a case's attested authority matrix into a v0.5 attestation file. */
+/** The branch protection a case takes for granted; the record beside it holds the exact rules. */
+function v05MergeProtectionClaim({
+  collected_at: collectedAt,
+  expires_at: expiresAt,
+}: CalibrationEvidence) {
+  return {
+    status: 'met',
+    scope: 'platform',
+    summary: 'The branch is protected, needs a human review and records every bypass',
+    references: [`${v05CorpusReference}/branches`],
+    collected_at: collectedAt,
+    expires_at: expiresAt,
+  };
+}
+
+/** The live rules repeat the case's contract, or differ from it in one check. */
+function v05MergeRulesRecord(
+  calibration: CalibrationCase,
+  { claims, collected_at: collectedAt, expires_at: expiresAt }: CalibrationEvidence,
+) {
+  const contractText = z.string().parse(calibration.files['.github/branch-rules.yml']);
+  const contract = z
+    .object({
+      branch: z.string(),
+      required_checks: z.array(z.string()),
+      required_approvals: z.number(),
+    })
+    .parse(parse(contractText));
+  return {
+    branch: contract.branch,
+    required_checks:
+      claims.live_rules_match_contract === true
+        ? contract.required_checks
+        : contract.required_checks.slice(1),
+    required_approvals: contract.required_approvals,
+    drift_check: {
+      enabled: claims.drift_workflow_enabled,
+      last_success: claims.drift_workflow_last_success,
+    },
+    references: [`${v05CorpusReference}/branches`],
+    collected_at: collectedAt,
+    expires_at: expiresAt,
+  };
+}
+
+/** Turns a case's attested authority matrix or containment facts into a v0.5 attestation file. */
 function v05Attestations(calibration: CalibrationCase): AttestationFile | null {
-  const attested = (calibration.evidence ?? []).find(
-    ({ source, claims }) => source === 'attested' && 'actions' in claims,
-  );
-  if (!attested) return null;
+  const attested = (calibration.evidence ?? []).filter(({ source }) => source === 'attested');
+  const authority = attested.find(({ claims }) => 'actions' in claims);
+  const containment = attested.find(({ claims }) => 'network_egress' in claims);
+  if (!authority && !containment) return null;
   return AttestationFileV05Schema.parse({
     benchmark_version: '0.5.0',
     target: { repository: 'https://example.invalid/acme/repository.git' },
     attestations: {},
-    authority: {
-      agent_identity: attested.claims.agent_identity,
-      actions: attested.claims.actions,
-      evidence: v05CorpusReference,
-      owner: 'Repository administrators',
-      reviewed_at: attested.collected_at.slice(0, 10),
-      expires_at: attested.expires_at.slice(0, 10),
-    },
+    ...(authority
+      ? {
+          authority: {
+            agent_identity: authority.claims.agent_identity,
+            actions: authority.claims.actions,
+            ...v05AttestedProvenance(authority),
+          },
+        }
+      : {}),
+    ...(containment
+      ? {
+          containment: [
+            {
+              environment: 'every declared agent environment',
+              components: v05ContainmentComponents(containment),
+              ...v05AttestedProvenance(containment),
+            },
+          ],
+        }
+      : {}),
   });
+}
+
+function v05AttestedProvenance({
+  collected_at: collectedAt,
+  expires_at: expiresAt,
+}: CalibrationEvidence) {
+  return {
+    evidence: v05CorpusReference,
+    owner: 'Repository administrators',
+    reviewed_at: collectedAt.slice(0, 10),
+    expires_at: expiresAt.slice(0, 10),
+  };
+}
+
+function v05ContainmentComponents({ claims }: CalibrationEvidence) {
+  const facts = z
+    .record(z.string(), z.object({ enforced_by: z.string(), state: z.string() }))
+    .parse(claims);
+  return Object.fromEntries(
+    Object.entries(facts).map(([component, { enforced_by: enforcedBy, state }]) => [
+      component,
+      {
+        state: state === 'unrestricted' ? 'open' : 'contained',
+        enforcement:
+          enforcedBy === 'hosted environment' ? 'hosted-environment' : 'managed-configuration',
+        enforced_by: enforcedBy,
+        detail: state,
+      },
+    ]),
+  );
 }
 
 const v05NodeWorkflow = (steps: string): string =>

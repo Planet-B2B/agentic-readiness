@@ -19,6 +19,9 @@ import {
   LegacyControlFileSchema,
   dimensionIds,
   type AgentEvidenceFile,
+  type ContainmentHarness,
+  type GuidanceEntry,
+  type GuidanceLimit,
   type Harness,
   type PermissionHarness,
   type RunCapHarness,
@@ -80,6 +83,7 @@ function applyDetectorAdapter(
       `Detector adapter ${adapter.id} targets ${adapter.benchmark_version}, not ${benchmark.version}`,
     );
   }
+  applyFindingExtensions(benchmark, adapter);
   if (adapter.ci_invocation_grammar) {
     for (const control of controls) {
       for (const check of control.evidence) {
@@ -128,6 +132,14 @@ function applyDetectorAdapter(
         );
       }
       check.files = [...new Set([...check.files, ...extension.files])];
+    }
+    if (extension.covers) {
+      if (check.type !== 'ownership_map' || !check.covers) {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add covered paths to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.covers = [...new Set([...check.covers, ...extension.covers])];
     }
     if (extension.terms) {
       if (check.type !== 'content_terms') {
@@ -260,6 +272,26 @@ function applyDetectorAdapter(
         extension.run_cap_harnesses,
       );
     }
+    if (extension.containment_harnesses) {
+      if (check.type !== 'containment') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add containment harnesses to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.harnesses = mergeHarnesses(
+        adapter.id,
+        check.harnesses,
+        extension.containment_harnesses,
+      );
+    }
+    if (extension.declarations) {
+      if (check.type !== 'merge_rules') {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add declaration files to ${control.id} evidence ${extension.evidence_index}`,
+        );
+      }
+      check.declarations = [...new Set([...check.declarations, ...extension.declarations])];
+    }
     if (extension.action_commands) {
       if (check.type !== 'harness_config') {
         throw new Error(
@@ -275,7 +307,42 @@ function applyDetectorAdapter(
   }
 }
 
-function mergeHarnesses<Entry extends Harness | PermissionHarness | RunCapHarness>(
+/** Findings are declared once in the benchmark; adapters add the vendor files and limits they read. */
+function applyFindingExtensions(benchmark: Benchmark, adapter: DetectorAdapter): void {
+  for (const extension of adapter.finding_extensions) {
+    const finding = benchmark.findings?.find(({ id }) => id === extension.finding_id);
+    if (!finding) {
+      throw new Error(
+        `Detector adapter ${adapter.id} references unknown finding ${extension.finding_id}`,
+      );
+    }
+    finding.declarations = [...new Set([...finding.declarations, ...extension.declarations])];
+    finding.ci_files = [...new Set([...finding.ci_files, ...extension.ci_files])];
+    finding.guidance_limits = mergeHarnesses(
+      adapter.id,
+      finding.guidance_limits,
+      extension.guidance_limits,
+    );
+    finding.guidance_entries = mergeHarnesses(
+      adapter.id,
+      finding.guidance_entries,
+      extension.guidance_entries,
+    );
+    finding.tool_server_files = uniqueByJson([
+      ...finding.tool_server_files,
+      ...extension.tool_server_files,
+    ]);
+    finding.package_launchers = uniqueByJson([
+      ...finding.package_launchers,
+      ...extension.package_launchers,
+    ]);
+  }
+}
+
+type DeclaredHarness =
+  Harness | PermissionHarness | RunCapHarness | ContainmentHarness | GuidanceLimit | GuidanceEntry;
+
+function mergeHarnesses<Entry extends DeclaredHarness>(
   adapterId: string,
   current: Entry[],
   added: Entry[],
@@ -548,7 +615,71 @@ function validateAuthorityActions(benchmark: Benchmark, controlId: string): void
   }
 }
 
+/** Later evidence rules in a published catalog would change what its historical scores mean. */
+function refuseV05RulesInOlderCatalogs(benchmark: Benchmark, controls: Control[]): void {
+  if (ciCommandV05Versions.has(benchmark.version)) return;
+  const refuse = (subject: string) => {
+    throw new Error(
+      `${subject} introduced in v0.5, which would change benchmark ${benchmark.version}`,
+    );
+  };
+  if (benchmark.findings) refuse('The benchmark declares report-only findings');
+  for (const control of controls) {
+    if (control.requires_method) refuse(`${control.id} requires a trend method, a rule`);
+    for (const check of control.evidence) {
+      if (check.type === 'merge_rules' || check.type === 'containment') {
+        refuse(`${control.id} uses the ${check.type} evidence type`);
+      }
+      if (check.type === 'ownership_map' && check.covers) {
+        refuse(`${control.id} uses ownership path coverage`);
+      }
+      if (check.type === 'content_groups' && check.groups.some((group) => group.allow_negated)) {
+        refuse(`${control.id} counts negated statements, a rule`);
+      }
+    }
+  }
+}
+
+/** A platform record decides its check, so a status claim alone must not be able to replace it. */
+function validateRecordChecks(control: Control): void {
+  const recordChecks = control.evidence.filter(
+    ({ type }) => type === 'merge_rules' || type === 'containment',
+  );
+  if (recordChecks.length === 0) return;
+  const others = control.evidence.filter((check) => !recordChecks.includes(check));
+  const claimable = control.allow_agent_evidence || control.allow_attestation;
+  if (
+    recordChecks.length > 1 ||
+    control.evidence_mode !== 'all' ||
+    others.some(({ type }) => type !== 'manual') ||
+    claimable !== others.length > 0
+  ) {
+    throw new Error(
+      `${control.id} must combine one platform record check with manual checks only, and accept claims only for those`,
+    );
+  }
+}
+
+function validateFindings(benchmark: Benchmark): void {
+  const findings = benchmark.findings ?? [];
+  if (new Set(findings.map(({ id }) => id)).size !== findings.length) {
+    throw new Error('Benchmark declares duplicate findings');
+  }
+  const needs = {
+    draft_skipped_check: ['declarations', 'ci_files'],
+    guidance_load_limit: ['guidance_limits'],
+    guidance_pointer: ['canonical_guidance', 'guidance_entries'],
+    tool_server_definitions: ['tool_server_files', 'package_launchers'],
+  } as const;
+  for (const finding of findings) {
+    const missing = needs[finding.type].find((field) => finding[field].length === 0);
+    if (missing) throw new Error(`Finding ${finding.id} has no ${missing}; add an adapter`);
+  }
+}
+
 export function validateCatalog(benchmark: Benchmark, controls: Control[]): void {
+  refuseV05RulesInOlderCatalogs(benchmark, controls);
+  validateFindings(benchmark);
   const ids = new Set<string>();
   for (const control of controls) {
     if (ids.has(control.id)) throw new Error(`Duplicate control id: ${control.id}`);
@@ -588,6 +719,7 @@ export function validateCatalog(benchmark: Benchmark, controls: Control[]): void
     if (control.evidence.some(({ type }) => type === 'authority_matrix')) {
       validateAuthorityMatrix(benchmark, control);
     }
+    validateRecordChecks(control);
     if (control.evidence_mode === 'any' && control.evidence.length < 2) {
       throw new Error(`${control.id} uses alternative evidence without multiple evidence checks`);
     }

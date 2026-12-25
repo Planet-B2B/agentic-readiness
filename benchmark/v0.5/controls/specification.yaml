@@ -60,8 +60,9 @@ controls:
     risk: Specification ceremony grows without reducing misunderstanding or rework.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide specification-related rework or ambiguity trends and a recent process change driven by them.
+        prompt: Provide specification-related rework or ambiguity trends and a recent process change driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Classify rework causes and evolve specification practices using outcome evidence.

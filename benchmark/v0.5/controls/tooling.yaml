@@ -53,7 +53,7 @@ controls:
     evidence:
       - type: manual
         scope: platform
-        prompt: Show technical least-privilege enforcement, authorization tests, validation, audit records, and fail-closed behavior for high-impact tools.
+        prompt: Show technical least-privilege enforcement, authorization tests, validation, audit records, and fail-closed behavior for high-impact tools. For tool servers the repository ships, show that requested scopes are minimised and that the server never passes a client's token through to another service.
     remediation: Enforce scoped credentials, authorization, schema validation, audit logging, and deny-by-default behavior.
   - id: ADRB-TOL-004
     level: 4
@@ -62,8 +62,9 @@ controls:
     risk: Tooling quality and risky workarounds remain anecdotal until an incident occurs.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide tool reliability trends and a recent tool or fallback improvement driven by them.
+        prompt: Provide tool reliability trends and a recent tool or fallback improvement driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Trend tool outcomes by task and risk class and improve weak or bypassed interfaces.

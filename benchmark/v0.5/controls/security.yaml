@@ -107,16 +107,13 @@ controls:
   - id: ADRB-SEC-007
     level: 3
     title: Untrusted agent-input safeguards are enforced
-    outcome: The harness bounds untrusted content and prompt-borne instructions with enforced isolation, validation, or tested handling.
+    outcome: Every agent environment contains untrusted content and prompt-borne instructions through an enforced filesystem scope, network egress limit and credential placement, each reported separately.
     risk: Repository, issue, tool, or retrieved content can redirect an agent beyond the authorized task and authority.
-    allow_attestation: true
-    allow_agent_evidence: true
-    agent_evidence_scopes: [repository, platform, organization]
     evidence:
-      - type: manual
+      - type: containment
         scope: organization
-        prompt: Show the untrusted-input boundaries and recent mechanical tests or enforcement evidence for prompt injection, sandbox escape, or unauthorized tool instructions.
-    remediation: Define untrusted-input boundaries and enforce them with sandboxing, validation, allowlists, or adversarial tests appropriate to the harness.
+        prompt: For each environment agents run in, record whether filesystem scope, network egress and credential placement are contained, and which managed configuration or hosted environment enforces each. Committed harness settings are defaults, not enforcement. Never record credential values.
+    remediation: Limit what an agent can write, which hosts it can reach and where credentials are placed, through managed configuration or the hosted environment instead of settings the machine can override, and record the evidence for every agent environment.
   - id: ADRB-SEC-005
     level: 3
     title: High-impact agent actions are technically gated
@@ -149,8 +146,9 @@ controls:
     risk: Controls appear complete while effectiveness against real failure modes remains unknown.
     allow_attestation: true
     allow_agent_evidence: true
+    requires_method: true
     evidence:
       - type: manual
         scope: outcome
-        prompt: Provide agent-security outcome trends or exercise results and a recent control change driven by them.
+        prompt: Provide agent-security outcome trends or exercise results and a recent control change driven by them. Cite the measurement method, covering the denominator, exclusions, failure classes, unclassified results, corrections, trial count, pass@k or pass^k where runs repeat, grader type and calibration, and how infrastructure failures are separated.
     remediation: Run adversarial exercises, trend security outcomes, and update boundaries from the results.

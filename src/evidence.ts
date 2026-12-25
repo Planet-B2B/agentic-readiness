@@ -1,65 +1,34 @@
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
-import { basename, resolve, sep } from 'node:path';
+import { resolve, sep } from 'node:path';
 import fg from 'fast-glob';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
 import { evaluateAuthority, type AuthorityInput, type PermissionRuleFile } from './authority.js';
+import { evaluateContainment } from './containment.js';
+import type { FileReader } from './findings.js';
+import { evaluateMergeRules } from './mergerules.js';
 import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
 import { evaluateRunCaps, runCapScriptPaths } from './runcaps.js';
+import { ownershipCoverage, ownershipEntries } from './ownership.js';
 import { generatedEvidenceIgnores, type RepositoryContext } from './repository.js';
 import type {
   AgentEvidenceClaim,
   Attestation,
   AttestationFile,
+  ContainmentRecord,
   Control,
   ControlResult,
   EvidenceCheck,
   EvidenceResult,
   EvidenceScope,
   HarnessSession,
+  MergeRulesRecord,
 } from './schema.js';
 
 const maxContentFileBytes = 512_000;
 const maxContentFiles = 250;
 const maxContentTotalBytes = 5_000_000;
-const namedOwnerRolePattern = /^(.{2,80})\s+(?:team|owners?|reviewers?|maintainers?)$/i;
-const ownerRoleAssignmentPattern = /^(?:owner|reviewer|maintainer|team)\s*[:=-]\s*(.{2,80})$/i;
-const repositoryWideOwnershipTargets = new Set([
-  'all files',
-  'default',
-  'entire repository',
-  'global',
-  'repo',
-  'repository',
-  'root',
-]);
-const namedOwnershipTargetPrefixes = new Set(['area', 'component', 'module', 'path', 'scope']);
-const placeholderOwnerValues = new Set([
-  'tbd',
-  'to be assigned',
-  'to be determined',
-  'not assigned',
-  'unassigned',
-  'n/a',
-  'na',
-  'not applicable',
-  'none',
-  'no owner',
-  'no owners',
-  'no designated owner',
-  'no designated owners',
-  'without owner',
-  'without owners',
-  'without a owner',
-  'without an owner',
-  'without a owners',
-  'without an owners',
-  'nobody',
-  'unknown',
-  'pending',
-  'vacant',
-]);
 const semanticPlaceholderQualifiers = [
   'n/a',
   'none',
@@ -231,6 +200,7 @@ async function evaluateOwnershipMap(
   context: RepositoryContext,
   check: Extract<EvidenceCheck, { type: 'ownership_map' }>,
 ): Promise<EvidenceResult> {
+  if (check.covers) return evaluateOwnershipCoverage(context, check, check.covers);
   const files = await readSearchableFiles(context, check.patterns);
   const inspected = files.map(({ path, text }) => ({
     path,
@@ -247,297 +217,52 @@ async function evaluateOwnershipMap(
   );
 }
 
-function ownershipEntries(path: string, text: string): number {
-  const name = basename(path).toLowerCase();
-  const lines = text.split(/\r?\n/).map((line) => line.trim());
-
-  if (name === 'codeowners') {
-    return lines
-      .filter((line) => !line.startsWith('#'))
-      .filter((line) => {
-        const fields = line.split(/\s+/);
-        const inlineComment = fields.findIndex(
-          (field, index) => index > 0 && field.startsWith('#'),
-        );
-        const ownerFields = fields.slice(1, inlineComment < 0 ? undefined : inlineComment);
-        return (
-          ownerFields.length > 0 &&
-          isCodeownersTarget(fields[0] ?? '') &&
-          ownerFields.every((field) => isOwnerHandle(field) || isExactEmailContact(field))
-        );
-      }).length;
+/** v0.5: every tracked path the check covers needs an owner under the map's matching rules. */
+async function evaluateOwnershipCoverage(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'ownership_map' }>,
+  covers: string[],
+): Promise<EvidenceResult> {
+  const covered = await coveredPaths(context, covers);
+  if (covered.length === 0) {
+    return result(
+      check.type,
+      check.scope,
+      'not_met',
+      'No tracked agent-configuration path was found for the ownership map to cover',
+      [],
+    );
   }
-
-  if (['owners', 'owners.md', 'maintainers', 'maintainers.md'].includes(name)) {
-    return conventionalOwnershipEntries(activeOwnershipLines(lines));
-  }
-
-  const contentLines = activeOwnershipLines(lines);
-  return markdownOwnershipRows(contentLines) + explicitOwnershipMappings(contentLines);
-}
-
-function conventionalOwnershipEntries(lines: string[]): number {
-  const listEntries = lines.filter(isConventionalOwnerListEntry).length;
-  return listEntries + markdownOwnershipRows(lines) + explicitOwnershipMappings(lines);
-}
-
-function activeOwnershipLines(lines: string[]): string[] {
-  const active: string[] = [];
-  let inactiveHeadingLevel: number | null = null;
-  for (const line of lines) {
-    const section = ownershipSectionState(line, inactiveHeadingLevel);
-    if (section.handled) {
-      inactiveHeadingLevel = section.inactiveHeadingLevel;
-      active.push('');
-      continue;
-    }
-    if (inactiveHeadingLevel === null) active.push(line);
-  }
-  return active;
-}
-
-interface OwnershipSectionState {
-  handled: boolean;
-  inactiveHeadingLevel: number | null;
-}
-
-function ownershipSectionState(
-  line: string,
-  inactiveHeadingLevel: number | null,
-): OwnershipSectionState {
-  const heading = markdownHeading(line);
-  if (heading) {
-    if (inactiveHeadingLevel !== null && heading.level > inactiveHeadingLevel) {
-      return { handled: true, inactiveHeadingLevel };
-    }
-    return {
-      handled: true,
-      inactiveHeadingLevel: inactiveOwnershipTitle(heading.title) ? heading.level : null,
-    };
-  }
-  const plainHeading = plainOwnershipHeading(line);
-  if (!plainHeading) return { handled: false, inactiveHeadingLevel };
-  if (inactiveHeadingLevel !== null && inactiveHeadingLevel <= 6) {
-    return { handled: true, inactiveHeadingLevel };
-  }
-  return {
-    handled: true,
-    inactiveHeadingLevel: inactiveOwnershipTitle(plainHeading) ? 7 : null,
-  };
-}
-
-function inactiveOwnershipTitle(value: string): boolean {
-  return /\b(?:former|inactive|past|retired)\b/i.test(value);
-}
-
-function plainOwnershipHeading(line: string): string | null {
-  if (!line.endsWith(':') || line.includes('@')) return null;
-  const title = line.slice(0, -1).trim();
-  return /^[a-z][a-z0-9 &/_-]{1,80}$/i.test(title) ? title : null;
-}
-
-function markdownHeading(line: string): { level: number; title: string } | null {
-  let level = 0;
-  while (level < 6 && line[level] === '#') level += 1;
-  if (level === 0 || !/\s/.test(line[level] ?? '')) return null;
-  const title = line.slice(level).trim();
-  return title.length > 0 ? { level, title } : null;
-}
-
-function markdownOwnershipRows(lines: string[]): number {
-  let entries = 0;
-  for (let index = 0; index < lines.length - 2; index += 1) {
-    const columns = ownershipTableColumns(lines[index] ?? '', lines[index + 1] ?? '');
-    if (!columns) continue;
-    entries += countOwnershipTableRows(lines, index + 2, columns);
-  }
-  return entries;
-}
-
-interface OwnershipTableColumns {
-  count: number;
-  owner: number;
-  scope: number;
-}
-
-function ownershipTableColumns(
-  headerLine: string,
-  separatorLine: string,
-): OwnershipTableColumns | null {
-  const header = markdownCells(headerLine);
-  const separator = markdownCells(separatorLine);
-  if (header.length < 2 || separator.length !== header.length) return null;
-  if (!separator.every((cell) => /^:?-{3,}:?$/.test(cell))) return null;
-  const scope = header.findIndex((cell) =>
-    /\b(path|component|module|area|scope|repository)\b/i.test(cell),
-  );
-  const owner = header.findIndex((cell) => /\b(owner|reviewer|maintainer|team)\b/i.test(cell));
-  return scope < 0 || owner < 0 ? null : { count: header.length, owner, scope };
-}
-
-function countOwnershipTableRows(
-  lines: string[],
-  start: number,
-  columns: OwnershipTableColumns,
-): number {
-  let entries = 0;
-  for (let index = start; index < lines.length; index += 1) {
-    const row = markdownCells(lines[index] ?? '');
-    if (row.length !== columns.count) break;
-    const scope = row[columns.scope] ?? '';
-    const owner = row[columns.owner] ?? '';
-    if (isOwnershipTableTarget(scope) && isOwnerReference(owner)) entries += 1;
-  }
-  return entries;
-}
-
-function isOwnershipTableTarget(value: string): boolean {
-  const target = value.trim();
-  if (isOwnershipTarget(target)) return true;
-  const firstSpace = target.indexOf(' ');
-  const prefix = firstSpace > 0 ? target.slice(0, firstSpace).toLowerCase() : '';
-  if (namedOwnershipTargetPrefixes.has(prefix)) return false;
-  if (/^(?:\.{0,2}\/|\/)/.test(target) || /[/*]/.test(target)) return false;
-  return (
-    !isPlaceholderOwner(target) &&
-    target.length >= 2 &&
-    target.length <= 100 &&
-    /^[a-z0-9][a-z0-9 _-]*$/i.test(target)
+  const files = await readSearchableFiles(context, check.patterns, undefined, true);
+  const { sources, unowned } = ownershipCoverage(files, covered);
+  const decidedBy = sources.length > 0 ? ` under ${sources.join(', ')}` : '';
+  const owned = `${covered.length - unowned.length}/${covered.length} tracked agent-configuration path(s) have a named owner${decidedBy}`;
+  return result(
+    check.type,
+    check.scope,
+    unowned.length === 0 ? 'met' : 'not_met',
+    unowned.length === 0 ? owned : `${owned}; without an owner: ${limitedList(unowned, 10)}`,
+    unowned.length === 0 ? sources : unowned,
   );
 }
 
-function markdownCells(line: string): string[] {
-  if (!line.includes('|')) return [];
-  return line
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim());
-}
-
-function explicitOwnershipMappings(lines: string[]): number {
-  return lines.filter((line) => {
-    const mapping = parseOwnershipMapping(line);
-    if (!mapping) return false;
-    const { owner, target } = mapping;
-    return isOwnershipTarget(target) && isOwnerReference(owner);
-  }).length;
-}
-
-function isOwnershipTarget(value: string): boolean {
-  const target = value.trim();
-  if (repositoryWideOwnershipTargets.has(target.toLowerCase())) return true;
-  const firstSpace = target.indexOf(' ');
-  if (firstSpace > 0) {
-    const prefix = target.slice(0, firstSpace).toLowerCase();
-    if (namedOwnershipTargetPrefixes.has(prefix)) {
-      const namedScope = target.slice(firstSpace + 1);
-      return !isPlaceholderOwner(namedScope) && /[a-z0-9_-]/i.test(namedScope);
-    }
-  }
-  if (/^(?:\.{0,2}\/|\/)/.test(target) || /[/*]/.test(target)) {
-    return /[a-z0-9_-]/i.test(target.replace(/^\.{0,2}\//, ''));
-  }
-  return /^[a-z0-9_.-]+\.[a-z0-9]{1,10}$/i.test(target);
-}
-
-function isCodeownersTarget(value: string): boolean {
-  const target = value.trim();
-  if (['*', '**', '/*', '/**'].includes(target)) return true;
-  return (
-    target.length > 0 &&
-    target.length <= 200 &&
-    !target.startsWith('!') &&
-    !target.includes('@') &&
-    /^[^\s]+$/.test(target) &&
-    /[a-z0-9_]/i.test(target)
-  );
-}
-
-function parseOwnershipMapping(line: string): { owner: string; target: string } | null {
-  const normalized = line.replace(/^[-*]\s*/, '').trim();
-  const separators = ['=>', '->', ':'];
-  const separator = separators
-    .map((value) => ({ index: normalized.indexOf(value), value }))
-    .filter(({ index }) => index > 0)
-    .sort((left, right) => left.index - right.index)[0];
-  if (!separator) return null;
-  const target = normalized.slice(0, separator.index).trim();
-  const owner = normalized.slice(separator.index + separator.value.length).trim();
-  if (target.length === 0 || target.length > 100 || owner.length === 0 || owner.length > 120) {
-    return null;
-  }
-  return { owner, target };
-}
-
-function isOwnerReference(value: string): boolean {
-  const normalized = value
-    .replace(/^[-*]\s*/, '')
-    .replace(/[*_`]/g, '')
-    .trim();
-  if (isPlaceholderOwner(normalized) || hasNegativeOwnerAssignment(normalized)) return false;
-  if (isDirectOwnerContact(normalized)) return true;
-  const namedRole = namedOwnerRolePattern.exec(normalized);
-  if (namedRole) return isNamedOwnerIdentity(namedRole[1] ?? '');
-  const roleAssignment = ownerRoleAssignmentPattern.exec(normalized);
-  return roleAssignment ? isNamedOwnerIdentity(roleAssignment[1] ?? '') : false;
-}
-
-function isConventionalOwnerListEntry(value: string): boolean {
-  const normalized = value.replace(/^[-*]\s*/, '').trim();
-  return !hasNegativeOwnerAssignment(normalized) && isDirectOwnerContact(normalized);
-}
-
-function isDirectOwnerContact(value: string): boolean {
-  const namedEmail = /^([^<>]+?)\s*<([^<>\s]+)>$/.exec(value.trim());
-  if (namedEmail) {
-    return isNamedOwnerIdentity(namedEmail[1] ?? '') && isExactEmailContact(namedEmail[2] ?? '');
-  }
-  const contacts = value
-    .replace(/\band\b/gi, ' ')
-    .split(/[\s,&]+/)
-    .filter(Boolean);
-  return (
-    contacts.length > 0 &&
-    contacts.every((contact) => isOwnerHandle(contact) || isExactEmailContact(contact))
-  );
-}
-
-function isOwnerHandle(value: string): boolean {
-  return /^@[a-z0-9][a-z0-9_/-]*$/i.test(value);
-}
-
-function isExactEmailContact(value: string): boolean {
-  if (/\s/.test(value)) return false;
-  const at = value.indexOf('@');
-  if (at <= 0 || at !== value.lastIndexOf('@')) return false;
-  const domain = value.slice(at + 1);
-  const dot = domain.indexOf('.');
-  return dot > 0 && dot < domain.length - 1 && !domain.endsWith('.');
-}
-
-function isNamedOwnerIdentity(value: string): boolean {
-  const normalized = value.trim();
-  return (
-    !isPlaceholderOwner(normalized) &&
-    !hasNegativeOwnerAssignment(normalized) &&
-    /^[a-z0-9][a-z0-9 ._/-]{1,79}$/i.test(normalized)
-  );
-}
-
-function hasNegativeOwnerAssignment(value: string): boolean {
-  const inactiveRole = /\b(?:former|inactive|retired|unassigned|vacant|deprecated)\b/i.test(value);
-  const absentRole =
-    /\b(?:no|without)\s+(?:designated\s+)?(?:owner|maintainer|reviewer|team)s?\b/i.test(value);
-  return inactiveRole || absentRole;
-}
-
-function isPlaceholderOwner(value: string): boolean {
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
-  return (
-    placeholderOwnerValues.has(normalized) ||
-    (normalized.length > 0 && normalized.replaceAll('-', '').length === 0)
-  );
+/** Lists tracked links too: repointing an agent-configuration link changes what agents read. */
+async function coveredPaths(context: RepositoryContext, patterns: string[]): Promise<string[]> {
+  const entries = await fg(patterns, {
+    cwd: context.metadata.root,
+    dot: true,
+    onlyFiles: false,
+    objectMode: true,
+    unique: true,
+    followSymbolicLinks: false,
+    ignore: generatedEvidenceIgnores,
+  });
+  return entries
+    .filter(({ dirent }) => !dirent.isDirectory())
+    .map(({ path }) => path)
+    .filter((path) => context.includedPaths === null || context.includedPaths.has(path))
+    .filter((path) => !context.excludedPaths.has(path))
+    .sort();
 }
 
 async function readSearchableFiles(
@@ -556,6 +281,16 @@ async function readSearchableFiles(
   const read = readSearchableFilesUncached(context, patterns, maxFilesPerPattern, preserveCase);
   cache.set(key, read);
   return read;
+}
+
+/** File access for report-only findings, under the same limits as scored evidence. */
+export function repositoryFileReader(context: RepositoryContext): FileReader {
+  const read = async (patterns: string[]) =>
+    patterns.length > 0 ? readSearchableFiles(context, patterns, undefined, true) : [];
+  return {
+    matching: read,
+    exactly: async (paths) => read(paths.map((path) => fg.escapePath(path))),
+  };
 }
 
 async function readSearchableFilesUncached(
@@ -759,18 +494,24 @@ async function evaluateContentGroups(
   );
 }
 
+type ContentGroup = Extract<EvidenceCheck, { type: 'content_groups' }>['groups'][number];
+
+function lineMatchesGroup(line: string, group: ContentGroup): boolean {
+  return group.terms.some((term) =>
+    group.allow_negated ? containsStatedTerm(line, term) : containsPositiveTerm(line, term),
+  );
+}
+
 function strongestGroupMatch(
   text: string,
-  groups: Array<{ id: string; terms: string[] }>,
+  groups: ContentGroup[],
   minGroups: number,
   maxSpanLines?: number,
 ): { matchedGroups: string[]; qualifies: boolean } {
   if (!maxSpanLines) {
     const lines = text.split(/\r?\n/);
     const matchedGroups = groups
-      .filter(({ terms }) =>
-        terms.some((term) => lines.some((line) => containsPositiveTerm(line, term))),
-      )
+      .filter((group) => lines.some((line) => lineMatchesGroup(line, group)))
       .map(({ id }) => id);
     return { matchedGroups, qualifies: matchedGroups.length >= minGroups };
   }
@@ -780,8 +521,8 @@ function strongestGroupMatch(
   let strongestGroups: string[] = [];
 
   const update = (line: string, direction: 1 | -1) => {
-    groups.forEach(({ terms }, index) => {
-      if (terms.some((term) => containsPositiveTerm(line, term))) {
+    groups.forEach((group, index) => {
+      if (lineMatchesGroup(line, group)) {
         groupCounts[index] = (groupCounts[index] ?? 0) + direction;
       }
     });
@@ -3234,23 +2975,33 @@ function containsTerm(text: string, term: string): boolean {
 }
 
 function containsPositiveTerm(text: string, term: string): boolean {
-  const pattern = termPattern(term);
-  const expression = new RegExp(`(^|[^a-z0-9])(${pattern})(?=$|[^a-z0-9])`, 'gi');
-  for (const match of text.matchAll(expression)) {
-    const termStart = match.index + (match[1]?.length ?? 0);
-    const prefix = containingClausePrefix(text, termStart);
-    const suffix = containingClauseSuffix(text, termStart + (match[2]?.length ?? 0));
-    if (
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) =>
       !hasNegativePrefix(prefix) &&
       !hasNegativeSuffix(suffix) &&
       !hasExplicitlyUnboundedQualifier(prefix, suffix) &&
       !hasPlaceholderQualifier(prefix, suffix) &&
-      !hasNonHumanAuthorityPrefix(prefix, term)
-    ) {
-      return true;
-    }
-  }
-  return false;
+      !hasNonHumanAuthorityPrefix(prefix, term),
+  );
+}
+
+/** A statement about the term, affirmed or negated, that is not left as a placeholder. */
+function containsStatedTerm(text: string, term: string): boolean {
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) => !hasPlaceholderQualifier(prefix, suffix),
+  );
+}
+
+function termOccurrences(text: string, term: string): Array<{ prefix: string; suffix: string }> {
+  const pattern = termPattern(term);
+  const expression = new RegExp(`(^|[^a-z0-9])(${pattern})(?=$|[^a-z0-9])`, 'gi');
+  return [...text.matchAll(expression)].map((match) => {
+    const termStart = match.index + (match[1]?.length ?? 0);
+    return {
+      prefix: containingClausePrefix(text, termStart),
+      suffix: containingClauseSuffix(text, termStart + (match[2]?.length ?? 0)),
+    };
+  });
 }
 
 function hasExplicitlyUnboundedQualifier(prefix: string, suffix: string): boolean {
@@ -3406,7 +3157,63 @@ function result(
 /** Evidence a check may need beyond the repository: active session records and the clock. */
 interface CheckSupplement {
   sessions: HarnessSession[];
+  records: PlatformRecords;
   now: Date;
+}
+
+/** Active platform records and the weakest provenance behind each kind. */
+export interface PlatformRecords {
+  mergeRules: { records: MergeRulesRecord[]; source: 'agent-collected' | 'attested' | null };
+  containment: { records: ContainmentRecord[]; source: 'agent-collected' | 'attested' | null };
+}
+
+export const noPlatformRecords: PlatformRecords = {
+  mergeRules: { records: [], source: null },
+  containment: { records: [], source: null },
+};
+
+async function evaluateMergeRulesCheck(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'merge_rules' }>,
+  { records, now }: CheckSupplement,
+): Promise<EvidenceResult> {
+  const outcome = evaluateMergeRules({
+    contractFiles: await readSearchableFiles(context, check.declarations, undefined, true),
+    records: records.mergeRules.records,
+    now,
+  });
+  return recordResult(check, outcome, records.mergeRules.source);
+}
+
+async function evaluateContainmentCheck(
+  context: RepositoryContext,
+  check: Extract<EvidenceCheck, { type: 'containment' }>,
+  { records }: CheckSupplement,
+): Promise<EvidenceResult> {
+  const paths = check.harnesses.flatMap(({ settings_files: files }) =>
+    files.map(({ path }) => fg.escapePath(path)),
+  );
+  const outcome = evaluateContainment({
+    records: records.containment.records,
+    harnesses: check.harnesses,
+    settingsFiles:
+      paths.length > 0 ? await readSearchableFiles(context, paths, undefined, true) : [],
+  });
+  return recordResult(check, outcome, records.containment.source);
+}
+
+/** An unresolved check names what to collect; a resolved one names where its record came from. */
+function recordResult(
+  check: Extract<EvidenceCheck, { type: 'merge_rules' | 'containment' }>,
+  outcome: { status: EvidenceResult['status']; summary: string; references: string[] },
+  source: 'agent-collected' | 'attested' | null,
+): EvidenceResult {
+  const summary =
+    outcome.status === 'unknown' ? `${outcome.summary}. ${check.prompt}` : outcome.summary;
+  return {
+    ...result(check.type, check.scope, outcome.status, summary, outcome.references),
+    ...(source && outcome.status !== 'unknown' ? { confirmed_by: source } : {}),
+  };
 }
 
 async function evaluateHarnessConfig(
@@ -3507,6 +3314,10 @@ async function evaluateCheck(
       return evaluateHarnessConfig(context, check, supplement);
     case 'max_bytes':
       return evaluateMaxBytes(context, check);
+    case 'merge_rules':
+      return evaluateMergeRulesCheck(context, check, supplement);
+    case 'containment':
+      return evaluateContainmentCheck(context, check, supplement);
     case 'authority_matrix':
     case 'manual':
       return result(check.type, check.scope, 'unknown', check.prompt, []);
@@ -3615,6 +3426,26 @@ function activeAgentEvidence(
   if (!claim || !control.allow_agent_evidence) return null;
   if (new Date(claim.expires_at) < now) return null;
   return claim;
+}
+
+/** v0.5: a trend reported as met without its measurement method leaves the control unresolved. */
+function lacksMethod(control: Control, claim: Attestation | AgentEvidenceClaim | null): boolean {
+  return control.requires_method === true && claim?.status === 'met' && !claim.method;
+}
+
+function measuredClaim<Claim extends Attestation | AgentEvidenceClaim>(
+  control: Control,
+  claim: Claim | null,
+): Claim | null {
+  return claim && lacksMethod(control, claim) ? { ...claim, status: 'unknown' } : claim;
+}
+
+function withMissingMethodNote(evidence: EvidenceResult): EvidenceResult {
+  if (evidence.type !== 'manual') return evidence;
+  return {
+    ...evidence,
+    summary: `The supplied claim cites no measurement method, so the trend stays unknown. ${evidence.summary}`,
+  };
 }
 
 interface ControlResolution {
@@ -3794,12 +3625,35 @@ function decisiveAlternativeConfidence(
   return 'none';
 }
 
+/**
+ * A platform record is judged by the scanner, so a status claim can add to it but never replace
+ * it: a failed or missing record decides the control before any claim is read.
+ */
+function platformRecordResolution(
+  control: Control,
+  evidence: EvidenceResult[],
+  attestation: Attestation | null,
+  agentEvidence: AgentEvidenceClaim | null,
+): ControlResolution | null {
+  const record = evidence.find(({ type }) => type === 'merge_rules' || type === 'containment');
+  if (!record) return null;
+  if (record.status === 'unknown') return { confidence: 'none', status: 'unknown' };
+  const confidence = record.confirmed_by ?? 'none';
+  if (record.status === 'not_met') return { confidence, status: 'not_met' };
+  if (control.evidence.length === 1) return { confidence, status: 'met' };
+  return (
+    supplementalResolution(attestation, agentEvidence) ?? { confidence: 'none', status: 'unknown' }
+  );
+}
+
 function resolveControl(
   control: Control,
   evidence: EvidenceResult[],
   attestation: Attestation | null,
   agentEvidence: AgentEvidenceClaim | null,
 ): ControlResolution {
+  const recorded = platformRecordResolution(control, evidence, attestation, agentEvidence);
+  if (recorded) return recorded;
   const checksPassed = evidenceChecksPass(control, evidence);
   if (repositoryEvidencePasses(control, evidence, checksPassed)) {
     return { confidence: 'repository-detected', status: 'met' };
@@ -3825,18 +3679,25 @@ export async function evaluateControl(
   now = new Date(),
   sessions: HarnessSession[] = [],
   authority: AuthorityContext | null = null,
+  records: PlatformRecords = noPlatformRecords,
 ): Promise<ControlResult> {
+  const supplement: CheckSupplement = { sessions, records, now };
   if (control.evidence.some(({ type }) => type === 'authority_matrix')) {
-    return evaluateAuthorityControl(context, control, authority, { sessions, now });
+    return evaluateAuthorityControl(context, control, authority, supplement);
   }
-  const evidence = await Promise.all(
-    control.evidence.map(async (check) =>
-      evaluateCheck(context, check, control.id, { sessions, now }),
-    ),
-  );
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);
-  const { confidence, status } = resolveControl(control, evidence, attestation, agentEvidence);
+  const unmeasured = [attestation, agentEvidence].some((claim) => lacksMethod(control, claim));
+  const checked = await Promise.all(
+    control.evidence.map(async (check) => evaluateCheck(context, check, control.id, supplement)),
+  );
+  const evidence = unmeasured ? checked.map(withMissingMethodNote) : checked;
+  const { confidence, status } = resolveControl(
+    control,
+    evidence,
+    measuredClaim(control, attestation),
+    measuredClaim(control, agentEvidence),
+  );
 
   return {
     id: control.id,

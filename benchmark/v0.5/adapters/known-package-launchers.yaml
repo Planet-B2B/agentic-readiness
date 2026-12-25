@@ -1,0 +1,88 @@
+id: known-package-launchers
+benchmark_version: 0.5.0
+finding_extensions:
+  - finding_id: tool-server-unpinned-or-inline-secret
+    package_launchers:
+      - executable: npx
+        ecosystem: npm
+        package_options: [-p, --package]
+        options_with_values: [-c, --call, -w, --workspace, --registry]
+      - executable: npm
+        subcommands: [exec]
+        ecosystem: npm
+        package_options: [-p, --package]
+        options_with_values: [-c, --call, -w, --workspace, --registry]
+      - executable: pnpm
+        subcommands: [dlx]
+        ecosystem: npm
+        package_options: [--package]
+        options_with_values: [--registry]
+      - executable: yarn
+        subcommands: [dlx]
+        ecosystem: npm
+        package_options: [-p, --package]
+      - executable: bunx
+        ecosystem: npm
+        package_options: [-p, --package]
+      - executable: bun
+        subcommands: [x]
+        ecosystem: npm
+        package_options: [-p, --package]
+      - executable: uvx
+        ecosystem: python
+        package_options: [--from]
+        options_with_values:
+          &uv_options [
+            -p,
+            --python,
+            --with,
+            --index,
+            --index-url,
+            --extra-index-url,
+            --directory,
+            --env-file,
+          ]
+      - executable: uv
+        subcommands: [tool, run]
+        ecosystem: python
+        package_options: [--from]
+        options_with_values: *uv_options
+      - executable: pipx
+        subcommands: [run]
+        ecosystem: python
+        package_options: [--spec]
+        options_with_values: [--python, --index-url, --pip-args]
+      - executable: docker
+        subcommands: [run]
+        ecosystem: container
+        options_with_values:
+          &container_options [
+            -e,
+            --env,
+            --env-file,
+            -v,
+            --volume,
+            --mount,
+            -p,
+            --publish,
+            -w,
+            --workdir,
+            -u,
+            --user,
+            --name,
+            --network,
+            --net,
+            --entrypoint,
+            -l,
+            --label,
+            --platform,
+            --add-host,
+            -m,
+            --memory,
+            --cpus,
+            --pull,
+          ]
+      - executable: podman
+        subcommands: [run]
+        ecosystem: container
+        options_with_values: *container_options

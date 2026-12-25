@@ -373,7 +373,7 @@ function commandRuleMatcher(rule: string): (command: string) => boolean {
 }
 
 /** Glob-style `*` matching without building a regular expression from tracked text. */
-function wildcardMatch(pattern: string, text: string): boolean {
+export function wildcardMatch(pattern: string, text: string): boolean {
   let patternIndex = 0;
   let textIndex = 0;
   let starIndex = -1;
