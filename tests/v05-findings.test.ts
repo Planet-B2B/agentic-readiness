@@ -76,6 +76,16 @@ describe('draft-skipped required checks', () => {
     expect(draftSkippedChecks(files, ['lint']).issues).toHaveLength(1);
   });
 
+  it('pairs each pull request event only with its own activity types', () => {
+    const condition =
+      "github.event_name == 'pull_request' && github.event.action == 'synchronize' || !github.event.pull_request.draft";
+    const files = jobs(
+      `  lint:\n    if: ${condition}\n    steps: [{ run: npm run lint }]\n`,
+      'on:\n  pull_request: { types: [opened] }\n  pull_request_target: { types: [synchronize] }',
+    );
+    expect(draftSkippedChecks(files, ['lint']).issues).toHaveLength(1);
+  });
+
   it('does not report a job that no pull request starts', () => {
     const files = jobs(
       "  publish:\n    if: github.event_name == 'push'\n    steps: [{ run: npm publish }]\n",
@@ -301,7 +311,7 @@ describe('tool-server definitions', () => {
     format: 'json',
     servers_key: 'mcpServers',
   };
-  const inspect = (server: Record<string, unknown>) =>
+  const inspectServer = (server: Record<string, unknown>) =>
     inspectToolServers(
       [
         {
@@ -311,7 +321,9 @@ describe('tool-server definitions', () => {
         },
       ],
       launchers,
-    ).issues.map((issue) => issue.replace('.mcp.json server "tracker" ', ''));
+    );
+  const inspect = (server: Record<string, unknown>) =>
+    inspectServer(server).issues.map((issue) => issue.replace('.mcp.json server "tracker" ', ''));
   const digest = `sha256:${'a'.repeat(64)}`;
 
   it.each([
@@ -321,6 +333,9 @@ describe('tool-server definitions', () => {
     ['npm through an option', 'npx', ['-y', '--package=server', 'start-server']],
     ['npm through a shell', 'sh', ['-c', 'exec npx -y server']],
     ['npm through cmd', 'cmd', ['/c', 'npx.cmd', 'server']],
+    ['npm through env options', 'env', ['-u', 'DEBUG', 'CI=1', 'npx', 'server@latest']],
+    ['npm through other wrappers', 'nice', ['-n', '5', 'timeout', '1h', 'npx', 'server']],
+    ['npm later in a shell command', 'bash', ['-lc', 'cd tools && npx server']],
     ['python without a version', 'uv', ['tool', 'run', '--python', '3.12', 'server']],
     ['python with a range', 'uv', ['tool', 'run', '--from', 'server>=1.0', 'start']],
     ['a container without a tag', 'docker', ['run', '-i', '-e', 'MODE', 'example/server']],
@@ -377,6 +392,17 @@ describe('tool-server definitions', () => {
     ],
   ])('accepts %s', (_name, server) => {
     expect(inspect(server)).toEqual([]);
+  });
+
+  it.each([
+    ['an unknown option of a wrapper', 'env', ['--frob', 'npx', 'server']],
+    ['a command line in one option', 'env', ['-S', 'npx server']],
+    ['a shell command it cannot read', 'sh', ['-c', 'npx "server']],
+  ])('says that it cannot follow %s', (_name, command, args) => {
+    expect(inspectServer({ command, args })).toMatchObject({
+      issues: [],
+      problems: ['.mcp.json server "tracker" hides the command it runs'],
+    });
   });
 
   it('reports a file it cannot read instead of calling it clear', () => {

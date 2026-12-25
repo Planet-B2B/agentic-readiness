@@ -46,7 +46,6 @@ const loopEvents = new Set([
   'workflow_run',
 ]);
 
-const durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
 const scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
 const scriptExtensions = ['.sh', '.bash', '.mjs', '.cjs', '.js', '.mts', '.ts', '.py'];
 
@@ -322,14 +321,10 @@ function runCaps(job: Record<string, unknown>, launch: Launch): Caps {
 }
 
 /** Caps the launch itself carries: a `timeout` wrapper or a harness cap argument. */
-function launchCaps({ harness, words, index, timeouts, step }: Launch): string[] {
+function launchCaps({ harness, words, index, timeLimited, step }: Launch): string[] {
   if (words === null) return [...new Set(actionCaps(harness, step))];
   const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
-  // A duration of zero switches the limit off.
-  const timed = timeouts.some(
-    (duration) => durationToken.test(duration) && Number.parseFloat(duration) > 0,
-  );
-  return [...new Set([...(timed ? ['a timeout wrapper'] : []), ...caps])];
+  return [...new Set([...(timeLimited ? ['a timeout wrapper'] : []), ...caps])];
 }
 
 /** Cap arguments in the action inputs that the adapter says are passed on as arguments. */

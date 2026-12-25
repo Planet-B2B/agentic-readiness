@@ -24,6 +24,12 @@ const draftActivity = ['opened', 'synchronize'];
 
 const draftState = 'github.event.pull_request.draft';
 
+/** One way a pull request can start a workflow while it is a draft. */
+interface DraftStart {
+  event: string;
+  action: string;
+}
+
 /** Why a job does not run on drafts, or a note that its condition could not be decided. */
 type DraftSkip = { skips: string } | { undecided: string } | null;
 
@@ -52,9 +58,13 @@ function addSkippedJobs(
   requiredChecks: string[],
 ): void {
   const types = activityTypes(workflow);
-  const restart = types.includes('ready_for_review') ? '' : ', and leaving draft does not start it';
+  const starts = [...types].flatMap(([event, actions]) =>
+    draftActivity.filter((action) => actions.includes(action)).map((action) => ({ event, action })),
+  );
+  const restarts = [...types.values()].some((actions) => actions.includes('ready_for_review'));
+  const restart = restarts ? '' : ', and leaving draft does not start it';
   for (const [jobId, job] of workflow.jobs) {
-    const skip = draftSkip(workflow, jobId, types, new Set());
+    const skip = draftSkip(workflow, jobId, starts, new Set());
     if (skip === null) continue;
     if ('undecided' in skip) {
       report.problems.push(`${path} job "${jobId}" ${skip.undecided}`);
@@ -71,41 +81,39 @@ function addSkippedJobs(
   }
 }
 
-function activityTypes(workflow: Workflow): string[] {
+/** The activity types each pull request event of a workflow starts it on. */
+function activityTypes(workflow: Workflow): Map<string, string[]> {
   const events = asRecord(workflow.on);
-  const declared = pullRequestEvents.flatMap((event) => {
-    if (!workflow.triggers.has(event)) return [];
-    const types = asRecord(events?.[event])?.types;
-    if (typeof types === 'string') return [types];
-    return Array.isArray(types) ? types.map(String) : defaultActivityTypes;
-  });
-  return [...new Set(declared)];
+  const started = pullRequestEvents.filter((event) => workflow.triggers.has(event));
+  return new Map(
+    started.map((event) => {
+      const types = asRecord(events?.[event])?.types;
+      if (typeof types === 'string') return [event, [types]];
+      return [event, Array.isArray(types) ? types.map(String) : defaultActivityTypes];
+    }),
+  );
 }
 
 function draftSkip(
   workflow: Workflow,
   jobId: string,
-  types: string[],
+  starts: DraftStart[],
   visiting: Set<string>,
 ): DraftSkip {
-  const actions = draftActivity.filter((action) => types.includes(action));
-  if (actions.length === 0) {
+  if (starts.length === 0) {
     return { skips: 'does not start when a pull request is opened or updated' };
   }
   const job = workflow.jobs.get(jobId);
   if (!job || visiting.has(jobId)) return null;
-  const states = pullRequestEvents
-    .filter((event) => workflow.triggers.has(event))
-    .flatMap((event) => actions.map((action) => ({ event, action })));
-  const own = conditionOnDrafts(job.if, states, null);
+  const own = conditionOnDrafts(job.if, starts, null);
   if (own === 'skipped') return { skips: 'skips draft pull requests' };
   const undecided = {
     undecided: 'reads the draft state in a condition this check could not decide',
   };
   for (const needed of jobNeeds(job)) {
-    const upstream = draftSkip(workflow, needed, types, new Set([...visiting, jobId]));
+    const upstream = draftSkip(workflow, needed, starts, new Set([...visiting, jobId]));
     if (upstream === null) continue;
-    const dependent = conditionOnDrafts(job.if, states, needed);
+    const dependent = conditionOnDrafts(job.if, starts, needed);
     if (dependent === 'runs') continue;
     if (dependent === 'unknown' || 'undecided' in upstream) return undecided;
     return { skips: `needs job "${needed}", which skips draft pull requests` };
@@ -120,13 +128,13 @@ function draftSkip(
  */
 function conditionOnDrafts(
   condition: unknown,
-  states: Array<{ event: string; action: string }>,
+  starts: DraftStart[],
   skippedJob: string | null,
 ): ConditionResult {
   const neededResult = skippedJob === null ? null : `needs.${skippedJob.toLowerCase()}.result`;
   const decisive = [draftState, ...(neededResult === null ? [] : [neededResult])];
   let readsDraft = typeof condition === 'string' && /draft/iu.test(condition);
-  const results = states.flatMap(({ event, action }): ConditionResult[] => {
+  const results = starts.flatMap(({ event, action }): ConditionResult[] => {
     const evaluate = (draft: boolean) => {
       const skipped = draft && neededResult !== null;
       const values = new Map<string, string | boolean>([

@@ -14,10 +14,12 @@ interface Wrapper {
 }
 
 export interface WrappedCommand {
-  /** The position of the command that runs in the end. */
+  /** The position of the command that runs in the end, or of the wrapper this check stopped at. */
   index: number;
-  /** The durations of the `timeout` wrappers in front of it. */
-  durations: string[];
+  /** Whether a `timeout` in front of it ends it after a fixed time. */
+  timeLimited: boolean;
+  /** Whether it stopped at a wrapper because it does not know that wrapper's arguments. */
+  stopped: boolean;
 }
 
 const npmRunner: Wrapper = {
@@ -120,16 +122,19 @@ export function baseName(word: string): string {
  * Follows the wrappers at the start of a command to the command they run. Stops at a wrapper whose
  * arguments it does not know, so the caller sees that wrapper instead of a guess.
  */
-export function wrappedCommand(words: string[]): WrappedCommand {
-  const found: WrappedCommand = { index: 0, durations: [] };
+export function wrappedCommand(
+  words: string[],
+  follows: (name: string) => boolean = () => true,
+): WrappedCommand {
+  const found: WrappedCommand = { index: 0, timeLimited: false, stopped: false };
   for (;;) {
     const name = baseName(words[found.index] ?? '');
-    const wrapper = commandWrappers.get(name);
+    const wrapper = follows(name) ? commandWrappers.get(name) : undefined;
     if (!wrapper) return found;
     const next = afterWrapper(words, found.index + 1, wrapper);
-    if (next === null || next.index >= words.length) return found;
+    if (next === null || next.index >= words.length) return { ...found, stopped: true };
     found.index = next.index;
-    if (next.duration !== null) found.durations.push(next.duration);
+    found.timeLimited ||= next.timeLimited;
   }
 }
 
@@ -137,45 +142,69 @@ function afterWrapper(
   words: string[],
   from: number,
   wrapper: Wrapper,
-): { index: number; duration: string | null } | null {
-  let index = afterOptions(words, from, wrapper);
+): Pick<WrappedCommand, 'index' | 'timeLimited'> | null {
+  const options = new Map<string, string>();
+  let index = afterOptions(words, from, wrapper, options);
   if (index !== null && wrapper.subcommands) {
     const start = index;
     const subcommand = wrapper.subcommands.find((names) =>
       names.every((name, offset) => words[start + offset] === name),
     );
-    index = subcommand ? afterOptions(words, start + subcommand.length, wrapper) : null;
+    index = subcommand ? afterOptions(words, start + subcommand.length, wrapper, options) : null;
   }
   if (index === null) return null;
-  if (!wrapper.duration) return { index, duration: null };
   const duration = words[index] ?? '';
   // Without a duration `timeout` fails, so it limits nothing.
-  return /(?:^\.?\d)|\$/u.test(duration)
-    ? { index: index + 1, duration }
-    : { index, duration: null };
+  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimited: false };
+  return { index: index + 1, timeLimited: endsAfter(duration, options) };
 }
 
-/** The position after a wrapper's options, or null when one of them is not known. */
+/** Signals that end a command which does not handle them. Signal 0 only asks whether it runs. */
+const endingSignals = /^(?:(?:SIG)?(?:HUP|INT|QUIT|ABRT|KILL|TERM)|1|2|3|6|9|15)$/iu;
+
+/** Whether `timeout` ends the command: a duration of zero switches a limit off. */
+function endsAfter(duration: string, options: Map<string, string>): boolean {
+  const signal = options.get('-s') ?? options.get('--signal') ?? 'TERM';
+  const killAfter = options.get('-k') ?? options.get('--kill-after') ?? '0';
+  return isPositive(duration) && (endingSignals.test(signal) || isPositive(killAfter));
+}
+
+function isPositive(duration: string): boolean {
+  return /^\d+(?:\.\d+)?[smhd]?$/u.test(duration) && Number.parseFloat(duration) > 0;
+}
+
+/**
+ * The position after a wrapper's options, or null when one of them is not known. Collects the
+ * values of the options it passes.
+ */
 function afterOptions(
   words: string[],
   from: number,
   { flags = [], values = [], assignments = false }: Wrapper,
+  options: Map<string, string>,
 ): number | null {
   let index = from;
   while (index < words.length) {
     const word = words[index] ?? '';
+    const [option, value] = joinedValue(word, values);
     if (word === '--') return index + 1;
-    if (flags.includes(word)) index += 1;
-    else if (values.includes(word)) index += 2;
-    else if (joinsValue(word, values)) index += 1;
-    else if (assignments && /^[A-Za-z_]\w*=/u.test(word)) index += 1;
-    else return word.startsWith('-') ? null : index;
+    if (flags.includes(word) || (assignments && /^[A-Za-z_]\w*=/u.test(word))) {
+      index += 1;
+    } else if (values.includes(option)) {
+      options.set(option, value ?? words[index + 1] ?? '');
+      index += value === null ? 2 : 1;
+    } else {
+      return word.startsWith('-') ? null : index;
+    }
   }
   return index;
 }
 
-/** `--signal=KILL` or `-sKILL`. */
-function joinsValue(word: string, values: string[]): boolean {
-  if (word.startsWith('--')) return values.includes(word.split('=')[0] ?? '') && word.includes('=');
-  return word.length > 2 && values.includes(word.slice(0, 2));
+/** Splits `--signal=KILL` or `-sKILL`; the value is null when it is not joined to the option. */
+function joinedValue(word: string, values: string[]): [option: string, value: string | null] {
+  const split = word.startsWith('--') ? word.indexOf('=') : 2;
+  if (split < 2 || word.length <= split || values.includes(word)) return [word, null];
+  const option = word.slice(0, split);
+  if (!values.includes(option)) return [word, null];
+  return [option, word.slice(word.startsWith('--') ? split + 1 : split)];
 }

@@ -2,6 +2,8 @@ import { looksLikeCredential } from './authority.js';
 import { parseSettings } from './containment.js';
 import { asRecord } from './records.js';
 import type { PackageLauncher, ToolServerFile } from './schema.js';
+import { inlineShells, liveCommands, parseShell } from './shell.js';
+import { wrappedCommand } from './wrappers.js';
 
 /**
  * Reads tracked tool-server definitions and says which ones start an unpinned package or carry an
@@ -38,6 +40,7 @@ const secretWords = new Set([
 ]);
 const keyQualifiers = new Set(['access', 'api', 'auth', 'encryption', 'private', 'secret']);
 const minSecretLength = 8;
+const maxWrappers = 4;
 
 export function inspectToolServers(
   sources: ToolServerSource[],
@@ -56,8 +59,12 @@ export function inspectToolServers(
       if (!server) continue;
       report.servers += 1;
       const label = `${path} server "${name}"`;
-      const unpinned = unpinnedPackage(commandTokens(server), launchers);
-      if (unpinned) report.issues.push(`${label} runs ${unpinned}`);
+      const commands = launchedCommands(commandTokens(server), launchers);
+      if (commands === null) report.problems.push(`${label} hides the command it runs`);
+      const packages = (commands ?? []).flatMap(
+        (command) => unpinnedPackage(command, launchers) ?? [],
+      );
+      for (const unpinned of new Set(packages)) report.issues.push(`${label} runs ${unpinned}`);
       for (const key of new Set(inlineSecretKeys(server))) {
         report.issues.push(`${label} carries an inline secret in ${key}`);
       }
@@ -76,8 +83,7 @@ function commandTokens(server: Record<string, unknown>): string[] {
   return /\s/.test(first.trim()) && rest.length === 0 ? first.trim().split(/\s+/) : tokens;
 }
 
-function unpinnedPackage(tokens: string[], launchers: PackageLauncher[]): string | null {
-  const command = unwrappedCommand(tokens);
+function unpinnedPackage(command: string[], launchers: PackageLauncher[]): string | null {
   const executable = executableName(command[0] ?? '');
   for (const launcher of launchers) {
     if (launcher.executable !== executable) continue;
@@ -92,28 +98,36 @@ function unpinnedPackage(tokens: string[], launchers: PackageLauncher[]): string
   return null;
 }
 
-/** Looks through `env`, `cmd /c` and `sh -c` to the command they run. */
-function unwrappedCommand(tokens: string[]): string[] {
-  let command = tokens;
-  for (let depth = 0; depth < 4; depth += 1) {
-    const executable = executableName(command[0] ?? '');
-    if (executable === 'env') {
-      const next = command.findIndex(
-        (token, index) => index > 0 && !token.startsWith('-') && !token.includes('='),
-      );
-      command = next < 0 ? [] : command.slice(next);
-    } else if (executable === 'cmd' && /^\/c$/i.test(command[1] ?? '')) {
-      command = command.slice(2);
-    } else if (/^(?:ba|z)?sh$/.test(executable) && /^-[a-z]*c$/.test(command[1] ?? '')) {
-      command = (command[2] ?? '')
-        .trim()
-        .replace(/^exec\s+/, '')
-        .split(/\s+/);
-    } else {
-      break;
-    }
+/**
+ * Looks through wrappers such as `env`, `cmd /c` and `sh -c` to the commands they run, or returns
+ * null when it cannot follow one.
+ */
+function launchedCommands(
+  tokens: string[],
+  launchers: PackageLauncher[],
+  depth = 0,
+): string[][] | null {
+  const isLauncher = (name: string) => launchers.some(({ executable }) => executable === name);
+  const executable = executableName(tokens[0] ?? '');
+  if (isLauncher(executable)) return [tokens];
+  if (depth === maxWrappers) return null;
+  if (executable === 'cmd' && /^\/c$/i.test(tokens[1] ?? '')) {
+    return launchedCommands(tokens.slice(2), launchers, depth + 1);
   }
-  return command;
+  const flag = tokens.findIndex((token) => /^-[a-z]*c$/.test(token));
+  if (inlineShells.test(executable) && flag > 0) {
+    const script = parseShell(tokens[flag + 1] ?? '');
+    if (!script) return null;
+    const commands = liveCommands(script).map(({ words }) =>
+      launchedCommands(words, launchers, depth + 1),
+    );
+    return commands.every((command) => command !== null) ? commands.flat() : null;
+  }
+  const run = wrappedCommand(tokens, (name) => !isLauncher(name));
+  if (run.stopped) return null;
+  return run.index === 0
+    ? [tokens]
+    : launchedCommands(tokens.slice(run.index), launchers, depth + 1);
 }
 
 function executableName(token: string): string {

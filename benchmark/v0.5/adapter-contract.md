@@ -46,7 +46,8 @@ agent-harness settings and CI workflows structurally and executes nothing. Its f
   as `"$VAR"/scripts/preflight.sh` resolves to the tracked script.
 - `blocking_events`: the hook events that run before every prompt or every tool call and can stop
   work, with `matcher_must_cover_all` where a matcher could narrow the event, and the structured
-  `json_decisions` that block on that event.
+  `json_decisions` that block on that event: the `path` of the field in the printed object, its
+  blocking `value`, and an `event_path` where the object must also name the event.
 - `blocking_exit_code` and `exit_requires_stderr_reason`: the exit status that blocks, and whether
   the harness blocks on it only when the hook writes a reason to stderr.
 - `launchers`: executables with the arguments that start a non-interactive run, and CI action
@@ -59,11 +60,11 @@ operators, redirection or unresolved variables. The collector reads the commands
 reach: comments, functions nothing calls, branches that never run and code after the script has ended
 do not count, and an `exit` in a subshell, pipeline or background list does not end the script. A shell
 script blocks when every non-zero `exit` uses the blocking code or, without such an exit, when it prints
-a structured decision the event accepts to standard output: one JSON object from `echo`, `printf`, a
-here-document or `jq -n`. A decision in any other form, or passed on through a pipe, is `unknown`. Where
-the harness
-requires a reason, a command that always runs before the exit must print it to stderr; a redirect
-without output is not a reason. Computed exit
+a structured decision the event accepts to standard output: one valid JSON object from `echo`,
+`printf`, a here-document or `jq -n`, with the blocking value at the declared path. A variable counts
+with the value it holds when the output is printed. A decision in any other form, beside other output or
+passed on through a pipe is `unknown`. Where the harness requires a reason, a command that always runs
+before the exit must print it to stderr; a redirect without output is not a reason. Computed exit
 statuses, other script languages and shell syntax the collector does not read fail closed as
 `unknown`.
 
@@ -138,7 +139,8 @@ Each launch of an agent through a launcher needs three things, also when one ste
 
 1. A cap: a numeric `timeout-minutes` on the job or the step, a `timeout <duration>` wrapper in
    front of the launcher, or a cap argument. A duration of zero or from a variable is not a cap, nor is
-   the CI platform's default job timeout, and a `timeout-minutes` expression fails closed as `unknown`.
+   a signal that does not end the agent without `--kill-after`, nor the CI platform's default job
+   timeout, and a `timeout-minutes` expression fails closed as `unknown`.
 2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose command or
    inputs contain a decision term outside comments, and whose `if` runs it once the cap has ended the
    agent. A cap on the step or the launch ends as a failure, so `if: failure()` or `if: always()` runs
@@ -151,7 +153,8 @@ Each launch of an agent through a launcher needs three things, also when one ste
    (`check_run`, `check_suite`, `issue_comment`, `pull_request_review`,
    `pull_request_review_comment`, `workflow_run`): an earlier step without a condition or
    `continue-on-error`, in the same job or a job it `needs`, whose command or the tracked script it
-   runs contains a round term and a decision term, and which stops the launch. The collector follows
+   runs contains a round term and a decision term, and which stops the launch. Printing or listing the
+   script does not run it. The collector follows
    the shell script from the command that names the decision to the end of the step, and evaluates the
    launch's conditions with the exit status and step outputs it finds there. The gate counts only when
    the launch is skipped at the budget: because the step failed, or because the launch's `if` reads an
@@ -202,7 +205,8 @@ facts it needs through `finding_extensions`, keyed by `finding_id`:
   comments do not count.
 - `tool_server_files` and `package_launchers` for `tool-server-unpinned-or-inline-secret`: where
   tool servers are defined, and which commands download and run a package. A pin is an exact
-  version, a digest or a commit. References to environment variables or prompts are not secrets.
+  version, a digest or a commit. References to environment variables or prompts are not secrets. Where
+  the collector cannot follow a wrapper to the command it runs, the finding is never called clear.
 
 A finding whose adapters supply nothing to read is a catalog error, so a finding can never look
 clear only because nobody described the files.

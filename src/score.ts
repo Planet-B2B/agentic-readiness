@@ -403,8 +403,10 @@ function isRepositoryOnlyBaseline(
     records.mergeRules.source !== null ||
     records.containment.source !== null ||
     controls.some(
-      ({ agent_evidence: agentEvidence, attestation }) =>
-        agentEvidence !== null || attestation !== null,
+      ({ agent_evidence: agentEvidence, attestation, evidence }) =>
+        agentEvidence !== null ||
+        attestation !== null ||
+        evidence.some(({ confirmed_by: confirmedBy }) => confirmedBy !== undefined),
     );
   if (hasActiveSupplementalEvidence) return false;
   return controls.some(

@@ -187,9 +187,12 @@ var HarnessUnsupportedHookFileSchema = z.object({
   pattern: SourcePatternSchema,
   reason: z.string().min(1)
 }).strict();
+var jsonPath = z.string().regex(/^[A-Za-z]+(?:\.[A-Za-z]+)*$/);
 var HarnessJsonDecisionSchema = z.object({
-  field: z.string().regex(/^[A-Za-z]+$/),
-  value: z.string().regex(/^[a-z]+$/)
+  path: jsonPath,
+  value: z.string().regex(/^[a-z]+$/),
+  /** Where the printed object must name the event, if the harness requires that. */
+  event_path: jsonPath.optional()
 }).strict();
 var HarnessBlockingEventSchema = z.object({
   event: z.string().regex(/^[A-Za-z]+$/),
@@ -3118,48 +3121,65 @@ var commandWrappers = /* @__PURE__ */ new Map([
 function baseName(word) {
   return word.split("/").at(-1) ?? word;
 }
-function wrappedCommand(words) {
-  const found = { index: 0, durations: [] };
+function wrappedCommand(words, follows = () => true) {
+  const found = { index: 0, timeLimited: false, stopped: false };
   for (; ; ) {
     const name = baseName(words[found.index] ?? "");
-    const wrapper = commandWrappers.get(name);
+    const wrapper = follows(name) ? commandWrappers.get(name) : void 0;
     if (!wrapper) return found;
     const next = afterWrapper(words, found.index + 1, wrapper);
-    if (next === null || next.index >= words.length) return found;
+    if (next === null || next.index >= words.length) return { ...found, stopped: true };
     found.index = next.index;
-    if (next.duration !== null) found.durations.push(next.duration);
+    found.timeLimited ||= next.timeLimited;
   }
 }
 function afterWrapper(words, from, wrapper) {
-  let index = afterOptions(words, from, wrapper);
+  const options = /* @__PURE__ */ new Map();
+  let index = afterOptions(words, from, wrapper, options);
   if (index !== null && wrapper.subcommands) {
     const start = index;
     const subcommand = wrapper.subcommands.find(
       (names) => names.every((name, offset) => words[start + offset] === name)
     );
-    index = subcommand ? afterOptions(words, start + subcommand.length, wrapper) : null;
+    index = subcommand ? afterOptions(words, start + subcommand.length, wrapper, options) : null;
   }
   if (index === null) return null;
-  if (!wrapper.duration) return { index, duration: null };
   const duration = words[index] ?? "";
-  return /(?:^\.?\d)|\$/u.test(duration) ? { index: index + 1, duration } : { index, duration: null };
+  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimited: false };
+  return { index: index + 1, timeLimited: endsAfter(duration, options) };
 }
-function afterOptions(words, from, { flags = [], values = [], assignments = false }) {
+var endingSignals = /^(?:(?:SIG)?(?:HUP|INT|QUIT|ABRT|KILL|TERM)|1|2|3|6|9|15)$/iu;
+function endsAfter(duration, options) {
+  const signal = options.get("-s") ?? options.get("--signal") ?? "TERM";
+  const killAfter = options.get("-k") ?? options.get("--kill-after") ?? "0";
+  return isPositive(duration) && (endingSignals.test(signal) || isPositive(killAfter));
+}
+function isPositive(duration) {
+  return /^\d+(?:\.\d+)?[smhd]?$/u.test(duration) && Number.parseFloat(duration) > 0;
+}
+function afterOptions(words, from, { flags = [], values = [], assignments = false }, options) {
   let index = from;
   while (index < words.length) {
     const word = words[index] ?? "";
+    const [option, value] = joinedValue(word, values);
     if (word === "--") return index + 1;
-    if (flags.includes(word)) index += 1;
-    else if (values.includes(word)) index += 2;
-    else if (joinsValue(word, values)) index += 1;
-    else if (assignments && /^[A-Za-z_]\w*=/u.test(word)) index += 1;
-    else return word.startsWith("-") ? null : index;
+    if (flags.includes(word) || assignments && /^[A-Za-z_]\w*=/u.test(word)) {
+      index += 1;
+    } else if (values.includes(option)) {
+      options.set(option, value ?? words[index + 1] ?? "");
+      index += value === null ? 2 : 1;
+    } else {
+      return word.startsWith("-") ? null : index;
+    }
   }
   return index;
 }
-function joinsValue(word, values) {
-  if (word.startsWith("--")) return values.includes(word.split("=")[0] ?? "") && word.includes("=");
-  return word.length > 2 && values.includes(word.slice(0, 2));
+function joinedValue(word, values) {
+  const split = word.startsWith("--") ? word.indexOf("=") : 2;
+  if (split < 2 || word.length <= split || values.includes(word)) return [word, null];
+  const option = word.slice(0, split);
+  if (!values.includes(option)) return [word, null];
+  return [option, word.slice(word.startsWith("--") ? split + 1 : split)];
 }
 
 // src/shell.ts
@@ -3188,6 +3208,35 @@ function liveCommands(script) {
 }
 function runsUnconditionally(command) {
   return command.before !== "&&" && command.before !== "||" && command.before !== "|" && command.after !== "|" && command.after !== "&";
+}
+function continuesList(connector) {
+  return connector === "&&" || connector === "||" || connector === "|";
+}
+function listStart(commands, position) {
+  let start = position;
+  while (start > 0 && ["&&", "||"].includes(commands[start]?.before ?? "")) start -= 1;
+  return start;
+}
+var declarations = /* @__PURE__ */ new Set(["declare", "export", "local", "readonly", "typeset"]);
+function isDeclaration({ words }) {
+  return declarations.has(words[0] ?? "");
+}
+function variableChanges(command) {
+  const [name = "", ...rest] = command.words;
+  const filled = name === "printf" && rest[0] === "-v" ? rest.slice(1, 2) : rest;
+  if (["mapfile", "read", "readarray", "unset"].includes(name) || filled !== rest) {
+    return filled.filter((word) => /^\w+$/u.test(word)).map((variable) => ({ name: variable, value: null, append: false }));
+  }
+  const declared = isDeclaration(command) ? rest : [];
+  return (command.words.length === 0 ? command.assignments : declared).flatMap((assignment) => {
+    const [, variable, append, value = ""] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
+    return variable === void 0 ? [] : [{ name: variable, value, append: append !== "" }];
+  });
+}
+function expandVariables(text, variables) {
+  return text.replace(/\$(?:\{(\w+)\}|(\w+))/gu, (reference, braced, plain) => {
+    return variables.get(braced ?? plain ?? "") ?? reference;
+  });
 }
 function outputTarget({ redirects, after, blocks }) {
   const piped = after === "|" || blocks.some(({ followedBy }) => followedBy === "|");
@@ -3537,12 +3586,16 @@ var StructureReader = class {
   }
   connect(connector) {
     if (this.lastCommand) this.lastCommand.after = connector;
+    if (this.lastCompound && continuesList(connector)) this.markContinued(this.lastCompound.from);
     if (this.lastCompound && connector === "|") this.separateProcess(this.lastCompound.from, "|");
     if (connector === "&") this.separateProcess(this.listFrom, "&");
     if (connector === "&" || connector === ";") this.listFrom = this.found.length;
     this.lastCommand = null;
     this.lastCompound = null;
     this.connector = connector;
+  }
+  markContinued(from) {
+    for (const command of this.found.slice(from)) command.continued = true;
   }
   separateProcess(from, followedBy) {
     const process2 = this.block("subshell", { followedBy });
@@ -3613,7 +3666,8 @@ var StructureReader = class {
       conditionFrom: from,
       from,
       listFrom: this.listFrom,
-      choice: this.blockCount
+      choice: this.blockCount,
+      negated: this.negated
     });
     this.startList();
     this.negated = false;
@@ -3621,6 +3675,7 @@ var StructureReader = class {
   close(closer) {
     const frame = this.frames.pop();
     if (frame?.closes !== closer) throw new UnsupportedShell();
+    if (frame.negated) this.markContinued(frame.from);
     this.startList();
     this.listFrom = frame.listFrom;
     this.lastCompound = { from: frame.from };
@@ -3769,7 +3824,6 @@ var StructureReader = class {
     const split = from < 0 ? words.length : from;
     const bodies = redirects.flatMap(({ body }) => body === null ? [] : [body]);
     const own = words.slice(split).map(({ value }) => value);
-    const frame = this.frames.at(-1);
     return {
       words: own,
       assignments: words.slice(0, split).map(({ value }) => value),
@@ -3778,7 +3832,10 @@ var StructureReader = class {
       before: this.connector,
       after: ";",
       negated: this.negated,
-      condition: frame?.branch === null && ["if", "while", "until"].includes(frame.kind),
+      condition: this.frames.some(
+        ({ branch, kind }) => branch === null && ["if", "while", "until"].includes(kind)
+      ),
+      continued: false,
       redirects: redirects.map(({ redirect }) => redirect),
       hereDocuments: bodies,
       blocks: this.blocks(),
@@ -3878,7 +3935,7 @@ function inlinedCommands(script) {
     lastId += 1;
     return lastId;
   };
-  const expand2 = (command, calling) => {
+  const expand = (command, calling) => {
     const [name = ""] = command.words;
     const body = bodies.get(name);
     if (!body || calling.includes(name) || calling.length >= maxNestedScripts) return [command];
@@ -3894,10 +3951,11 @@ function inlinedCommands(script) {
       const blocks = [...callerBlocks(command, fresh), ...inner];
       const redirects = [...command.redirects, ...part.redirects];
       const condition = command.condition || part.condition;
-      return expand2({ ...part, blocks, redirects, condition }, [...calling, name]);
+      const continued = command.continued || part.continued || command.negated || continuesList(command.after);
+      return expand({ ...part, blocks, redirects, condition, continued }, [...calling, name]);
     });
   };
-  return script.commands.filter((command) => command.live && enclosingFunction(command) === null).flatMap((command) => expand2(command, []));
+  return script.commands.filter((command) => command.live && enclosingFunction(command) === null).flatMap((command) => expand(command, []));
 }
 function callerBlocks(call, fresh) {
   const blocks = [...call.blocks];
@@ -4025,11 +4083,8 @@ function failFastSetting({ words }) {
 function failureEndsStep(commands, position, failFast) {
   const command = commands[position];
   if (!command || command.negated || command.condition || command.after !== ";") return false;
+  if (command.continued) return false;
   if (command.blocks.some(({ followedBy }) => followedBy === "&")) return false;
-  const handled = commands.slice(position + 1).some(
-    ({ before }, offset) => ["&&", "||", "|"].includes(before) && commands[position + offset]?.after === ";"
-  );
-  if (handled) return false;
   return position === commands.length - 1 || failFastAt(commands, position, failFast);
 }
 function commandFailsStep(commands, position, failFast) {
@@ -4043,31 +4098,31 @@ function stepLaunches(step, harnesses) {
   const action = actionLaunch(step, harnesses);
   if (action) {
     return [
-      { harness: action, words: null, index: 0, timeouts: [], readable: true, command: null }
+      { harness: action, words: null, index: 0, timeLimited: false, readable: true, command: null }
     ];
   }
   return typeof step.run === "string" ? commandLaunches(step.run, harnesses) : [];
 }
 function commandLaunches(text, harnesses) {
   const script = parseShell(text);
-  return script ? scriptLaunches(script, harnesses, []) : lineLaunches(text, harnesses);
+  return script ? scriptLaunches(script, harnesses, false) : lineLaunches(text, harnesses);
 }
 function lineLaunches(text, harnesses) {
   return joinedLines(text).flatMap((line) => {
     const words = line.trim().split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/gu, ""));
     const match = launchPosition(words, harnesses);
-    return match ? [{ ...match, words, timeouts: [], readable: false, command: null }] : [];
+    return match ? [{ ...match, words, timeLimited: false, readable: false, command: null }] : [];
   });
 }
-function scriptLaunches(script, harnesses, timeouts) {
+function scriptLaunches(script, harnesses, timeLimited) {
   return script.commands.filter(({ live }) => live).flatMap((command) => {
     const run = wrappedCommand(command.words);
-    const inside = [...timeouts, ...run.durations];
+    const inside = timeLimited || run.timeLimited;
     const own = ownLaunch(command, run.index, harnesses, inside);
     const nested = command.nested.flatMap((inner) => {
-      const limits = inner.substitution ? timeouts : inside;
+      const limited2 = inner.substitution ? timeLimited : inside;
       const known = inner.substitution === true || runsInlineScript(command.words[run.index]);
-      return scriptLaunches(inner, harnesses, limits).map((launch) => ({
+      return scriptLaunches(inner, harnesses, limited2).map((launch) => ({
         ...launch,
         readable: launch.readable && known,
         command: passesFailureOn(command, inner, launch.command) ? command.text : null
@@ -4081,11 +4136,11 @@ function passesFailureOn(command, inner, launch) {
   const last = inner.commands.at(-1);
   return last !== void 0 && last.text === launch && !last.negated && last.blocks.length === 0;
 }
-function ownLaunch({ words, text }, run, harnesses, timeouts) {
+function ownLaunch({ words, text }, run, harnesses, timeLimited) {
   if (printers.has(baseName(words[run] ?? ""))) return null;
   const match = launchPosition(words, harnesses);
   if (!match) return null;
-  return { ...match, words, timeouts, readable: match.index === run, command: text };
+  return { ...match, words, timeLimited, readable: match.index === run, command: text };
 }
 function runsInlineScript(word = "") {
   return word === "eval" || inlineShells.test(baseName(word));
@@ -4123,16 +4178,32 @@ var unreadGate = [
   { outcome: "failure", outputs: /* @__PURE__ */ new Map(), opaque: true }
 ];
 var outputFile = /^\$(?:GITHUB_OUTPUT|\{GITHUB_OUTPUT\})$/u;
-var declarations = /* @__PURE__ */ new Set(["declare", "export", "local", "readonly", "typeset"]);
 var shellScript = /\.(?:ba)?sh$/iu;
+var shellOptions = /^(?:-[aefhlux]*(?:o pipefail)?(?: |$))*$/u;
+var fileCommands = /* @__PURE__ */ new Set([
+  "[",
+  "[[",
+  "cat",
+  "chmod",
+  "cp",
+  "git",
+  "grep",
+  "head",
+  "ls",
+  "rm",
+  "sha256sum",
+  "shellcheck",
+  "tail",
+  "test",
+  "wc"
+]);
 function gateResults(step) {
   const commands = inlinedCommands(step.script);
   const variables = () => new Map(step.variables);
   return commands.flatMap((command, position) => {
     const direct = namesDecisionAt(commands, position, variables(), step) ? new Walk(commands, position, variables(), step, step.failFast).results("success") : [];
-    const called = calledScript(command, step);
-    if (!called) return direct;
-    const inside = "unread" in called ? unreadGate : scriptResults(called.script, command, step);
+    const inside = calledResults(command, step);
+    if (!inside) return direct;
     return [
       ...direct,
       ...inside.flatMap(
@@ -4143,35 +4214,43 @@ function gateResults(step) {
     ];
   });
 }
-function calledScript({ words }, step) {
-  for (const word of words) {
-    const path = step.scriptPath(word);
-    const text = path === null ? void 0 : step.scripts.get(path);
-    if (path === null || text === void 0 || !step.namesDecision(text)) continue;
-    const script = shellScript.test(path) ? parseShell(text) : null;
-    return script ? { script } : { unread: true };
-  }
-  return null;
+function invokedScript({ words }, step) {
+  const run = wrappedCommand(words).index;
+  const name = baseName(words[run] ?? "");
+  if (printers.has(name) || fileCommands.has(name)) return null;
+  const position = words.findIndex((word, index) => index >= run && step.scriptPath(word) !== null);
+  const path = step.scriptPath(words[position] ?? "");
+  if (path === null) return null;
+  const options = words.slice(run + 1, position).join(" ");
+  const certain = position === run || inlineShells.test(name) && shellOptions.test(options);
+  return { path, position, certain, failFast: /(?:^| )-[a-z]*e/u.test(options) };
 }
-function scriptResults(script, call, step) {
+function calledResults(command, step) {
+  const invoked = invokedScript(command, step);
+  const text = invoked ? step.scripts.get(invoked.path) : void 0;
+  if (!invoked || text === void 0 || !step.namesDecision(text)) return null;
+  const readable = invoked.certain && shellScript.test(invoked.path);
+  const script = readable ? parseShell(text) : null;
+  return script ? scriptResults(script, command, invoked, step) : unreadGate;
+}
+function scriptResults(script, call, { position: scriptAt, failFast }, step) {
   const commands = inlinedCommands(script);
-  const scriptAt = call.words.findIndex((word) => step.scriptPath(word) !== null);
   const variables = new Map(step.variables);
   call.words.slice(scriptAt + 1).forEach((word, index) => {
     variables.set(String(index + 1), /[$`]/u.test(word) ? null : word);
   });
   return commands.flatMap(
-    (_command, position) => namesDecisionAt(commands, position, variables, step) ? new Walk(commands, position, new Map(variables), step, false).results("success") : []
+    (_command, position) => namesDecisionAt(commands, position, variables, step) ? new Walk(commands, position, new Map(variables), step, failFast).results("success") : []
   );
 }
 function namesDecisionAt(commands, position, variables, step) {
   const command = commands[position];
   if (!command || command.words.length === 0 || command.condition) return false;
-  if (declarations.has(command.words[0] ?? "")) return false;
+  if (isDeclaration(command)) return false;
   const known = new Map(variables);
   for (const earlier of commands.slice(0, position)) assign(earlier, known, "runs");
   const text = [...command.words, ...command.hereDocuments].join(" ");
-  return step.namesDecision(expand(text, known));
+  return step.namesDecision(expandVariables(text, known));
 }
 var Walk = class {
   constructor(commands, decision, variables, step, failFast, called) {
@@ -4209,8 +4288,8 @@ var Walk = class {
   }
   /** What ran before the decision: a branch that ends the script cannot have. */
   beforeDecision(position) {
-    const relation = this.relation(position);
-    if (relation !== "maybe") return relation;
+    const relation2 = this.relation(position);
+    if (relation2 !== "maybe") return relation2;
     const { blocks } = this.commandAt(position);
     const level = this.divergence(position);
     const branch = blocks[level];
@@ -4225,7 +4304,7 @@ var Walk = class {
     const piped = decision.after === "|" || decision.after === "&";
     if (status === "failure" && (piped || decision.condition)) return ["success", "failure"];
     const initial = decision.negated ? opposite(status) : status;
-    const stops = decision.after === ";" && failFastAt(this.commands, this.decision, this.failFast);
+    const stops = decision.after === ";" && !decision.continued && failFastAt(this.commands, this.decision, this.failFast);
     if (initial === "failure" && stops) return ["failure"];
     const path = { list: initial, last: initial };
     for (let position = this.decision + 1; position < this.commands.length; position += 1) {
@@ -4238,29 +4317,29 @@ var Walk = class {
   follow(position, path) {
     const command = this.commandAt(position);
     if (command.before !== "&&" && command.before !== "||") path.list = null;
-    const relation = this.relationAfter(position, path.list);
-    if (relation === "excluded") return null;
+    const relation2 = this.relationAfter(position, path.list);
+    if (relation2 === "excluded") return null;
     const exit = exitStatus(command, this.variables);
     if (exit) {
-      if (relation === "runs") return exit;
+      if (relation2 === "runs") return exit;
       exit.forEach((possible) => this.possibleExits.add(possible));
       return null;
     }
-    this.apply(position, relation);
-    if (relation === "runs") {
+    this.apply(position, relation2);
+    if (relation2 === "runs") {
       path.last = "success";
       if (path.list !== null) path.list = "success";
     }
     return null;
   }
   relationAfter(position, listStatus) {
-    const relation = this.relation(position);
+    const relation2 = this.relation(position);
     const { before, blocks } = this.commandAt(position);
-    if (listStatus === null) return relation;
+    if (listStatus === null) return relation2;
     const wanted = before === "&&" ? "success" : "failure";
     if (listStatus !== wanted) return "excluded";
     const sameBlock = blocks.length === this.commandAt(this.decision).blocks.length;
-    return sameBlock ? "runs" : relation;
+    return sameBlock ? "runs" : relation2;
   }
   /** Whether a command runs on the path through the decision, judged by the blocks around both. */
   relation(position) {
@@ -4280,22 +4359,20 @@ var Walk = class {
     while (blocks[level] && blocks[level]?.id === target[level]?.id) level += 1;
     return level;
   }
-  apply(position, relation) {
-    if (relation === "excluded") return;
+  apply(position, relation2) {
+    if (relation2 === "excluded") return;
     const command = this.commandAt(position);
-    assign(command, this.variables, relation);
-    if (this.touchesOutputs(command)) this.write(position, relation);
+    assign(command, this.variables, relation2);
+    if (this.touchesOutputs(command)) this.write(position, relation2);
   }
   touchesOutputs(command) {
     if (command.redirects.some(({ target }) => outputFile.test(target))) return true;
     if (command.words[0] === "tee") return command.words.some((word) => outputFile.test(word));
-    return command.words.some((word) => {
-      const path = this.step.scriptPath(word);
-      if (path === null || command === this.commands[this.decision]) return false;
-      return this.step.scripts.get(path)?.includes("GITHUB_OUTPUT") ?? true;
-    });
+    const invoked = invokedScript(command, this.step);
+    if (!invoked || command === this.commands[this.decision]) return false;
+    return this.step.scripts.get(invoked.path)?.includes("GITHUB_OUTPUT") ?? true;
   }
-  write(position, relation) {
+  write(position, relation2) {
     const command = this.commandAt(position);
     const source = command.words[0] === "tee" ? this.commands[position - 1] : command;
     const text = source ? printedText(source) : null;
@@ -4304,7 +4381,7 @@ var Walk = class {
       return;
     }
     for (const line of nonEmptyLines(text)) {
-      const output = expand(line, this.variables);
+      const output = expandVariables(line, this.variables);
       const split = output.indexOf("=");
       const name = output.slice(0, split).trim().toLowerCase();
       if (split < 1 || !/^[\w-]+$/u.test(name)) {
@@ -4313,7 +4390,7 @@ var Walk = class {
       }
       const value = output.slice(split + 1);
       const fixed = /[$`]/u.test(value) ? null : value;
-      const certain = relation === "runs" && this.possibleExits.size === 0;
+      const certain = relation2 === "runs" && this.possibleExits.size === 0;
       this.outputs.set(name, certain || this.outputs.get(name) === fixed ? fixed : null);
     }
   }
@@ -4332,30 +4409,18 @@ function exitStatus(command, variables) {
   if (!["exit", "return", "exec"].includes(name ?? "") || inSubshell) return null;
   if (name === "exec" && command.words.length === 1) return null;
   if (name === "return") return argument === "" || argument === "0" ? null : ["success", "failure"];
-  const text = expand(argument, variables);
+  const text = expandVariables(argument, variables);
   if (name === "exec" || !/^\d+$/u.test(text)) return ["success", "failure"];
   return [Number(text) === 0 ? "success" : "failure"];
 }
-function assign(command, variables, relation) {
-  if (relation === "excluded") return;
-  const [name = "", ...rest] = command.words;
-  if (name === "read" || name === "unset") rest.forEach((word) => variables.set(word, null));
-  const declared = declarations.has(name) ? rest : [];
-  const own = command.words.length === 0 ? command.assignments : declared;
+function assign(command, variables, relation2) {
   const isolated = command.blocks.some(({ kind }) => kind === "subshell");
-  for (const assignment of isolated ? [] : own) {
-    const [, variable, append, value = ""] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
-    if (variable === void 0) continue;
-    const text = expand(value, variables);
-    const fixed = relation === "runs" && append === "" && !/[$`]/u.test(text) ? text : null;
-    variables.set(variable, fixed);
+  if (relation2 === "excluded" || isolated) return;
+  for (const { name, value, append } of variableChanges(command)) {
+    const text = value === null || append ? null : expandVariables(value, variables);
+    const fixed = relation2 === "runs" && text !== null && !/[$`]/u.test(text);
+    variables.set(name, fixed ? text : null);
   }
-}
-function expand(text, variables) {
-  return text.replace(/\$(?:\{(\w+)\}|(\w+))/gu, (reference, braced, plain) => {
-    const value = variables.get(braced ?? plain ?? "");
-    return value ?? reference;
-  });
 }
 function nonEmptyLines(text) {
   return text.split("\n").filter((line) => line.trim() !== "");
@@ -4384,7 +4449,6 @@ var loopEvents = /* @__PURE__ */ new Set([
   "pull_request_review_comment",
   "workflow_run"
 ]);
-var durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
 var scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
 var scriptExtensions = [".sh", ".bash", ".mjs", ".cjs", ".js", ".mts", ".ts", ".py"];
 function runCapScriptPaths(providers, harnesses) {
@@ -4570,13 +4634,10 @@ function runCaps(job, launch) {
   const endsStep = found.some((cap) => !cap.startsWith("job "));
   return { found, expression, endsStep };
 }
-function launchCaps({ harness, words, index, timeouts, step }) {
+function launchCaps({ harness, words, index, timeLimited, step }) {
   if (words === null) return [...new Set(actionCaps(harness, step))];
   const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
-  const timed = timeouts.some(
-    (duration) => durationToken.test(duration) && Number.parseFloat(duration) > 0
-  );
-  return [.../* @__PURE__ */ new Set([...timed ? ["a timeout wrapper"] : [], ...caps])];
+  return [.../* @__PURE__ */ new Set([...timeLimited ? ["a timeout wrapper"] : [], ...caps])];
 }
 function actionCaps(harness, step) {
   const inputs = new Map(
@@ -4890,9 +4951,13 @@ function draftSkippedChecks(files, requiredChecks) {
 }
 function addSkippedJobs(report, path, workflow, requiredChecks) {
   const types = activityTypes(workflow);
-  const restart = types.includes("ready_for_review") ? "" : ", and leaving draft does not start it";
+  const starts = [...types].flatMap(
+    ([event, actions]) => draftActivity.filter((action) => actions.includes(action)).map((action) => ({ event, action }))
+  );
+  const restarts = [...types.values()].some((actions) => actions.includes("ready_for_review"));
+  const restart = restarts ? "" : ", and leaving draft does not start it";
   for (const [jobId, job] of workflow.jobs) {
-    const skip = draftSkip(workflow, jobId, types, /* @__PURE__ */ new Set());
+    const skip = draftSkip(workflow, jobId, starts, /* @__PURE__ */ new Set());
     if (skip === null) continue;
     if ("undecided" in skip) {
       report.problems.push(`${path} job "${jobId}" ${skip.undecided}`);
@@ -4910,42 +4975,41 @@ function addSkippedJobs(report, path, workflow, requiredChecks) {
 }
 function activityTypes(workflow) {
   const events = asRecord(workflow.on);
-  const declared = pullRequestEvents.flatMap((event) => {
-    if (!workflow.triggers.has(event)) return [];
-    const types = asRecord(events?.[event])?.types;
-    if (typeof types === "string") return [types];
-    return Array.isArray(types) ? types.map(String) : defaultActivityTypes;
-  });
-  return [...new Set(declared)];
+  const started = pullRequestEvents.filter((event) => workflow.triggers.has(event));
+  return new Map(
+    started.map((event) => {
+      const types = asRecord(events?.[event])?.types;
+      if (typeof types === "string") return [event, [types]];
+      return [event, Array.isArray(types) ? types.map(String) : defaultActivityTypes];
+    })
+  );
 }
-function draftSkip(workflow, jobId, types, visiting) {
-  const actions = draftActivity.filter((action) => types.includes(action));
-  if (actions.length === 0) {
+function draftSkip(workflow, jobId, starts, visiting) {
+  if (starts.length === 0) {
     return { skips: "does not start when a pull request is opened or updated" };
   }
   const job = workflow.jobs.get(jobId);
   if (!job || visiting.has(jobId)) return null;
-  const states = pullRequestEvents.filter((event) => workflow.triggers.has(event)).flatMap((event) => actions.map((action) => ({ event, action })));
-  const own = conditionOnDrafts(job.if, states, null);
+  const own = conditionOnDrafts(job.if, starts, null);
   if (own === "skipped") return { skips: "skips draft pull requests" };
   const undecided = {
     undecided: "reads the draft state in a condition this check could not decide"
   };
   for (const needed of jobNeeds(job)) {
-    const upstream = draftSkip(workflow, needed, types, /* @__PURE__ */ new Set([...visiting, jobId]));
+    const upstream = draftSkip(workflow, needed, starts, /* @__PURE__ */ new Set([...visiting, jobId]));
     if (upstream === null) continue;
-    const dependent = conditionOnDrafts(job.if, states, needed);
+    const dependent = conditionOnDrafts(job.if, starts, needed);
     if (dependent === "runs") continue;
     if (dependent === "unknown" || "undecided" in upstream) return undecided;
     return { skips: `needs job "${needed}", which skips draft pull requests` };
   }
   return own === "unknown" ? undecided : null;
 }
-function conditionOnDrafts(condition, states, skippedJob) {
+function conditionOnDrafts(condition, starts, skippedJob) {
   const neededResult = skippedJob === null ? null : `needs.${skippedJob.toLowerCase()}.result`;
   const decisive = [draftState, ...neededResult === null ? [] : [neededResult]];
   let readsDraft = typeof condition === "string" && /draft/iu.test(condition);
-  const results = states.flatMap(({ event, action }) => {
+  const results = starts.flatMap(({ event, action }) => {
     const evaluate = (draft) => {
       const skipped = draft && neededResult !== null;
       const values = new Map([
@@ -5303,6 +5367,7 @@ var secretWords = /* @__PURE__ */ new Set([
 ]);
 var keyQualifiers = /* @__PURE__ */ new Set(["access", "api", "auth", "encryption", "private", "secret"]);
 var minSecretLength = 8;
+var maxWrappers = 4;
 function inspectToolServers(sources, launchers) {
   const report = { servers: 0, issues: [], problems: [] };
   for (const { path, text, definition } of sources) {
@@ -5317,8 +5382,12 @@ function inspectToolServers(sources, launchers) {
       if (!server) continue;
       report.servers += 1;
       const label = `${path} server "${name}"`;
-      const unpinned = unpinnedPackage(commandTokens(server), launchers);
-      if (unpinned) report.issues.push(`${label} runs ${unpinned}`);
+      const commands = launchedCommands(commandTokens(server), launchers);
+      if (commands === null) report.problems.push(`${label} hides the command it runs`);
+      const packages = (commands ?? []).flatMap(
+        (command) => unpinnedPackage(command, launchers) ?? []
+      );
+      for (const unpinned of new Set(packages)) report.issues.push(`${label} runs ${unpinned}`);
       for (const key of new Set(inlineSecretKeys(server))) {
         report.issues.push(`${label} carries an inline secret in ${key}`);
       }
@@ -5334,8 +5403,7 @@ function commandTokens(server) {
   const [first = "", ...rest] = tokens;
   return /\s/.test(first.trim()) && rest.length === 0 ? first.trim().split(/\s+/) : tokens;
 }
-function unpinnedPackage(tokens, launchers) {
-  const command = unwrappedCommand(tokens);
+function unpinnedPackage(command, launchers) {
   const executable = executableName(command[0] ?? "");
   for (const launcher of launchers) {
     if (launcher.executable !== executable) continue;
@@ -5349,24 +5417,26 @@ function unpinnedPackage(tokens, launchers) {
   }
   return null;
 }
-function unwrappedCommand(tokens) {
-  let command = tokens;
-  for (let depth = 0; depth < 4; depth += 1) {
-    const executable = executableName(command[0] ?? "");
-    if (executable === "env") {
-      const next = command.findIndex(
-        (token, index) => index > 0 && !token.startsWith("-") && !token.includes("=")
-      );
-      command = next < 0 ? [] : command.slice(next);
-    } else if (executable === "cmd" && /^\/c$/i.test(command[1] ?? "")) {
-      command = command.slice(2);
-    } else if (/^(?:ba|z)?sh$/.test(executable) && /^-[a-z]*c$/.test(command[1] ?? "")) {
-      command = (command[2] ?? "").trim().replace(/^exec\s+/, "").split(/\s+/);
-    } else {
-      break;
-    }
+function launchedCommands(tokens, launchers, depth = 0) {
+  const isLauncher = (name) => launchers.some(({ executable: executable2 }) => executable2 === name);
+  const executable = executableName(tokens[0] ?? "");
+  if (isLauncher(executable)) return [tokens];
+  if (depth === maxWrappers) return null;
+  if (executable === "cmd" && /^\/c$/i.test(tokens[1] ?? "")) {
+    return launchedCommands(tokens.slice(2), launchers, depth + 1);
   }
-  return command;
+  const flag = tokens.findIndex((token) => /^-[a-z]*c$/.test(token));
+  if (inlineShells.test(executable) && flag > 0) {
+    const script = parseShell(tokens[flag + 1] ?? "");
+    if (!script) return null;
+    const commands = liveCommands(script).map(
+      ({ words }) => launchedCommands(words, launchers, depth + 1)
+    );
+    return commands.every((command) => command !== null) ? commands.flat() : null;
+  }
+  const run = wrappedCommand(tokens, (name) => !isLauncher(name));
+  if (run.stopped) return null;
+  return run.index === 0 ? [tokens] : launchedCommands(tokens.slice(run.index), launchers, depth + 1);
 }
 function executableName(token) {
   const name = token.split(/[\\/]/).at(-1) ?? token;
@@ -5631,6 +5701,174 @@ async function observeToolServers(rule, read) {
 
 // src/harness.ts
 import { parse as parse4 } from "yaml";
+
+// src/decisions.ts
+var silentCommands = /* @__PURE__ */ new Set([
+  "",
+  ":",
+  "[",
+  "[[",
+  "cd",
+  "declare",
+  "exit",
+  "export",
+  "false",
+  "local",
+  "readonly",
+  "set",
+  "test",
+  "true"
+]);
+var computed = /[$`]/u;
+var variableReference = /\$(?:\{(\w+)\}|(\w+))/gu;
+var maxCombinations = 16;
+function decisionOutput(commands, decision, event) {
+  const outputs = commands.map((command, position) => {
+    const target = outputTarget(command);
+    if (silentCommands.has(command.words[0] ?? "") || !["stdout", "pipe"].includes(target)) {
+      return "absent";
+    }
+    const results = new Set(
+      expandedCommands(commands, position).map(
+        (expanded) => printedDecision(expanded, decision, event)
+      )
+    );
+    if (results.size === 1 && results.has("absent")) return "absent";
+    const certain = results.size === 1 && results.has("printed") && target === "stdout";
+    return certain && !printsMore(commands, position) ? "printed" : "unclear";
+  });
+  if (outputs.includes("printed")) return "printed";
+  return outputs.includes("unclear") ? "unclear" : "absent";
+}
+function printsMore(commands, position) {
+  const { blocks } = commands[position] ?? { blocks: [] };
+  return commands.some((other, index) => {
+    if (outputTarget(other) !== "stdout" || !printedText(other)?.trim()) return false;
+    if (index < position) return relation(commands, index, position) === "certain";
+    const sameBlock = other.blocks.length === blocks.length && other.blocks.every(({ id }, level) => id === blocks[level]?.id);
+    return index > position && sameBlock && runsUnconditionally(other);
+  });
+}
+function printedDecision(command, { path, value, event_path: eventPath }, event) {
+  const text = printedText(command);
+  const said = text ?? [...command.words, ...command.hereDocuments].join(" ");
+  const field = path.split(".").at(-1) ?? path;
+  const mention = String.raw`\b${field}\\?"?\s*:\s*\\?"?(?:${value}\b|[^",}]*[$\x60])`;
+  if (!new RegExp(mention, "u").test(said)) return "absent";
+  const object = parsedObject(command.words[0] === "jq" ? jqObject(command.words) : text);
+  if (!object) return "unclear";
+  const checks = [matches(object, path, value)];
+  if (eventPath !== void 0) checks.push(matches(object, eventPath, event));
+  if (checks.includes("absent")) return "absent";
+  return checks.includes("unclear") ? "unclear" : "printed";
+}
+function matches(object, path, wanted) {
+  let value = object;
+  for (const key of path.split(".")) {
+    const record2 = asRecord(value);
+    value = record2 && Object.hasOwn(record2, key) ? record2[key] : void 0;
+  }
+  if (value === wanted) return "printed";
+  return typeof value === "string" && computed.test(value) ? "unclear" : "absent";
+}
+function parsedObject(text) {
+  if (text === null) return null;
+  try {
+    return asRecord(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+var jqFlags = /^(?:-[acnrjS]+|--(?:ascii|compact|raw)-output|--null-input|--sort-keys|--tab)$/u;
+var jqValueOptions = /* @__PURE__ */ new Map([
+  ["--arg", 2],
+  ["--argjson", 2],
+  ["--indent", 1],
+  ["--rawfile", 2],
+  ["--slurpfile", 2]
+]);
+function jqObject(words) {
+  const variables = /* @__PURE__ */ new Map();
+  let withoutInput = false;
+  let position = 1;
+  while (words[position]?.startsWith("-")) {
+    const option = words[position] ?? "";
+    const values = jqValueOptions.get(option);
+    if (values === void 0 && !jqFlags.test(option)) return null;
+    withoutInput ||= option === "--null-input" || /^-\w*n/u.test(option);
+    if (option === "--arg") variables.set(words[position + 1] ?? "", words[position + 2] ?? "");
+    position += 1 + (values ?? 0);
+  }
+  if (!withoutInput) return null;
+  const token = /"(?:[^"\\]|\\[\s\S])*"|\$(\w+)|([A-Za-z_]\w*)(?=\s*:)/gu;
+  return (words[position] ?? "").replace(token, (part, variable, key) => {
+    if (key !== void 0) return JSON.stringify(key);
+    if (variable === void 0) return part;
+    const value = variables.get(variable);
+    return value === void 0 ? part : JSON.stringify(value);
+  });
+}
+function expandedCommands(commands, position) {
+  const command = commands[position];
+  if (!command) return [];
+  const values = valuesBefore(commands, position);
+  const text = [...command.words, ...command.hereDocuments].join("\n");
+  return combinations(text, values).map((known) => ({
+    ...command,
+    words: command.words.map((word) => expandVariables(word, known)),
+    hereDocuments: command.hereDocuments.map((body) => expandVariables(body, known))
+  }));
+}
+function valuesBefore(commands, position) {
+  const values = /* @__PURE__ */ new Map();
+  commands.slice(0, position).forEach((command, index) => {
+    const relationToOutput = relation(commands, index, position);
+    if (relationToOutput === "none") return;
+    for (const { name, value, append } of variableChanges(command)) {
+      const before = values.get(name) ?? [""];
+      const own = value ?? `$${name}`;
+      const added = combinations(own, values).map((known) => expandVariables(own, known));
+      const after = append ? before.flatMap((start) => added.map((end) => start + end)) : added;
+      const possible = new Set(relationToOutput === "certain" ? after : [...before, ...after]);
+      values.set(name, limited([...possible], `$${name}`));
+    }
+  });
+  return values;
+}
+function combinations(text, values) {
+  const names = [...text.matchAll(variableReference)].map(
+    ([, braced, plain]) => braced ?? plain ?? ""
+  );
+  let known = [/* @__PURE__ */ new Map()];
+  for (const name of new Set(names)) {
+    const possible = values.get(name);
+    if (!possible) continue;
+    const next = known.flatMap(
+      (earlier) => possible.map((value) => new Map([...earlier, [name, value]]))
+    );
+    known = limited(next, /* @__PURE__ */ new Map());
+  }
+  return known;
+}
+function limited(entries, rest) {
+  return entries.length > maxCombinations ? [...entries.slice(0, maxCombinations), rest] : entries;
+}
+function relation(commands, position, later) {
+  const command = commands[position];
+  const target = commands[later]?.blocks ?? [];
+  if (!command) return "none";
+  const { blocks } = command;
+  let level = 0;
+  while (blocks[level] && blocks[level]?.id === target[level]?.id) level += 1;
+  const apart = blocks.slice(level);
+  if (apart[0] && apart[0].choice === target[level]?.choice) return "none";
+  if (apart.some(({ kind }) => kind === "subshell")) return "none";
+  const inList = listStart(commands, later) <= position && commands.slice(position, later).every(({ after }) => after === "&&");
+  const runs = runsUnconditionally(command) || inList;
+  return runs && apart.every(({ kind }) => kind === "function") ? "certain" : "possible";
+}
+
+// src/harness.ts
 var describedPreflights = 4;
 function parseHarnessHooks(harnesses, hookFiles) {
   const hooks = [];
@@ -5760,22 +5998,6 @@ function eventContract(hook) {
 function matcherCoversAll(matcher) {
   return matcher === null || ["", "*", ".*"].includes(matcher.trim());
 }
-var silentCommands = /* @__PURE__ */ new Set([
-  "",
-  ":",
-  "[",
-  "[[",
-  "cd",
-  "declare",
-  "exit",
-  "export",
-  "false",
-  "local",
-  "readonly",
-  "set",
-  "test",
-  "true"
-]);
 function shellScriptBlocking(harness, contract, text) {
   const script = parseShell(text);
   if (!script) return { unread: "has shell syntax this check does not read" };
@@ -5810,8 +6032,8 @@ function shellScriptBlocking(harness, contract, text) {
 }
 function decisionBlocking(harness, contract, commands) {
   const outputs = contract.json_decisions.map((decision) => ({
-    decision: `structured "${decision.field}": "${decision.value}" output`,
-    output: decisionOutput(commands, decision)
+    decision: `structured "${decision.path}": "${decision.value}" output`,
+    output: decisionOutput(commands, decision, contract.event)
   }));
   const printed = outputs.find(({ output }) => output === "printed");
   if (printed) return { method: `a ${printed.decision}` };
@@ -5834,66 +6056,6 @@ function shellExits(commands) {
     return [{ command, position, code }];
   });
 }
-function decisionOutput(commands, { field, value }) {
-  const json = new RegExp(String.raw`"${field}"\s*:\s*"${value}"`, "u");
-  const filter = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, "u");
-  const mention = new RegExp(String.raw`\b${field}\\?"?\s*:\s*\\?"${value}\\?"`, "u");
-  const variables = new Map(
-    commands.flatMap(({ assignments }) => assignments).map((assignment) => {
-      const split = assignment.indexOf("=");
-      return [assignment.slice(0, split), assignment.slice(split + 1)];
-    }).filter(([, assigned]) => mention.test(assigned))
-  );
-  const expanded = (text) => text.replace(/\$\{?(\w+)\}?/gu, (reference, variable) => {
-    return variables.get(variable) ?? reference;
-  });
-  const outputs = commands.map((original) => {
-    const [name = ""] = original.words;
-    const target = outputTarget(original);
-    if (silentCommands.has(name) || !["stdout", "pipe"].includes(target)) return "absent";
-    const words = original.words.map(expanded);
-    const command = { ...original, words, hereDocuments: original.hereDocuments.map(expanded) };
-    const text = printedText(command);
-    const said = text ?? [...command.words, ...command.hereDocuments].join(" ");
-    if (!mention.test(said)) return "absent";
-    const object = name === "jq" ? jqObject(words) : text;
-    const prints = object !== null && isOneObject(object) && (name === "jq" ? filter : json).test(object);
-    return prints && target === "stdout" ? "printed" : "unclear";
-  });
-  if (outputs.includes("printed")) return "printed";
-  return outputs.includes("unclear") ? "unclear" : "absent";
-}
-var jqFlags = /^(?:-[acnrjS]+|--(?:ascii|compact|raw)-output|--null-input|--sort-keys|--tab)$/u;
-var jqValueOptions = /* @__PURE__ */ new Map([
-  ["--arg", 2],
-  ["--argjson", 2],
-  ["--indent", 1],
-  ["--rawfile", 2],
-  ["--slurpfile", 2]
-]);
-function jqObject(words) {
-  let withoutInput = false;
-  let position = 1;
-  while (words[position]?.startsWith("-")) {
-    const option = words[position] ?? "";
-    const values = jqValueOptions.get(option);
-    if (values === void 0 && !jqFlags.test(option)) return null;
-    withoutInput ||= option === "--null-input" || /^-\w*n/u.test(option);
-    position += 1 + (values ?? 0);
-  }
-  return withoutInput ? words[position] ?? null : null;
-}
-function isOneObject(text) {
-  const structure = text.trim().replace(/"(?:[^"\\]|\\[\s\S])*"/gu, '""');
-  if (!structure.startsWith("{")) return false;
-  let depth = 0;
-  for (let index = 0; index < structure.length; index += 1) {
-    if (structure.charAt(index) === "{") depth += 1;
-    if (structure.charAt(index) === "}") depth -= 1;
-    if (depth === 0) return index === structure.length - 1;
-  }
-  return false;
-}
 function reasonBefore(commands, { command, position }) {
   const conditional = !runsUnconditionally(command);
   const from = conditional ? listStart(commands, position) : 0;
@@ -5910,11 +6072,6 @@ function writtenReason(command) {
   const text = printedText(command);
   if (text === null) return "unclear";
   return text.trim() === "" ? "missing" : "written";
-}
-function listStart(commands, position) {
-  let start = position;
-  while (start > 0 && ["&&", "||"].includes(commands[start]?.before ?? "")) start -= 1;
-  return start;
 }
 function sharesPath(first, second) {
   if (!first.blocks.every(({ id }, level) => second.blocks[level]?.id === id)) return false;
@@ -6719,7 +6876,7 @@ var packageManagerDirectToolCommands = /* @__PURE__ */ new Map([
 ]);
 var matchCache = /* @__PURE__ */ new WeakMap();
 var searchableFileCache = /* @__PURE__ */ new WeakMap();
-async function matches(context, patterns) {
+async function matches2(context, patterns) {
   const cache = matchCache.get(context) ?? /* @__PURE__ */ new Map();
   matchCache.set(context, cache);
   const key = JSON.stringify(patterns);
@@ -6751,7 +6908,7 @@ async function safeFileSize(root, path) {
   }
 }
 async function nonEmptyMatches(context, patterns, minBytes) {
-  const found = await matches(context, patterns);
+  const found = await matches2(context, patterns);
   const qualifying = await Promise.all(
     found.map(async (path) => ({ path, size: await safeFileSize(context.metadata.root, path) }))
   );
@@ -6885,7 +7042,7 @@ function repositoryFileReader(context) {
 }
 async function readSearchableFilesUncached(context, patterns, maxFilesPerPattern, preserveCase = false) {
   const root = context.metadata.root;
-  const matched = maxFilesPerPattern ? await prioritizedMatches(context, patterns, maxFilesPerPattern) : await matches(context, patterns);
+  const matched = maxFilesPerPattern ? await prioritizedMatches(context, patterns, maxFilesPerPattern) : await matches2(context, patterns);
   const files = [];
   const tooLarge = [];
   const seenCanonicalPaths = /* @__PURE__ */ new Set();
@@ -6931,7 +7088,7 @@ async function prioritizedMatches(context, patterns, maxFilesPerPattern) {
   const seen = /* @__PURE__ */ new Set();
   const groups = await Promise.all(
     patterns.map(
-      async (pattern) => (await matches(context, [pattern])).slice(0, maxFilesPerPattern)
+      async (pattern) => (await matches2(context, [pattern])).slice(0, maxFilesPerPattern)
     )
   );
   for (let candidateIndex = 0; candidateIndex < maxFilesPerPattern; candidateIndex += 1) {
@@ -7068,7 +7225,7 @@ async function evaluateCiCommand(context, declaredCheck, controlId) {
   const providerPaths = await Promise.all(
     check.providers.map(async (provider) => ({
       id: provider.id,
-      paths: new Set(await matches(context, provider.files))
+      paths: new Set(await matches2(context, provider.files))
     }))
   );
   const githubOptions = {
@@ -7149,13 +7306,13 @@ function ciExecutionMatches(invocations, check, bindings) {
   const matchesByExecution = /* @__PURE__ */ new Map();
   const pinnedExecutions = /* @__PURE__ */ new Set();
   for (const invocation of invocations) {
-    const matches2 = matchesByExecution.get(invocation.executionGroup) ?? /* @__PURE__ */ new Set();
+    const matches3 = matchesByExecution.get(invocation.executionGroup) ?? /* @__PURE__ */ new Set();
     for (const tool of check.tools) {
       if (invocationMatchesTool(invocation, tool, bindings, check.invocation_grammar)) {
-        matches2.add(tool.id);
+        matches3.add(tool.id);
       }
     }
-    matchesByExecution.set(invocation.executionGroup, matches2);
+    matchesByExecution.set(invocation.executionGroup, matches3);
     if (invocationPinsRuntime(invocation, check.runtime_setups)) {
       pinnedExecutions.add(invocation.executionGroup);
     }
@@ -7307,7 +7464,7 @@ var ciExclusionDescriptions = {
 };
 var ciExclusionLocationLimit = 3;
 var ciMissingScriptLimit = 5;
-function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, matches2) {
+function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations, matches3) {
   const notes = [];
   const relevant = /* @__PURE__ */ new Map();
   for (const exclusion of exclusions) {
@@ -7326,7 +7483,7 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
       `${locations.length} recognized candidate(s) excluded because the ${ciExclusionDescriptions[reason]} (${limitedList(locations, ciExclusionLocationLimit)})`
     );
   }
-  const splitNote = ciSplitMatchNote(check, matches2);
+  const splitNote = ciSplitMatchNote(check, matches3);
   if (splitNote) notes.push(splitNote);
   const rootInvocations = exclusions.filter(({ reason }) => reason !== "working-directory").flatMap(({ invocations }) => invocations);
   const missingScripts = missingPackageScripts(
@@ -7341,22 +7498,22 @@ function ciNotCountedExplanation(check, bindings, exclusions, countedInvocations
   }
   return notes.length > 0 ? `. Not counted: ${notes.join("; ")}` : "";
 }
-function ciSplitMatchNote(check, matches2) {
-  if (matches2.aggregate < check.min_tools) return null;
+function ciSplitMatchNote(check, matches3) {
+  if (matches3.aggregate < check.min_tools) return null;
   if (check.tool_match_mode === "same-execution") {
-    if (matches2.strongestExecution >= check.min_tools) return null;
-    return `recognized command classes are split across separate jobs or trigger events (aggregate ${matches2.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`;
+    if (matches3.strongestExecution >= check.min_tools) return null;
+    return `recognized command classes are split across separate jobs or trigger events (aggregate ${matches3.aggregate}/${check.tools.length}); this benchmark version requires ${check.min_tools} in one job for one event`;
   }
   if (check.tool_match_mode !== "same-workflow") return null;
-  if (Math.max(matches2.strongestExecution, matches2.strongestWorkflow ?? 0) >= check.min_tools) {
+  if (Math.max(matches3.strongestExecution, matches3.strongestWorkflow ?? 0) >= check.min_tools) {
     return null;
   }
   const requirements = [
     ...check.job_required_tools,
     ...check.job_requires_pinned_runtime ? ["a pinned runtime"] : []
   ];
-  const ineligible = (matches2.ineligibleJobs ?? 0) > 0 ? `; ${matches2.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(", ")}` : "";
-  return `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches2.aggregate}/${check.tools.length})${ineligible}`;
+  const ineligible = (matches3.ineligibleJobs ?? 0) > 0 ? `; ${matches3.ineligibleJobs} job(s) could not contribute because they do not each prove ${requirements.join(", ")}` : "";
+  return `recognized command classes are split across separate workflow files, trigger events or jobs that cannot combine (aggregate ${matches3.aggregate}/${check.tools.length})${ineligible}`;
 }
 function limitedList(items, limit) {
   const shown = items.slice(0, limit).join(", ");
@@ -8860,7 +9017,7 @@ function termPattern(term) {
   return term.trim().split(/\s+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s_-]+");
 }
 async function evaluateMaxBytes(context, check) {
-  const paths = await matches(context, check.patterns);
+  const paths = await matches2(context, check.patterns);
   const sizes = await Promise.all(paths.map((path) => safeFileSize(context.metadata.root, path)));
   let total = 0;
   const inspected = [];
@@ -9568,7 +9725,7 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
 }
 function isRepositoryOnlyBaseline(controls, authority, records) {
   const hasActiveSupplementalEvidence = authority?.collected != null || authority?.attested != null || records.mergeRules.source !== null || records.containment.source !== null || controls.some(
-    ({ agent_evidence: agentEvidence, attestation }) => agentEvidence !== null || attestation !== null
+    ({ agent_evidence: agentEvidence, attestation, evidence }) => agentEvidence !== null || attestation !== null || evidence.some(({ confirmed_by: confirmedBy }) => confirmedBy !== void 0)
   );
   if (hasActiveSupplementalEvidence) return false;
   return controls.some(

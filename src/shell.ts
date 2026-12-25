@@ -40,6 +40,8 @@ export interface ShellCommand {
   negated: boolean;
   /** Part of what an `if`, `while` or `until` tests, so its failure stops nothing. */
   condition: boolean;
+  /** In a compound command that `&&`, `||`, `|` or `!` applies to, so its failure stops nothing. */
+  continued: boolean;
   /** In the order they apply, starting with those of the enclosing compound commands. */
   redirects: ShellRedirect[];
   hereDocuments: string[];
@@ -113,6 +115,57 @@ export function runsUnconditionally(command: ShellCommand): boolean {
     command.after !== '|' &&
     command.after !== '&'
   );
+}
+
+function continuesList(connector: ShellConnector): boolean {
+  return connector === '&&' || connector === '||' || connector === '|';
+}
+
+/** The first command of the `&&` and `||` list that the command at this position belongs to. */
+export function listStart(commands: ShellCommand[], position: number): number {
+  let start = position;
+  while (start > 0 && ['&&', '||'].includes(commands[start]?.before ?? '')) start -= 1;
+  return start;
+}
+
+const declarations = new Set(['declare', 'export', 'local', 'readonly', 'typeset']);
+
+export function isDeclaration({ words }: ShellCommand): boolean {
+  return declarations.has(words[0] ?? '');
+}
+
+export interface VariableChange {
+  name: string;
+  /** Null when the script does not spell the value out. */
+  value: string | null;
+  append: boolean;
+}
+
+/** The variables a command sets for the commands after it. */
+export function variableChanges(command: ShellCommand): VariableChange[] {
+  const [name = '', ...rest] = command.words;
+  const filled = name === 'printf' && rest[0] === '-v' ? rest.slice(1, 2) : rest;
+  if (['mapfile', 'read', 'readarray', 'unset'].includes(name) || filled !== rest) {
+    return filled
+      .filter((word) => /^\w+$/u.test(word))
+      .map((variable) => ({ name: variable, value: null, append: false }));
+  }
+  // Assignments in front of a command hold for that command only.
+  const declared = isDeclaration(command) ? rest : [];
+  return (command.words.length === 0 ? command.assignments : declared).flatMap((assignment) => {
+    const [, variable, append, value = ''] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
+    return variable === undefined ? [] : [{ name: variable, value, append: append !== '' }];
+  });
+}
+
+/** Replaces references to variables with a known value; the others stay as written. */
+export function expandVariables(
+  text: string,
+  variables: ReadonlyMap<string, string | null>,
+): string {
+  return text.replace(/\$(?:\{(\w+)\}|(\w+))/gu, (reference, braced?: string, plain?: string) => {
+    return variables.get(braced ?? plain ?? '') ?? reference;
+  });
 }
 
 /** Where a command's standard output goes once its redirections apply. */
@@ -448,6 +501,7 @@ interface Frame {
   /** Where the list that the compound command belongs to starts. */
   listFrom: number;
   choice: number;
+  negated: boolean;
   kind: 'if' | 'while' | 'until' | 'for' | 'case' | 'group';
 }
 
@@ -514,6 +568,7 @@ class StructureReader {
 
   private connect(connector: ShellConnector): void {
     if (this.lastCommand) this.lastCommand.after = connector;
+    if (this.lastCompound && continuesList(connector)) this.markContinued(this.lastCompound.from);
     // Each part of a pipeline and a whole background list run in a process of their own, so an
     // `exit` there does not end the script.
     if (this.lastCompound && connector === '|') this.separateProcess(this.lastCompound.from, '|');
@@ -522,6 +577,10 @@ class StructureReader {
     this.lastCommand = null;
     this.lastCompound = null;
     this.connector = connector;
+  }
+
+  private markContinued(from: number): void {
+    for (const command of this.found.slice(from)) command.continued = true;
   }
 
   private separateProcess(from: number, followedBy: '|' | '&'): void {
@@ -603,6 +662,7 @@ class StructureReader {
       from,
       listFrom: this.listFrom,
       choice: this.blockCount,
+      negated: this.negated,
     });
     this.startList();
     this.negated = false;
@@ -611,6 +671,7 @@ class StructureReader {
   private close(closer: Frame['closes']): void {
     const frame = this.frames.pop();
     if (frame?.closes !== closer) throw new UnsupportedShell();
+    if (frame.negated) this.markContinued(frame.from);
     this.startList();
     this.listFrom = frame.listFrom;
     this.lastCompound = { from: frame.from };
@@ -784,7 +845,6 @@ class StructureReader {
     const split = from < 0 ? words.length : from;
     const bodies = redirects.flatMap(({ body }) => (body === null ? [] : [body]));
     const own = words.slice(split).map(({ value }) => value);
-    const frame = this.frames.at(-1);
     return {
       words: own,
       assignments: words.slice(0, split).map(({ value }) => value),
@@ -793,7 +853,10 @@ class StructureReader {
       before: this.connector,
       after: ';',
       negated: this.negated,
-      condition: frame?.branch === null && ['if', 'while', 'until'].includes(frame.kind),
+      condition: this.frames.some(
+        ({ branch, kind }) => branch === null && ['if', 'while', 'until'].includes(kind),
+      ),
+      continued: false,
       redirects: redirects.map(({ redirect }) => redirect),
       hereDocuments: bodies,
       blocks: this.blocks(),
@@ -940,7 +1003,9 @@ export function inlinedCommands(script: ShellScript): ShellCommand[] {
       const blocks = [...callerBlocks(command, fresh), ...inner];
       const redirects = [...command.redirects, ...part.redirects];
       const condition = command.condition || part.condition;
-      return expand({ ...part, blocks, redirects, condition }, [...calling, name]);
+      const continued =
+        command.continued || part.continued || command.negated || continuesList(command.after);
+      return expand({ ...part, blocks, redirects, condition, continued }, [...calling, name]);
     });
   };
   return script.commands

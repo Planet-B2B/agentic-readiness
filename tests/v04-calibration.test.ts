@@ -3837,6 +3837,35 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     expect(await v05Mismatches(v05HarnessEdgeCases)).toEqual([]);
   }, 60_000);
 
+  it('does not call an assessment repository-only when a session confirms a hook', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({
+      'scripts/agent-preflight.sh': v05Preflight,
+      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+    });
+    try {
+      const run = (sessions: Record<string, unknown>[]) =>
+        assess(repository, benchmark, controls, 'pr-creation', {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence: v05EvidenceBundle(repository, { sessions }),
+        });
+      const { warnings } = await run([]);
+      expect(warnings?.join()).toContain('Repository-only baseline');
+      const session = {
+        collected_at: '2026-12-13T08:00:00Z',
+        expires_at: '2027-01-13T08:00:00Z',
+        project_settings_trusted: true,
+        effective_hooks: [{ event: 'UserPromptSubmit', command: v05PreflightCommand }],
+      };
+      const confirmed = await run([session]);
+      expect(controlStatus(confirmed, 'ADRB-ENV-006')?.status).toBe('met');
+      expect(confirmed.warnings?.join()).not.toContain('Repository-only baseline');
+      expect(toMarkdown(confirmed)).toContain('**evidence-assisted assessment**');
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('counts a preflight claim only beside session records and never against a judged hook', async () => {
     const { benchmark, controls } = await loadBenchmark(v05Root);
     const preflight = async (files: Record<string, string>, contents: Record<string, unknown>) => {
@@ -4886,15 +4915,16 @@ const v05PreflightScriptCase = (
   id: string,
   status: 'met' | 'not_met' | 'unknown',
   lines: string[],
+  event = 'UserPromptSubmit',
 ): CalibrationCase =>
   v05HarnessCase(
     id,
     {
-      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.claude/settings.json': v05HookFile(event, v05PreflightCommand),
       'scripts/agent-preflight.sh': ['#!/usr/bin/env bash', ...lines, ''].join('\n'),
     },
     status,
-    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+    [v05Session(event, v05PreflightCommand)],
   );
 
 const v05HarnessEdgeCases: CalibrationCase[] = [
@@ -5053,6 +5083,80 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
   v05PreflightScriptCase('decision-that-jq-filters', 'unknown', [
     'jq -n \'{decision: "block"} | select(false)\'',
   ]),
+  ...(
+    [
+      ['printed-before-its-assignment', 'not_met', ['echo "$payload"', 'payload=$block']],
+      [
+        'overwritten-by-another',
+        'not_met',
+        ['payload=$block', 'payload=$allow', 'echo "$payload"'],
+      ],
+      [
+        'replaced-on-one-path',
+        'unknown',
+        ['payload=$block', 'if test -f .ok; then payload=$allow; fi', 'echo "$payload"'],
+      ],
+      [
+        'set-where-it-is-printed',
+        'met',
+        ['payload=$allow', 'test -f .ok || { payload=$block; echo "$payload"; }'],
+      ],
+      ['set-in-another-branch', 'not_met', ['if $ok; then p=$block; else echo "$p"; fi']],
+      ['set-in-a-subshell', 'not_met', ['(payload=$block)', 'echo "$payload"']],
+      ['after-other-output', 'unknown', ['echo "Checking"', 'echo "$block"']],
+    ] as const
+  ).map(([id, status, lines]) =>
+    v05PreflightScriptCase(`decision-${id}`, status, [
+      'block=\'{"decision":"block","reason":"node is not installed"}\'',
+      'allow=\'{"decision":"allow"}\'',
+      ...lines,
+    ]),
+  ),
+  ...(
+    [
+      ['in-malformed-json', 'unknown', '{"decision":"block",}'],
+      ['under-an-unrelated-key', 'not_met', '{"log":{"decision":"block"}}'],
+      ['repeated-with-another-value', 'not_met', '{"decision":"block","decision":"allow"}'],
+      ['with-a-computed-value', 'unknown', '{"decision":"$verdict"}'],
+    ] as const
+  ).map(([id, status, json]) =>
+    v05PreflightScriptCase(`decision-${id}`, status, [`echo '${json}'`]),
+  ),
+  ...(
+    [
+      ['at-its-path', 'met', '{"hookSpecificOutput":{"hookEventName":"PreToolUse",DENY}}'],
+      ['at-the-top-level', 'not_met', '{DENY}'],
+      ['for-another-event', 'not_met', '{"hookSpecificOutput":{"hookEventName":"Stop",DENY}}'],
+    ] as const
+  ).map(([id, status, json]) =>
+    v05PreflightScriptCase(
+      `tool-decision-${id}`,
+      status,
+      [`echo '${json.replace('DENY', '"permissionDecision":"deny"')}'`],
+      'PreToolUse',
+    ),
+  ),
+  v05PreflightScriptCase('decision-in-a-jq-argument', 'met', [
+    'jq -n --arg verdict block \'{decision: $verdict, "reason": "node is not installed"}\'',
+  ]),
+  ...(
+    [
+      ['before-an-unrelated-list', 'met', 'PREFLIGHT; { echo done; } || true'],
+      ['in-a-group-that-hides-its-failure', 'not_met', '{ PREFLIGHT; } || true'],
+      ['in-a-negated-group', 'not_met', '! { PREFLIGHT; }'],
+      ['in-a-group-that-is-tested', 'not_met', 'if { PREFLIGHT; }; then echo ready; fi'],
+    ] as const
+  ).map(([id, status, run]) =>
+    v05HarnessCase(
+      `ci-preflight-${id}`,
+      v05CiPreflight([
+        `- run: ${JSON.stringify(run.replace('PREFLIGHT', v05PreflightCommand))}`,
+        `- run: ${v05AgentRun}`,
+      ]),
+      status,
+      [v05Session('UserPromptSubmit', v05PreflightCommand)],
+    ),
+  ),
   v05PreflightScriptCase('blocking-exit-in-a-background-group', 'not_met', [
     '{ exit 2; } &',
     'wait',
@@ -5635,12 +5739,19 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
     'npx -y @anthropic-ai/claude-code@latest -p Review --max-turns 10',
     'sudo -u agent env -u DEBUG CI=1 nice -n 5 claude -p Review --max-turns 10',
     'timeout -k 30s --signal=TERM 15m codex exec Review',
+    'timeout -s 0 -k 30s 15m codex exec Review',
   ].map((command, index) =>
     v05DecisionCase(`agent-behind-known-wrappers-${index + 1}`, 'met', 'failure()', {
       agent: [`      - run: ${JSON.stringify(command)}`],
     }),
   ),
-  ...['timeout 0 nice -n 5', 'timeout -k 5 0', 'timeout "$LIMIT" nice -n 5'].map((wrapper, index) =>
+  ...[
+    'timeout 0 nice -n 5',
+    'timeout -k 5 0',
+    'timeout "$LIMIT" nice -n 5',
+    'timeout --signal=0 20m',
+    'timeout -sCONT -k 0 20m',
+  ].map((wrapper, index) =>
     v05DecisionCase(`timeout-wrapper-without-a-limit-${index + 1}`, 'not_met', 'failure()', {
       agent: [`      - run: ${JSON.stringify(`${wrapper} codex exec Review`)}`],
       summary: 'starts Codex with no turn, time or spend cap',
@@ -5879,6 +5990,30 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
     ),
     'met',
     'rounds gated by step "Count rounds"',
+  ),
+  ...(
+    [
+      ['started-directly', 'met', './scripts/review-round.sh "$PR"'],
+      ['started-with-shell-options', 'met', 'nice -n 5 bash -euo pipefail SCRIPT "$PR"'],
+      ['made-executable-first', 'met', 'chmod +x SCRIPT && ./SCRIPT "$PR"'],
+      ['only-printed', 'not_met', 'echo SCRIPT'],
+      ['only-listed', 'not_met', 'ls -l SCRIPT'],
+      ['only-checked-for-syntax', 'unknown', 'bash -n SCRIPT'],
+      ['behind-an-unknown-command', 'unknown', 'retry 3 SCRIPT "$PR"'],
+      ['in-a-group-that-hides-its-failure', 'not_met', '{ bash SCRIPT "$PR"; } || true'],
+    ] as const
+  ).map(([id, status, run]) =>
+    v05RunCap(
+      `round-gate-script-${id}`,
+      v05RunCapWorkflow(
+        '[issue_comment]',
+        v05AgentJob(v05Claude(' --max-turns 20'), { before: v05Gate() }),
+      ).replace(
+        'bash scripts/review-round.sh "$PR"',
+        JSON.stringify(run.replaceAll('SCRIPT', 'scripts/review-round.sh')),
+      ),
+      status,
+    ),
   ),
   v05RunCap(
     'round-gate-that-may-fail-without-stopping',

@@ -1,12 +1,18 @@
 import type { ConditionState } from './conditions.js';
 import { failFastAt } from './githubrun.js';
 import {
+  expandVariables,
   inlinedCommands,
+  inlineShells,
+  isDeclaration,
   parseShell,
   printedText,
+  printers,
   type ShellCommand,
   type ShellScript,
+  variableChanges,
 } from './shell.js';
+import { baseName, wrappedCommand } from './wrappers.js';
 
 /**
  * Follows a round gate from the command that names the decision to the end of its step, and says how
@@ -40,8 +46,27 @@ export const unreadGate: GateResult[] = [
 ];
 
 const outputFile = /^\$(?:GITHUB_OUTPUT|\{GITHUB_OUTPUT\})$/u;
-const declarations = new Set(['declare', 'export', 'local', 'readonly', 'typeset']);
 const shellScript = /\.(?:ba)?sh$/iu;
+/** Options of a shell that still runs the script after them; `-n`, for one, only checks it. */
+const shellOptions = /^(?:-[aefhlux]*(?:o pipefail)?(?: |$))*$/u;
+/** Commands that read or change the files they name and run none of them. */
+const fileCommands = new Set([
+  '[',
+  '[[',
+  'cat',
+  'chmod',
+  'cp',
+  'git',
+  'grep',
+  'head',
+  'ls',
+  'rm',
+  'sha256sum',
+  'shellcheck',
+  'tail',
+  'test',
+  'wc',
+]);
 
 type Relation = 'runs' | 'maybe' | 'excluded';
 type Status = 'success' | 'failure';
@@ -61,9 +86,8 @@ export function gateResults(step: GateStep): GateResult[] {
     const direct = namesDecisionAt(commands, position, variables(), step)
       ? new Walk(commands, position, variables(), step, step.failFast).results('success')
       : [];
-    const called = calledScript(command, step);
-    if (!called) return direct;
-    const inside = 'unread' in called ? unreadGate : scriptResults(called.script, command, step);
+    const inside = calledResults(command, step);
+    if (!inside) return direct;
     return [
       ...direct,
       ...inside.flatMap((result) =>
@@ -75,30 +99,51 @@ export function gateResults(step: GateStep): GateResult[] {
   });
 }
 
-function calledScript(
-  { words }: ShellCommand,
-  step: GateStep,
-): { script: ShellScript } | { unread: true } | null {
-  for (const word of words) {
-    const path = step.scriptPath(word);
-    const text = path === null ? undefined : step.scripts.get(path);
-    if (path === null || text === undefined || !step.namesDecision(text)) continue;
-    const script = shellScript.test(path) ? parseShell(text) : null;
-    return script ? { script } : { unread: true };
-  }
-  return null;
+interface InvokedScript {
+  path: string;
+  /** The position of the script among the command's words. */
+  position: number;
+  /** Whether the command surely runs the script, in a shell of its own. */
+  certain: boolean;
+  failFast: boolean;
 }
 
-function scriptResults(script: ShellScript, call: ShellCommand, step: GateStep): GateResult[] {
+/** The tracked script that a command runs or may run; naming one in an argument runs nothing. */
+function invokedScript({ words }: ShellCommand, step: GateStep): InvokedScript | null {
+  const run = wrappedCommand(words).index;
+  const name = baseName(words[run] ?? '');
+  if (printers.has(name) || fileCommands.has(name)) return null;
+  const position = words.findIndex((word, index) => index >= run && step.scriptPath(word) !== null);
+  const path = step.scriptPath(words[position] ?? '');
+  if (path === null) return null;
+  const options = words.slice(run + 1, position).join(' ');
+  const certain = position === run || (inlineShells.test(name) && shellOptions.test(options));
+  return { path, position, certain, failFast: /(?:^| )-[a-z]*e/u.test(options) };
+}
+
+function calledResults(command: ShellCommand, step: GateStep): GateResult[] | null {
+  const invoked = invokedScript(command, step);
+  const text = invoked ? step.scripts.get(invoked.path) : undefined;
+  if (!invoked || text === undefined || !step.namesDecision(text)) return null;
+  const readable = invoked.certain && shellScript.test(invoked.path);
+  const script = readable ? parseShell(text) : null;
+  return script ? scriptResults(script, command, invoked, step) : unreadGate;
+}
+
+function scriptResults(
+  script: ShellScript,
+  call: ShellCommand,
+  { position: scriptAt, failFast }: InvokedScript,
+  step: GateStep,
+): GateResult[] {
   const commands = inlinedCommands(script);
-  const scriptAt = call.words.findIndex((word) => step.scriptPath(word) !== null);
   const variables = new Map<string, string | null>(step.variables);
   call.words.slice(scriptAt + 1).forEach((word, index) => {
     variables.set(String(index + 1), /[$`]/u.test(word) ? null : word);
   });
   return commands.flatMap((_command, position) =>
     namesDecisionAt(commands, position, variables, step)
-      ? new Walk(commands, position, new Map(variables), step, false).results('success')
+      ? new Walk(commands, position, new Map(variables), step, failFast).results('success')
       : [],
   );
 }
@@ -112,11 +157,11 @@ function namesDecisionAt(
 ): boolean {
   const command = commands[position];
   if (!command || command.words.length === 0 || command.condition) return false;
-  if (declarations.has(command.words[0] ?? '')) return false;
+  if (isDeclaration(command)) return false;
   const known = new Map(variables);
   for (const earlier of commands.slice(0, position)) assign(earlier, known, 'runs');
   const text = [...command.words, ...command.hereDocuments].join(' ');
-  return step.namesDecision(expand(text, known));
+  return step.namesDecision(expandVariables(text, known));
 }
 
 /** One pass over a script's commands along the path that reaches the decision. */
@@ -174,7 +219,10 @@ class Walk {
     // A failing test or pipeline part may or may not stop the script, so both ways stay open.
     if (status === 'failure' && (piped || decision.condition)) return ['success', 'failure'];
     const initial = decision.negated ? opposite(status) : status;
-    const stops = decision.after === ';' && failFastAt(this.commands, this.decision, this.failFast);
+    const stops =
+      decision.after === ';' &&
+      !decision.continued &&
+      failFastAt(this.commands, this.decision, this.failFast);
     if (initial === 'failure' && stops) return ['failure'];
     const path: PathStatus = { list: initial, last: initial };
     for (let position = this.decision + 1; position < this.commands.length; position += 1) {
@@ -248,11 +296,9 @@ class Walk {
     if (command.redirects.some(({ target }) => outputFile.test(target))) return true;
     if (command.words[0] === 'tee') return command.words.some((word) => outputFile.test(word));
     // Another script the path runs may write outputs of its own.
-    return command.words.some((word) => {
-      const path = this.step.scriptPath(word);
-      if (path === null || command === this.commands[this.decision]) return false;
-      return this.step.scripts.get(path)?.includes('GITHUB_OUTPUT') ?? true;
-    });
+    const invoked = invokedScript(command, this.step);
+    if (!invoked || command === this.commands[this.decision]) return false;
+    return this.step.scripts.get(invoked.path)?.includes('GITHUB_OUTPUT') ?? true;
   }
 
   private write(position: number, relation: Relation): void {
@@ -264,7 +310,7 @@ class Walk {
       return;
     }
     for (const line of nonEmptyLines(text)) {
-      const output = expand(line, this.variables);
+      const output = expandVariables(line, this.variables);
       const split = output.indexOf('=');
       const name = output.slice(0, split).trim().toLowerCase();
       if (split < 1 || !/^[\w-]+$/u.test(name)) {
@@ -298,34 +344,19 @@ function exitStatus(command: ShellCommand, variables: Variables): Status[] | nul
   if (name === 'exec' && command.words.length === 1) return null;
   // Leaving a function with a status, or handing over to another program, is not followed.
   if (name === 'return') return argument === '' || argument === '0' ? null : ['success', 'failure'];
-  const text = expand(argument, variables);
+  const text = expandVariables(argument, variables);
   if (name === 'exec' || !/^\d+$/u.test(text)) return ['success', 'failure'];
   return [Number(text) === 0 ? 'success' : 'failure'];
 }
 
 function assign(command: ShellCommand, variables: Variables, relation: Relation): void {
-  if (relation === 'excluded') return;
-  const [name = '', ...rest] = command.words;
-  if (name === 'read' || name === 'unset') rest.forEach((word) => variables.set(word, null));
-  const declared = declarations.has(name) ? rest : [];
-  // Assignments in front of a command hold for that command only.
-  const own = command.words.length === 0 ? command.assignments : declared;
   const isolated = command.blocks.some(({ kind }) => kind === 'subshell');
-  for (const assignment of isolated ? [] : own) {
-    const [, variable, append, value = ''] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
-    if (variable === undefined) continue;
-    const text = expand(value, variables);
-    const fixed = relation === 'runs' && append === '' && !/[$`]/u.test(text) ? text : null;
-    variables.set(variable, fixed);
+  if (relation === 'excluded' || isolated) return;
+  for (const { name, value, append } of variableChanges(command)) {
+    const text = value === null || append ? null : expandVariables(value, variables);
+    const fixed = relation === 'runs' && text !== null && !/[$`]/u.test(text);
+    variables.set(name, fixed ? text : null);
   }
-}
-
-/** Replaces references to variables with a known value; the others stay as written. */
-function expand(text: string, variables: ReadonlyMap<string, string | null>): string {
-  return text.replace(/\$(?:\{(\w+)\}|(\w+))/gu, (reference, braced?: string, plain?: string) => {
-    const value = variables.get(braced ?? plain ?? '');
-    return value ?? reference;
-  });
 }
 
 function nonEmptyLines(text: string): string[] {

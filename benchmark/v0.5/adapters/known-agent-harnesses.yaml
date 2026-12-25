@@ -325,11 +325,14 @@ extensions:
         blocking_events:
           - event: UserPromptSubmit
             before: every-prompt
-            json_decisions: [{ field: decision, value: block }]
+            json_decisions: [{ path: decision, value: block }]
           - event: PreToolUse
             before: every-tool-call
             matcher_must_cover_all: true
-            json_decisions: [{ field: permissionDecision, value: deny }]
+            json_decisions:
+              - path: hookSpecificOutput.permissionDecision
+                value: deny
+                event_path: hookSpecificOutput.hookEventName
         blocking_exit_code: 2
         exit_requires_stderr_reason: false
         launchers:
@@ -350,13 +353,15 @@ extensions:
         blocking_events:
           - event: UserPromptSubmit
             before: every-prompt
-            json_decisions: [{ field: decision, value: block }]
+            json_decisions: [{ path: decision, value: block }]
           - event: PreToolUse
             before: every-tool-call
             matcher_must_cover_all: true
             json_decisions:
-              - { field: permissionDecision, value: deny }
-              - { field: decision, value: block }
+              - path: hookSpecificOutput.permissionDecision
+                value: deny
+                event_path: hookSpecificOutput.hookEventName
+              - { path: decision, value: block }
         blocking_exit_code: 2
         exit_requires_stderr_reason: true
         launchers:

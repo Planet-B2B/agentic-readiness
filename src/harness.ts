@@ -1,11 +1,13 @@
 import { parse } from 'yaml';
 import { evaluateCondition } from './conditions.js';
+import { decisionOutput, silentCommands } from './decisions.js';
 import { commandFailsStep, githubStepRun, invalidWorkflowPart } from './githubrun.js';
 import { lineLaunches, stepLaunches } from './launches.js';
 import { asRecord, withNotes } from './records.js';
 import type { CheckStatus, Harness, HarnessBlockingEvent, HarnessSession } from './schema.js';
 import {
   inlinedCommands,
+  listStart,
   outputTarget,
   parseShell,
   printedText,
@@ -241,24 +243,6 @@ interface ShellExit {
   code: number | null;
 }
 
-/** Commands that print nothing when they work. */
-const silentCommands = new Set([
-  '',
-  ':',
-  '[',
-  '[[',
-  'cd',
-  'declare',
-  'exit',
-  'export',
-  'false',
-  'local',
-  'readonly',
-  'set',
-  'test',
-  'true',
-]);
-
 type BlockingResult = { method: string } | { reason: string } | { unread: string };
 
 /** Reads a shell preflight's failure paths against one harness event's blocking contract. */
@@ -306,8 +290,8 @@ function decisionBlocking(
   commands: ShellCommand[],
 ): BlockingResult {
   const outputs = contract.json_decisions.map((decision) => ({
-    decision: `structured "${decision.field}": "${decision.value}" output`,
-    output: decisionOutput(commands, decision),
+    decision: `structured "${decision.path}": "${decision.value}" output`,
+    output: decisionOutput(commands, decision, contract.event),
   }));
   const printed = outputs.find(({ output }) => output === 'printed');
   if (printed) return { method: `a ${printed.decision}` };
@@ -337,84 +321,6 @@ function shellExits(commands: ShellCommand[]): ShellExit[] {
   });
 }
 
-type DecisionOutput = 'printed' | 'unclear' | 'absent';
-
-/** Whether a command the script can reach prints the decision to the harness on standard output. */
-function decisionOutput(
-  commands: ShellCommand[],
-  { field, value }: HarnessBlockingEvent['json_decisions'][number],
-): DecisionOutput {
-  const json = new RegExp(String.raw`"${field}"\s*:\s*"${value}"`, 'u');
-  const filter = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, 'u');
-  const mention = new RegExp(String.raw`\b${field}\\?"?\s*:\s*\\?"${value}\\?"`, 'u');
-  const variables = new Map(
-    commands
-      .flatMap(({ assignments }) => assignments)
-      .map((assignment) => {
-        const split = assignment.indexOf('=');
-        return [assignment.slice(0, split), assignment.slice(split + 1)] as const;
-      })
-      .filter(([, assigned]) => mention.test(assigned)),
-  );
-  const expanded = (text: string) =>
-    text.replace(/\$\{?(\w+)\}?/gu, (reference, variable: string) => {
-      return variables.get(variable) ?? reference;
-    });
-  const outputs = commands.map((original): DecisionOutput => {
-    const [name = ''] = original.words;
-    const target = outputTarget(original);
-    if (silentCommands.has(name) || !['stdout', 'pipe'].includes(target)) return 'absent';
-    const words = original.words.map(expanded);
-    const command = { ...original, words, hereDocuments: original.hereDocuments.map(expanded) };
-    const text = printedText(command);
-    const said = text ?? [...command.words, ...command.hereDocuments].join(' ');
-    if (!mention.test(said)) return 'absent';
-    const object = name === 'jq' ? jqObject(words) : text;
-    const prints =
-      object !== null && isOneObject(object) && (name === 'jq' ? filter : json).test(object);
-    return prints && target === 'stdout' ? 'printed' : 'unclear';
-  });
-  if (outputs.includes('printed')) return 'printed';
-  return outputs.includes('unclear') ? 'unclear' : 'absent';
-}
-
-/** Options of `jq` that change only how it prints, and those that take values. */
-const jqFlags = /^(?:-[acnrjS]+|--(?:ascii|compact|raw)-output|--null-input|--sort-keys|--tab)$/u;
-const jqValueOptions = new Map([
-  ['--arg', 2],
-  ['--argjson', 2],
-  ['--indent', 1],
-  ['--rawfile', 2],
-  ['--slurpfile', 2],
-]);
-
-/** The program of a `jq` command that builds its output without reading input, or null. */
-function jqObject(words: string[]): string | null {
-  let withoutInput = false;
-  let position = 1;
-  while (words[position]?.startsWith('-')) {
-    const option = words[position] ?? '';
-    const values = jqValueOptions.get(option);
-    if (values === undefined && !jqFlags.test(option)) return null;
-    withoutInput ||= option === '--null-input' || /^-\w*n/u.test(option);
-    position += 1 + (values ?? 0);
-  }
-  return withoutInput ? (words[position] ?? null) : null;
-}
-
-/** Whether a text is one `{ ... }` and nothing else. */
-function isOneObject(text: string): boolean {
-  const structure = text.trim().replace(/"(?:[^"\\]|\\[\s\S])*"/gu, '""');
-  if (!structure.startsWith('{')) return false;
-  let depth = 0;
-  for (let index = 0; index < structure.length; index += 1) {
-    if (structure.charAt(index) === '{') depth += 1;
-    if (structure.charAt(index) === '}') depth -= 1;
-    if (depth === 0) return index === structure.length - 1;
-  }
-  return false;
-}
-
 type StderrReason = 'written' | 'unclear' | 'missing';
 
 /** Whether a command that always runs before this exit writes a reason to standard error. */
@@ -439,13 +345,6 @@ function writtenReason(command: ShellCommand): StderrReason {
   const text = printedText(command);
   if (text === null) return 'unclear';
   return text.trim() === '' ? 'missing' : 'written';
-}
-
-/** The first command of the `&&` and `||` list that the command at this position belongs to. */
-function listStart(commands: ShellCommand[], position: number): number {
-  let start = position;
-  while (start > 0 && ['&&', '||'].includes(commands[start]?.before ?? '')) start -= 1;
-  return start;
 }
 
 /** Whether both commands run in one block, or in one function on the way to the second command. */

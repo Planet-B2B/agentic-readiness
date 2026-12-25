@@ -221,10 +221,14 @@ const HarnessUnsupportedHookFileSchema = z
   })
   .strict();
 
+const jsonPath = z.string().regex(/^[A-Za-z]+(?:\.[A-Za-z]+)*$/);
+
 const HarnessJsonDecisionSchema = z
   .object({
-    field: z.string().regex(/^[A-Za-z]+$/),
+    path: jsonPath,
     value: z.string().regex(/^[a-z]+$/),
+    /** Where the printed object must name the event, if the harness requires that. */
+    event_path: jsonPath.optional(),
   })
   .strict();
 

@@ -166,16 +166,10 @@ export function failureEndsStep(
 ): boolean {
   const command = commands[position];
   if (!command || command.negated || command.condition || command.after !== ';') return false;
+  // `{ launch; } || true` hides the failure.
+  if (command.continued) return false;
   // Nothing waits for a background list, so its failure is lost.
   if (command.blocks.some(({ followedBy }) => followedBy === '&')) return false;
-  // `{ launch; } || true` hides the failure: a later command continues the list the block is in.
-  const handled = commands
-    .slice(position + 1)
-    .some(
-      ({ before }, offset) =>
-        ['&&', '||', '|'].includes(before) && commands[position + offset]?.after === ';',
-    );
-  if (handled) return false;
   return position === commands.length - 1 || failFastAt(commands, position, failFast);
 }
 
