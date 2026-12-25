@@ -203,6 +203,8 @@ export function commandFailsStep(
   failFast: boolean,
 ): boolean {
   const command = commands[position];
-  if (!command || command.blocks.length > 0 || !runsUnconditionally(command)) return false;
+  if (!command || !runsUnconditionally(command)) return false;
+  // An inlined function runs in the calling shell; any other block may skip it or hide its failure.
+  if (command.blocks.some(({ kind }) => kind !== 'function')) return false;
   return failureEndsStep(commands, position, failFast);
 }

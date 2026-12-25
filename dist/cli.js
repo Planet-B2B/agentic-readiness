@@ -4048,9 +4048,13 @@ function calledFunctions(commands, defined) {
   return called;
 }
 function calledNames(command) {
-  const [name = "", argument = ""] = command.words;
+  const [name = ""] = command.words;
   const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
-  return name === "trap" ? [name, ...argument.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested] : [name, ...nested];
+  const [handler = ""] = name === "trap" ? trapArguments(command) : [];
+  return [name, ...handler.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested];
+}
+function trapArguments({ words }) {
+  return words.slice(words[1] === "--" ? 2 : 1);
 }
 function inlinedCommands(script) {
   const bodies = /* @__PURE__ */ new Map();
@@ -4091,7 +4095,7 @@ function inlinedCommands(script) {
 }
 function replacesStatus(trap, commands, depth) {
   if (!trap.live || trap.words[0] !== "trap") return false;
-  const [handler = "", ...signals] = trap.words.slice(trap.words[1] === "--" ? 2 : 1);
+  const [handler = "", ...signals] = trapArguments(trap);
   const watched = new Set(signals.map((signal) => signal.toUpperCase().replace(/^SIG/u, "")));
   const atExit = ["EXIT", "0", "DEBUG", "RETURN"].some((signal) => watched.has(signal));
   if (!atExit && !watched.has("ERR") || handler === "-") return false;
@@ -4099,17 +4103,22 @@ function replacesStatus(trap, commands, depth) {
   if (!script) return true;
   const functions = commands.filter((command) => enclosingFunction(command) !== null);
   const steps = inlinedCommands({ commands: [...functions, ...script.commands] });
-  const saved = new Set(
-    steps.slice(0, 1).flatMap(variableChanges).filter(({ value }) => value === "$?").map(({ name }) => name)
-  );
+  const saved = savedStatus(steps);
   return steps.some(({ words: [name = "", status], blocks }, position) => {
-    if (name.startsWith("$") || name === "exec" && status !== void 0) return true;
-    if (name !== "exit" || blocks.some(({ kind }) => kind === "subshell")) return false;
+    if (blocks.some(({ kind }) => kind === "subshell")) return false;
+    if (name.startsWith("$") || [".", "builtin", "eval", "source"].includes(name)) return true;
+    if (name === "exec") return status !== void 0;
+    if (name !== "exit") return name === "command" && status === "exit";
     if (status === void 0 || status === "$?" && position === 0) return false;
-    const [, braced, plain] = /^\$(?:\{(\w+)\}|(\w+))$/u.exec(status) ?? [];
-    if (saved.has(braced ?? plain ?? "")) return false;
+    if (saved !== null && ["$" + saved, "${" + saved + "}"].includes(status)) return false;
     return atExit || !/^\d*[1-9]\d*$/u.test(status);
   });
+}
+function savedStatus([first, ...others]) {
+  const [kept, ...more] = first ? variableChanges(first) : [];
+  if (kept?.value !== "$?") return null;
+  const later = [...more, ...others.flatMap(variableChanges)];
+  return later.some(({ name }) => name === kept.name) ? null : kept.name;
 }
 function callerBlocks(call, fresh) {
   const blocks = [...call.blocks];
@@ -4261,7 +4270,8 @@ function failureEndsStep(commands, position, failFast) {
 }
 function commandFailsStep(commands, position, failFast) {
   const command = commands[position];
-  if (!command || command.blocks.length > 0 || !runsUnconditionally(command)) return false;
+  if (!command || !runsUnconditionally(command)) return false;
+  if (command.blocks.some(({ kind }) => kind !== "function")) return false;
   return failureEndsStep(commands, position, failFast);
 }
 

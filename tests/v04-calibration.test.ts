@@ -4793,6 +4793,25 @@ const v05EdgeCases: CalibrationCase[] = [
     ),
   ),
   v05EdgeCase(
+    'cache-key-hashes-the-file-of-a-later-setup',
+    {
+      ...v05NodeProject,
+      '.github/workflows/verify.yml': v05NodeWorkflow(`- id: deps
+  uses: actions/cache@v4
+  with:
+    path: node_modules
+    key: deps-\${{ hashFiles('.nvmrc', 'package-lock.json') }}
+- uses: actions/setup-node@v4
+  with:
+    node-version-file: .nvmrc
+- if: steps.deps.outputs.cache-hit != 'true'
+  run: npm ci
+- run: npm test
+- run: npm run lint`),
+    },
+    { 'ADRB-ENV-003': 'met' },
+  ),
+  v05EdgeCase(
     'cache-key-reads-the-output-of-a-later-setup',
     {
       ...v05NodeProject,
@@ -5456,6 +5475,9 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       ['in-a-function-that-replaces-it', 'unknown', ['done_() { exit 0; }', 'trap done_ EXIT']],
       ['that-only-cleans-up', 'met', ['trap \'rm -f "$log"\' EXIT']],
       ['that-keeps-the-status', 'met', ["trap 'status=$?; rm -f log; exit $status' EXIT"]],
+      ['after-two-dashes', 'unknown', ['done_() { exit 0; }', 'trap -- done_ EXIT']],
+      ['with-an-eval', 'unknown', ['trap \'eval "exit 0"\' EXIT']],
+      ['that-overwrites-it', 'unknown', ["trap 'status=$?; status=0; exit $status' EXIT"]],
       ['for-another-signal', 'met', ["trap 'exit 130' INT"]],
       ['that-is-cleared', 'met', ['trap - EXIT']],
     ] as const
@@ -5470,6 +5492,15 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     'false',
     'echo "node is not installed" >&2',
     'exit 2',
+  ]),
+  v05PreflightScriptCase('blocking-exit-after-a-constant-failure-in-main', 'not_met', [
+    'main() {',
+    '  set -e',
+    '  false',
+    '  echo "node is not installed" >&2',
+    '  exit 2',
+    '}',
+    'main',
   ]),
   v05PreflightScriptCase('blocking-exit-after-a-tested-constant', 'met', [
     'set -e',

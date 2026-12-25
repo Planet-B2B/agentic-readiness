@@ -112,11 +112,11 @@ v0.5 adds three CI evidence rules (RFC 004). The `same-workflow` mode accepts co
 one job, or combined across jobs of one workflow file and trigger event when each contributing job
 proves a checkout, a pinned runtime and the required locked install; separate workflow files never
 combine. A step skipped on a cache hit keeps its place only behind a recognized cache that restores
-the installed dependency tree under a key bound to both a lockfile and the runtime that an earlier step
-sets up. A tracked
-control-binding file may name a validator outside the filename lists, and a computed exit such as
-`process.exit(run())` counts as a blocking failure when `run` has a non-zero integer return outside
-its nested functions; neither removes the source-structure or CI execution checks.
+the installed dependency tree under a key bound to both a lockfile and the runtime that the job
+sets up. A tracked control-binding file may name a validator outside the filename lists, and a
+computed exit such as `process.exit(run())` counts as a blocking failure when `run` has a non-zero
+integer return outside its nested functions; neither removes the source-structure or CI execution
+checks.
 
 v0.5 also adds `harness_config` evidence for session-level outcomes. A blocking preflight wired
 through committed harness settings is reported as `harness-enforced` and stays `unknown` as a

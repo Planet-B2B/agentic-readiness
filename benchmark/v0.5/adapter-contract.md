@@ -29,10 +29,11 @@ These additions exist only in v0.5 and later catalogs; the loader rejects them i
   its place only when `<id>` is an earlier, unconditional step of that action that restores an
   installed path, is not lookup-only, and has a key that hashes a listed lockfile and is bound to the
   runtime. The key is bound when it references a version output of a runtime setup step before the
-  cache step, or hashes the runtime pin file that such a setup reads through its version-file input
-  without a version input beside it. Only what the key's `${{ }}` expressions always evaluate
-  counts, not the same text outside them. Any other cache-miss guard excludes the step, with its own
-  reason in the report.
+  cache step, or hashes the runtime pin file that a setup step before the guarded install reads
+  through its version-file input, without a version input beside it. The file is the same wherever
+  that setup stands, so it may follow the cache step. Only what the key's `${{ }}` expressions
+  always evaluate counts, not the same text outside them. Any other cache-miss guard excludes the
+  step, with its own reason in the report.
 
 ### Harness configuration evidence in v0.5
 

@@ -1089,11 +1089,15 @@ function calledFunctions(
 
 /** A command calls the function it is named after; `trap` may call any its first argument names. */
 function calledNames(command: ShellCommand): string[] {
-  const [name = '', argument = ''] = command.words;
+  const [name = ''] = command.words;
   const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
-  return name === 'trap'
-    ? [name, ...argument.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested]
-    : [name, ...nested];
+  const [handler = ''] = name === 'trap' ? trapArguments(command) : [];
+  return [name, ...handler.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested];
+}
+
+/** What a `trap` command runs, and then the signals it runs that for. */
+function trapArguments({ words }: ShellCommand): string[] {
+  return words.slice(words[1] === '--' ? 2 : 1);
 }
 
 /**
@@ -1145,7 +1149,7 @@ export function inlinedCommands(script: ShellScript): ShellCommand[] {
 /** Whether a trap may give the script another status than the one it was about to end with. */
 function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: number): boolean {
   if (!trap.live || trap.words[0] !== 'trap') return false;
-  const [handler = '', ...signals] = trap.words.slice(trap.words[1] === '--' ? 2 : 1);
+  const [handler = '', ...signals] = trapArguments(trap);
   const watched = new Set(signals.map((signal) => signal.toUpperCase().replace(/^SIG/u, '')));
   const atExit = ['EXIT', '0', 'DEBUG', 'RETURN'].some((signal) => watched.has(signal));
   if ((!atExit && !watched.has('ERR')) || handler === '-') return false;
@@ -1153,22 +1157,26 @@ function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: num
   if (!script) return true;
   const functions = commands.filter((command) => enclosingFunction(command) !== null);
   const steps = inlinedCommands({ commands: [...functions, ...script.commands] });
-  const saved = new Set(
-    steps
-      .slice(0, 1)
-      .flatMap(variableChanges)
-      .filter(({ value }) => value === '$?')
-      .map(({ name }) => name),
-  );
+  const saved = savedStatus(steps);
   return steps.some(({ words: [name = '', status], blocks }, position) => {
-    if (name.startsWith('$') || (name === 'exec' && status !== undefined)) return true;
-    if (name !== 'exit' || blocks.some(({ kind }) => kind === 'subshell')) return false;
+    if (blocks.some(({ kind }) => kind === 'subshell')) return false;
+    // These may run an `exit` that this reader does not see.
+    if (name.startsWith('$') || ['.', 'builtin', 'eval', 'source'].includes(name)) return true;
+    if (name === 'exec') return status !== undefined;
+    if (name !== 'exit') return name === 'command' && status === 'exit';
     // Without a status, `exit` in a trap keeps the one from before the trap.
     if (status === undefined || (status === '$?' && position === 0)) return false;
-    const [, braced, plain] = /^\$(?:\{(\w+)\}|(\w+))$/u.exec(status) ?? [];
-    if (saved.has(braced ?? plain ?? '')) return false;
+    if (saved !== null && ['$' + saved, '${' + saved + '}'].includes(status)) return false;
     return atExit || !/^\d*[1-9]\d*$/u.test(status);
   });
+}
+
+/** The variable that keeps the status from before a trap, unless a later command changes it. */
+function savedStatus([first, ...others]: ShellCommand[]): string | null {
+  const [kept, ...more] = first ? variableChanges(first) : [];
+  if (kept?.value !== '$?') return null;
+  const later = [...more, ...others.flatMap(variableChanges)];
+  return later.some(({ name }) => name === kept.name) ? null : kept.name;
 }
 
 /** The blocks around a function call: a call in a list or pipeline adds one of its own. */
