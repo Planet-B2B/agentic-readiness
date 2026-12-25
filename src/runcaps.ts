@@ -1,13 +1,12 @@
 import { parse } from 'yaml';
-import {
-  actionLaunch,
-  asRecord,
-  launchMatch,
-  withNotes,
-  type HarnessFile,
-  type HarnessProviderFiles,
-} from './harness.js';
+import { evaluateCondition, type ConditionResult, type ConditionState } from './conditions.js';
+import { githubStepRun } from './githubrun.js';
+import type { HarnessFile, HarnessProviderFiles } from './harness.js';
+import { lineLaunches, optionWords, stepLaunches, type AgentLaunch } from './launches.js';
+import { asRecord, withNotes } from './records.js';
+import { gateResults, gateState, unreadGate, type GateResult } from './roundgate.js';
 import type { CheckStatus, RunCapHarness } from './schema.js';
+import { liveCommands, parseShell, quotedWords } from './shell.js';
 
 /**
  * Read-only structural analysis for the `run-caps` facet of `harness_config`. It parses tracked CI
@@ -21,6 +20,8 @@ export interface RunCapInput {
   providers: HarnessProviderFiles[];
   /** Tracked scripts that workflow steps run, by repository path. */
   scripts: Map<string, string>;
+  /** Notes about CI files and scripts too large to read. */
+  unread?: string[];
   roundTerms: string[];
   decisionTerms: string[];
 }
@@ -46,7 +47,6 @@ const loopEvents = new Set([
 ]);
 
 const conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
-const nonZeroExit = /\bexit[\s(]+[1-9]/u;
 const durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
 const scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
 const scriptExtensions = ['.sh', '.bash', '.mjs', '.cjs', '.js', '.mts', '.ts', '.py'];
@@ -57,6 +57,8 @@ export interface Workflow {
   triggers: Set<string>;
   jobs: Map<string, Record<string, unknown>>;
   serialised: boolean;
+  /** The whole parsed workflow, for its defaults. */
+  document: Record<string, unknown>;
 }
 
 interface ResolvedTriggers {
@@ -64,10 +66,10 @@ interface ResolvedTriggers {
   unresolved: boolean;
 }
 
-interface Launch {
-  harness: RunCapHarness;
+interface Launch extends AgentLaunch<RunCapHarness> {
   label: string;
-  index: number;
+  /** The position of the launching step in its job. */
+  stepIndex: number;
   step: Record<string, unknown>;
 }
 
@@ -96,7 +98,7 @@ export function runCapScriptPaths(
   for (const workflow of githubWorkflows(providers).workflows) {
     for (const [, job] of workflow.jobs) {
       const steps = jobSteps(job);
-      if (!steps.some((step) => stepLaunch(step, harnesses))) continue;
+      if (!steps.some((step) => stepLaunches(step, harnesses).length > 0)) continue;
       for (const step of [...steps, ...neededSteps(workflow, job)]) {
         stepScripts(step).forEach((path) => paths.add(path));
       }
@@ -111,7 +113,7 @@ export function evaluateRunCaps(input: RunCapInput): RunCapResult {
   const findings: Findings = {
     met: [],
     gaps: [],
-    problems: [...parsed.problems, ...unparsedProviderLaunches(input)],
+    problems: [...parsed.problems, ...(input.unread ?? []), ...unparsedProviderLaunches(input)],
     references: new Set(),
     unserialised: [],
   };
@@ -121,10 +123,9 @@ export function evaluateRunCaps(input: RunCapInput): RunCapResult {
     const resolved = triggers.get(workflow.path) ?? { events: new Set<string>(), unresolved: true };
     for (const [jobId, job] of workflow.jobs) {
       const steps = jobSteps(job);
-      const jobLaunches = steps.flatMap((step, index) => {
-        const harness = stepLaunch(step, input.harnesses);
-        return harness ? [{ harness, label: stepLabel(step, index), index, step }] : [];
-      });
+      const jobLaunches = steps.flatMap((step, stepIndex) =>
+        labelledLaunches(step, stepIndex, input.harnesses),
+      );
       if (jobLaunches.length === 0) continue;
       launches += jobLaunches.length;
       findings.references.add(workflow.path);
@@ -192,6 +193,22 @@ function runCapOutcome(launches: number, findings: Findings): RunCapResult {
   };
 }
 
+/** A step's launches; each is judged by itself, because a cap on one does not stop another. */
+function labelledLaunches(
+  step: Record<string, unknown>,
+  stepIndex: number,
+  harnesses: RunCapHarness[],
+): Launch[] {
+  const launches = stepLaunches(step, harnesses);
+  const label = stepLabel(step, stepIndex);
+  return launches.map((launch, position) => ({
+    ...launch,
+    label: launches.length > 1 ? `${label}, launch ${position + 1}` : label,
+    stepIndex,
+    step,
+  }));
+}
+
 function judgeLaunch(
   context: JobContext,
   launch: Launch,
@@ -205,10 +222,12 @@ function judgeLaunch(
       `${where} sets timeout-minutes from an expression this check does not evaluate`,
     );
   }
-  if (caps.found.length === 0 && !caps.expression) {
+  if (!launch.readable) {
+    findings.problems.push(`${where} starts ${launch.harness.name} in a script it cannot read`);
+  } else if (caps.found.length === 0 && !caps.expression) {
     findings.gaps.push(`${where} starts ${launch.harness.name} with no turn, time or spend cap`);
   }
-  const decision = decisionAtCap(context, launch.index, input.decisionTerms);
+  const decision = decisionAtCap(context, launch.stepIndex, input.decisionTerms);
   if (!decision) {
     findings.gaps.push(
       `${where} has no later step that runs when the agent fails or is cancelled and names a decision`,
@@ -223,17 +242,26 @@ function judgeLaunch(
   }
 }
 
-/** Records a loop-triggered launch's round gate, or the gap when it has none. */
+/** Records a loop-triggered launch's round gate, or what is wrong when none stops it. */
 function judgeRoundGate(
   context: JobContext,
   launch: Launch,
   input: RunCapInput,
   findings: Findings,
 ): string | null {
-  const found = roundGate(context, launch, input);
+  const where = `${context.workflow.path} job ${context.jobId}, ${launch.label}`;
+  const gates = roundGates(context, launch, input);
+  const found = gates.find(({ launch: result }) => result === 'skipped');
+  const unclear = gates.find(({ launch: result }) => result === 'unknown');
+  if (!found && unclear) {
+    findings.problems.push(
+      `${where} runs on ${context.loop.join(', ')}, and this check cannot tell whether ${unclear.label} stops it at the round budget`,
+    );
+    return null;
+  }
   if (!found) {
     findings.gaps.push(
-      `${context.workflow.path} job ${context.jobId}, ${launch.label} runs on ${context.loop.join(', ')} without first reading a round count that stops it at a budget with a named decision`,
+      `${where} runs on ${context.loop.join(', ')} without first reading a round count that stops it at a budget with a named decision`,
     );
     return null;
   }
@@ -259,147 +287,196 @@ function runCaps(
     if (typeof value === 'number' && value > 0) found.push(`${owner} timeout-minutes ${value}`);
     if (typeof value === 'string' && value.includes('${{')) expression = true;
   }
-  found.push(...commandCaps(launch));
+  if (launch.readable) found.push(...launchCaps(launch));
   return { found, expression };
 }
 
-/** Caps the launch command itself carries: a `timeout` wrapper or a harness cap argument. */
-function commandCaps(launch: Launch): string[] {
-  const caps: string[] = [];
-  const capArguments = launch.harness.cap_arguments;
-  if (actionLaunch(launch.step, [launch.harness])) {
-    const inputs = asRecord(launch.step.with) ?? {};
-    for (const value of Object.values(inputs)) {
-      if (typeof value !== 'string') continue;
-      caps.push(...argumentCaps(value.trim().split(/\s+/u), 0, capArguments));
-    }
-    return [...new Set(caps)];
-  }
-  if (typeof launch.step.run !== 'string') return caps;
-  for (const line of joinedLines(launch.step.run)) {
-    const match = launchMatch(line, [launch.harness]);
-    if (!match) continue;
-    const wrapper = match.tokens
-      .slice(0, match.index)
-      .findIndex((token) => (token.split('/').pop() ?? token) === 'timeout');
-    if (
-      wrapper >= 0 &&
-      match.tokens.slice(wrapper + 1, match.index).some((token) => durationToken.test(token))
-    ) {
-      caps.push('a timeout wrapper');
-    }
-    caps.push(...argumentCaps(match.tokens, match.index + 1, capArguments));
-  }
-  return [...new Set(caps)];
+/** Caps the launch itself carries: a `timeout` wrapper or a harness cap argument. */
+function launchCaps({ harness, words, index, wrappers, step }: Launch): string[] {
+  if (words === null) return [...new Set(actionCaps(harness, step))];
+  const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
+  const timeout = wrappers.findIndex((word) => (word.split('/').at(-1) ?? word) === 'timeout');
+  const timed =
+    timeout >= 0 &&
+    wrappers
+      .slice(timeout + 1)
+      .some((word) => durationToken.test(word) && Number.parseFloat(word) > 0);
+  return [...new Set([...(timed ? ['a timeout wrapper'] : []), ...caps])];
 }
 
-function argumentCaps(tokens: string[], from: number, capArguments: string[]): string[] {
-  const caps: string[] = [];
-  tokens.slice(from).forEach((token, offset) => {
-    for (const argument of capArguments) {
-      const next = tokens[from + offset + 1];
-      if (token.startsWith(`${argument}=`) && token.length > argument.length + 1) {
-        caps.push(token.replace('=', ' '));
-      } else if (token === argument && next !== undefined && !next.startsWith('-')) {
-        caps.push(`${argument} ${next}`);
-      }
-    }
+/** Cap arguments in the action inputs that the adapter says are passed on as arguments. */
+function actionCaps(harness: RunCapHarness, step: Record<string, unknown>): string[] {
+  const inputs = new Map(
+    Object.entries(asRecord(step.with) ?? {}).map(([name, value]) => [name.toLowerCase(), value]),
+  );
+  const names = harness.launchers.flatMap(({ argument_inputs: argumentInputs }) => argumentInputs);
+  return names.flatMap((name) => {
+    const value = inputs.get(name.toLowerCase());
+    if (typeof value !== 'string') return [];
+    const uncommented = value.replaceAll(/^\s*#.*$/gmu, '');
+    return argumentCaps(optionWords(quotedWords(uncommented) ?? [], 0), harness.cap_arguments);
   });
-  return caps;
+}
+
+function argumentCaps(words: string[], capArguments: string[]): string[] {
+  return words.flatMap((word, position) => {
+    const separator = word.indexOf('=');
+    if (separator > 0 && separator < word.length - 1) {
+      return capArguments.includes(word.slice(0, separator)) ? [word.replace('=', ' ')] : [];
+    }
+    const next = words[position + 1];
+    if (!capArguments.includes(word) || !next || next.startsWith('-')) return [];
+    return [`${word} ${next}`];
+  });
 }
 
 /** A later step, or a job that needs this one, that runs on failure or cancellation and names a decision. */
 function decisionAtCap(context: JobContext, launchIndex: number, terms: string[]): string | null {
   const step = context.steps
     .slice(launchIndex + 1)
-    .find((candidate) => runsOnFailure(candidate.if) && mentions(stepText(candidate), terms));
+    .find((candidate) => runsOnFailure(candidate.if) && mentions(liveText(candidate), terms));
   if (step) return stepLabel(step, context.steps.indexOf(step));
   for (const [jobId, job] of context.workflow.jobs) {
     if (!jobNeeds(job).includes(context.jobId) || !runsOnFailure(job.if)) continue;
-    if (jobSteps(job).some((candidate) => mentions(stepText(candidate), terms))) {
+    if (jobSteps(job).some((candidate) => mentions(liveText(candidate), terms))) {
       return `job ${jobId}`;
     }
   }
   return null;
 }
 
+/** Whether a condition names a status function and can run the step after a failure or a cancel. */
 function runsOnFailure(condition: unknown): boolean {
-  return typeof condition === 'string' && conditionalRun.test(condition);
+  if (typeof condition !== 'string' || !conditionalRun.test(condition)) return false;
+  return (['failure', 'cancelled'] as const).some(
+    (outcome) => evaluateCondition(condition, { outcome, value: () => undefined }) !== 'skipped',
+  );
 }
 
-/** An unconditional earlier step, in this job or one it needs, that counts rounds and stops the launch. */
-function roundGate(
-  context: JobContext,
+interface RoundGate {
+  label: string;
+  step: Record<string, unknown>;
+  /** What the launch does once the gate has reached the round budget. */
+  launch: ConditionResult;
+}
+
+/** Earlier unconditional steps, in this job or one it needs, that count rounds and name a decision. */
+function roundGates(context: JobContext, launch: Launch, input: RunCapInput): RoundGate[] {
+  const direct = (path: string) => path;
+  const sameJob = context.steps.slice(0, launch.stepIndex).flatMap((step, index) => {
+    const results = gateStepResults(step, context.job, context.workflow, input);
+    if (!results) return [];
+    const reference = typeof step.id === 'string' ? `steps.${step.id.toLowerCase()}` : null;
+    const effects = results.map((result) =>
+      evaluateCondition(launch.step.if, gateState(result, reference, direct)),
+    );
+    return [{ label: stepLabel(step, index), step, launch: agreed(effects) }];
+  });
+  const needed = jobNeeds(context.job).flatMap((jobId) => {
+    const job = context.workflow.jobs.get(jobId) ?? {};
+    return jobSteps(job).flatMap((step) => {
+      const results = gateStepResults(step, job, context.workflow, input);
+      if (!results) return [];
+      const outputs = (name: string) => mappedOutput(job, step, name);
+      const effects = results.map((result) => {
+        const state = gateState(result, `needs.${jobId.toLowerCase()}`, outputs);
+        return neededGateEffect(context.job, launch, state);
+      });
+      return [{ label: `job ${jobId}`, step, launch: agreed(effects) }];
+    });
+  });
+  return [...sameJob, ...needed];
+}
+
+/** A needed job's gate can stop the whole job, or the launching step inside it. */
+function neededGateEffect(
+  job: Record<string, unknown>,
   launch: Launch,
-  input: RunCapInput,
-): { label: string; step: Record<string, unknown> } | null {
-  const launchCondition = typeof launch.step.if === 'string' ? launch.step.if : '';
-  const sameJob = context.steps
-    .slice(0, launch.index)
-    .find(
-      (step) =>
-        isRoundGate(step, input) &&
-        stopsLaunch(
-          step,
-          launchCondition,
-          typeof step.id === 'string' ? `steps.${step.id}.` : null,
-          input,
-        ),
-    );
-  if (sameJob) return { label: stepLabel(sameJob, context.steps.indexOf(sameJob)), step: sameJob };
-  const jobCondition = typeof context.job.if === 'string' ? context.job.if : '';
-  for (const needed of jobNeeds(context.job)) {
-    const gate = jobSteps(context.workflow.jobs.get(needed) ?? {}).find((step) =>
-      isRoundGate(step, input),
-    );
-    if (gate && stopsLaunch(gate, jobCondition, `needs.${needed}.`, input)) {
-      return { label: `job ${needed}`, step: gate };
-    }
-  }
-  return null;
+  state: ConditionState,
+): ConditionResult {
+  const jobRuns = evaluateCondition(job.if, state);
+  if (jobRuns === 'skipped') return 'skipped';
+  const stepRuns = evaluateCondition(launch.step.if, { ...state, outcome: 'success' });
+  if (stepRuns === 'skipped') return 'skipped';
+  return jobRuns === 'runs' && stepRuns === 'runs' ? 'runs' : 'unknown';
 }
 
-/** A step that always runs and whose text, or the script it runs, counts rounds and names a decision. */
-function isRoundGate(step: Record<string, unknown>, input: RunCapInput): boolean {
-  if (step.if !== undefined) return false;
-  const continueOnError = step['continue-on-error'];
-  if (continueOnError !== undefined && continueOnError !== false) return false;
-  const text = gateText(step, input.scripts);
-  return mentions(text, input.roundTerms) && mentions(text, input.decisionTerms);
+function agreed(effects: ConditionResult[]): ConditionResult {
+  const [first = 'unknown', ...others] = effects;
+  return others.every((effect) => effect === first) ? first : 'unknown';
+}
+
+/** The step output a job output passes on unchanged, if it comes from this step. */
+function mappedOutput(
+  job: Record<string, unknown>,
+  step: Record<string, unknown>,
+  name: string,
+): string | null {
+  const entry = Object.entries(asRecord(job.outputs) ?? {}).find(
+    ([output]) => output.toLowerCase() === name,
+  );
+  if (!entry || typeof entry[1] !== 'string' || typeof step.id !== 'string') return null;
+  const source = /^\$\{\{\s*steps\.([\w-]+)\.outputs\.([\w-]+)\s*\}\}$/u.exec(entry[1].trim());
+  if (source?.[1]?.toLowerCase() !== step.id.toLowerCase()) return null;
+  return source[2]?.toLowerCase() ?? null;
 }
 
 /**
- * A gate stops the launch when the launch's condition reads the gate's result, or when the gate
- * exits non-zero and the launch has no condition that runs it after a failure.
+ * How a step that always runs ends once its round budget is reached, or null when it does not both
+ * count rounds and act on a named decision.
  */
-function stopsLaunch(
-  gate: Record<string, unknown>,
-  condition: string,
-  reference: string | null,
+function gateStepResults(
+  step: Record<string, unknown>,
+  job: Record<string, unknown>,
+  workflow: Workflow,
   input: RunCapInput,
-): boolean {
-  if (reference !== null && condition.includes(reference)) return true;
-  return exitsNonZero(gate, input.scripts) && !conditionalRun.test(condition);
-}
-
-function exitsNonZero(step: Record<string, unknown>, scripts: Map<string, string>): boolean {
-  return nonZeroExit.test(gateText(step, scripts));
-}
-
-function gateText(step: Record<string, unknown>, scripts: Map<string, string>): string {
-  const own = stepText(step);
-  const called = stepScripts(step).flatMap((path) => {
-    const text = scripts.get(path);
-    return text === undefined ? [] : [text];
+): GateResult[] | null {
+  if (step.if !== undefined) return null;
+  const continueOnError = step['continue-on-error'];
+  if (continueOnError !== undefined && continueOnError !== false) return null;
+  const text = [
+    liveText(step),
+    ...stepScripts(step).map((path) => scriptText(path, input.scripts.get(path) ?? '')),
+  ].join('\n');
+  if (!mentions(text, input.roundTerms) || !mentions(text, input.decisionTerms)) return null;
+  const run = githubStepRun(step, job, workflow.document);
+  if (!run?.script) return unreadGate;
+  const variables = new Map(
+    Object.entries(asRecord(step.env) ?? {}).flatMap(([name, value]) =>
+      typeof value === 'string' && !value.includes('${{') ? [[name, value] as const] : [],
+    ),
+  );
+  const results = gateResults({
+    script: run.script,
+    failFast: run.failFast,
+    variables,
+    scripts: input.scripts,
+    scriptPath,
+    namesDecision: (candidate) => mentions(candidate, input.decisionTerms),
   });
-  return [own, ...called].join('\n');
+  return results.length > 0 ? results : null;
 }
 
-function stepText(step: Record<string, unknown>): string {
+/** What a step's commands and inputs say, without shell comments and code that never runs. */
+function liveText(step: Record<string, unknown>): string {
   const inputs = Object.values(asRecord(step.with) ?? {}).filter(
     (value): value is string => typeof value === 'string',
   );
-  return [typeof step.run === 'string' ? step.run : '', ...inputs].join('\n');
+  const run = typeof step.run === 'string' ? shellText(step.run) : '';
+  return [run, ...inputs].join('\n');
+}
+
+function scriptText(path: string, text: string): string {
+  return /\.(?:ba)?sh$/iu.test(path) ? shellText(text) : text;
+}
+
+function shellText(text: string): string {
+  const script = parseShell(text);
+  return script
+    ? liveCommands(script)
+        .map((command) => command.text)
+        .join('\n')
+    : text;
 }
 
 function stepScripts(step: Record<string, unknown>): string[] {
@@ -436,25 +513,6 @@ function termExpression(term: string): RegExp {
     .map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
   const separator = String.raw`[\s_-]+`;
   return new RegExp(String.raw`\b${parts.join(separator)}\b`, 'iu');
-}
-
-function stepLaunch(
-  step: Record<string, unknown>,
-  harnesses: RunCapHarness[],
-): RunCapHarness | null {
-  const action = actionLaunch(step, harnesses);
-  if (action) return action;
-  if (typeof step.run !== 'string') return null;
-  for (const line of joinedLines(step.run)) {
-    const match = launchMatch(line, harnesses);
-    if (match) return match.harness;
-  }
-  return null;
-}
-
-/** Shell lines with backslash continuations joined, so a cap argument on a later line still counts. */
-function joinedLines(run: string): string[] {
-  return run.replace(/\\\r?\n/gu, ' ').split(/\r?\n/u);
 }
 
 function stepLabel(step: Record<string, unknown>, index: number): string {
@@ -517,6 +575,7 @@ export function parseWorkflow(file: HarnessFile): { workflow: Workflow } | { pro
       on: root.on,
       triggers: workflowTriggers(root.on),
       jobs,
+      document: root,
       serialised: root.concurrency !== undefined,
     },
   };
@@ -571,6 +630,6 @@ function unparsedProviderLaunches(input: RunCapInput): string[] {
   return input.providers
     .filter(({ id }) => id !== 'github-actions')
     .flatMap(({ files }) => files)
-    .filter(({ text }) => joinedLines(text).some((line) => launchMatch(line, input.harnesses)))
+    .filter(({ text }) => lineLaunches(text, input.harnesses).length > 0)
     .map(({ path }) => `${path} starts an agent through a CI provider this check does not parse`);
 }

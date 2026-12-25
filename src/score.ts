@@ -20,7 +20,7 @@ import type {
   MergeRulesRecord,
   ProfileResult,
 } from './schema.js';
-import { looksLikeCredential } from './authority.js';
+import { hasTokenPrefix, looksLikeCredential } from './authority.js';
 import {
   evaluateControl,
   repositoryFileReader,
@@ -436,10 +436,11 @@ function activeRecords<Entry extends { expires_at: string }>(
     (entries ?? []).filter(({ expires_at: expiry }) => new Date(expiry) >= now);
   const fromCollector = active(collected);
   const fromOwner = active(attested);
-  const ownerOnly = fromOwner.length > 0 ? 'attested' : null;
+  const collectedOnly = fromCollector.length > 0 ? 'agent-collected' : null;
   return {
     records: [...fromCollector, ...fromOwner],
-    source: fromCollector.length > 0 ? 'agent-collected' : ownerOnly,
+    // A result that rests partly on an owner's statement is no stronger than that statement.
+    source: fromOwner.length > 0 ? 'attested' : collectedOnly,
   };
 }
 
@@ -493,15 +494,42 @@ function validateCollectedRecords(records: CollectedRecord[], now: Date): void {
   }
 }
 
-function recordLabel(record: MergeRulesRecord | ContainmentRecord): string {
-  return 'branch' in record
-    ? `merge-rules record for ${record.branch}`
-    : `containment record for ${record.environment}`;
+function validateSessions(sessions: HarnessSession[], now: Date): void {
+  for (const session of sessions) {
+    if (looksLikeCredential(session.entry_path)) {
+      throw new Error('A session record must name its entry path, never a credential value');
+    }
+    const label = `The session record for ${session.entry_path}`;
+    if (new Date(session.collected_at) > new Date(session.expires_at)) {
+      throw new Error(`${label} expires before it was collected`);
+    }
+    if (new Date(session.collected_at) > now) {
+      throw new Error(`${label} has a future collection timestamp`);
+    }
+  }
 }
 
-/** A containment record says where credentials are placed, never what they are. */
+/** Names a record in an error, without repeating a name that may be a credential. */
+function recordLabel(record: MergeRulesRecord | ContainmentRecord): string {
+  if ('branch' in record) {
+    const name = hasTokenPrefix(record.branch) ? '' : ` for ${record.branch}`;
+    return `merge-rules record${name}`;
+  }
+  const name = looksLikeCredential(record.environment) ? '' : ` for ${record.environment}`;
+  return `containment record${name}`;
+}
+
+/** Records name branches, checks, environments and boundaries; reports print those names. */
 function refuseCredentials(label: string, record: MergeRulesRecord | ContainmentRecord): void {
-  if ('branch' in record) return;
+  if ('branch' in record) {
+    if ([record.branch, ...record.required_checks].some(hasTokenPrefix)) {
+      throw new Error(`${label} must name branches and checks, never a credential value`);
+    }
+    return;
+  }
+  if (looksLikeCredential(record.environment)) {
+    throw new Error(`${label} must name the environment, never a credential value`);
+  }
   const stated = Object.values(record.components).flatMap(({ enforced_by: name, detail }) => [
     name,
     detail ?? '',
@@ -614,6 +642,7 @@ async function validateAgentEvidence(
   if (authority) validateCollectedAuthority(benchmark, authority, now);
   const records = collectedRecords(evidence);
   validateCollectedRecords(records, now);
+  validateSessions(harnessSessions(evidence), now);
   if (
     (Object.keys(evidence.claims).length > 0 ||
       harnessSessions(evidence).length > 0 ||

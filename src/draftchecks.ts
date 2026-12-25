@@ -1,5 +1,7 @@
 import { wildcardMatch } from './authority.js';
-import { asRecord, type HarnessFile } from './harness.js';
+import { evaluateCondition, type ConditionResult } from './conditions.js';
+import type { HarnessFile } from './harness.js';
+import { asRecord } from './records.js';
 import { jobNeeds, parseWorkflow, type Workflow } from './runcaps.js';
 
 /**
@@ -17,7 +19,11 @@ export interface DraftSkipReport {
 
 const pullRequestEvents = ['pull_request', 'pull_request_target'];
 const defaultActivityTypes = ['opened', 'reopened', 'synchronize'];
-const runsRegardlessOfNeeds = /\b(?:always|cancelled|failure)\s*\(\s*\)/;
+/** What a pull request does while it stays a draft. */
+const draftActivity = ['opened', 'synchronize'];
+
+/** Why a job does not run on drafts, or a note that its condition could not be decided. */
+type DraftSkip = { skips: string } | { undecided: string } | null;
 
 export function draftSkippedChecks(
   files: HarnessFile[],
@@ -46,10 +52,14 @@ function addSkippedJobs(
   const types = activityTypes(workflow);
   const restart = types.includes('ready_for_review') ? '' : ', and leaving draft does not start it';
   for (const [jobId, job] of workflow.jobs) {
-    const reason = skipReason(workflow, jobId, types, new Set());
-    if (reason === null) continue;
+    const skip = draftSkip(workflow, jobId, types, new Set());
+    if (skip === null) continue;
+    if ('undecided' in skip) {
+      report.problems.push(`${path} job "${jobId}" ${skip.undecided}`);
+      continue;
+    }
     const required = requiredChecks.filter((check) => producesCheck(jobId, job, check));
-    const label = `${path} job "${jobId}" ${reason}${restart}`;
+    const label = `${path} job "${jobId}" ${skip.skips}${restart}`;
     if (required.length === 0) {
       report.others.push(label);
     } else {
@@ -70,35 +80,67 @@ function activityTypes(workflow: Workflow): string[] {
   return [...new Set(declared)];
 }
 
-function skipReason(
+function draftSkip(
   workflow: Workflow,
   jobId: string,
   types: string[],
   visiting: Set<string>,
-): string | null {
-  if (!types.includes('opened') && !types.includes('synchronize')) {
-    return 'does not start when a pull request is opened or updated';
+): DraftSkip {
+  const actions = draftActivity.filter((action) => types.includes(action));
+  if (actions.length === 0) {
+    return { skips: 'does not start when a pull request is opened or updated' };
   }
   const job = workflow.jobs.get(jobId);
   if (!job || visiting.has(jobId)) return null;
-  const condition = typeof job.if === 'string' ? job.if : '';
-  if (excludesDrafts(condition)) return 'skips draft pull requests';
-  if (runsRegardlessOfNeeds.test(condition)) return null;
-  const skipped = jobNeeds(job).find(
-    (needed) => skipReason(workflow, needed, types, new Set([...visiting, jobId])) !== null,
-  );
-  return skipped === undefined ? null : `needs job "${skipped}", which skips draft pull requests`;
+  const states = pullRequestEvents
+    .filter((event) => workflow.triggers.has(event))
+    .flatMap((event) => actions.map((action) => ({ event, action })));
+  const own = conditionOnDrafts(job.if, states, null);
+  if (own === 'skipped') return { skips: 'skips draft pull requests' };
+  const undecided = {
+    undecided: 'reads the draft state in a condition this check could not decide',
+  };
+  for (const needed of jobNeeds(job)) {
+    const upstream = draftSkip(workflow, needed, types, new Set([...visiting, jobId]));
+    if (upstream === null) continue;
+    const dependent = conditionOnDrafts(job.if, states, needed);
+    if (dependent === 'runs') continue;
+    if (dependent === 'unknown' || 'undecided' in upstream) return undecided;
+    return { skips: `needs job "${needed}", which skips draft pull requests` };
+  }
+  return own === 'unknown' ? undecided : null;
 }
 
-function excludesDrafts(condition: string): boolean {
-  const expression = condition.replace(/\s+/g, ' ');
-  const draft = String.raw`github\.event\.pull_request\.draft`;
-  return [
-    String.raw`!\s*\(?\s*${draft}\b`,
-    String.raw`${draft}\s*==\s*'?false\b`,
-    String.raw`${draft}\s*!=\s*'?true\b`,
-    String.raw`\bfalse'?\s*==\s*${draft}\b`,
-  ].some((pattern) => new RegExp(pattern).test(expression));
+/**
+ * What a condition does on every start of the workflow for a draft pull request, optionally after a
+ * needed job was skipped. A condition that does the same for other pull requests counts as running,
+ * because the draft state does not decide it.
+ */
+function conditionOnDrafts(
+  condition: unknown,
+  states: Array<{ event: string; action: string }>,
+  skippedJob: string | null,
+): ConditionResult {
+  const results = states.map(({ event, action }): ConditionResult => {
+    const evaluate = (draft: boolean, afterSkip: string | null) => {
+      const values = new Map<string, string | boolean>([
+        ['github.event_name', event],
+        ['github.event.action', action],
+        ['github.event.pull_request.draft', draft],
+        ...(afterSkip === null
+          ? []
+          : [[`needs.${afterSkip.toLowerCase()}.result`, 'skipped'] as const]),
+      ]);
+      return evaluateCondition(condition, {
+        outcome: afterSkip === null ? 'success' : 'skipped',
+        value: (path) => values.get(path),
+      });
+    };
+    const onDraft = evaluate(true, skippedJob);
+    return onDraft === evaluate(false, null) ? 'runs' : onDraft;
+  });
+  if (results.includes('runs')) return 'runs';
+  return results.includes('unknown') ? 'unknown' : 'skipped';
 }
 
 /** A matrix job adds its values in brackets, and a reusable workflow adds the called job's name. */

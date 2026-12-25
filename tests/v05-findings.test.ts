@@ -37,6 +37,29 @@ describe('draft-skipped required checks', () => {
     expect(report.references).toEqual(['.github/workflows/ci.yml']);
   });
 
+  it.each([
+    [
+      'an alternative that holds for every pull request',
+      "github.event_name == 'pull_request' || !github.event.pull_request.draft",
+      'runs',
+    ],
+    [
+      'an exception for other events only',
+      "github.event_name != 'pull_request' || !github.event.pull_request.draft",
+      'skips',
+    ],
+    [
+      'a label that lets drafts in',
+      "contains(github.event.pull_request.labels.*.name, 'ci') || !github.event.pull_request.draft",
+      'undecided',
+    ],
+  ])('reads a draft condition with %s', (_name, condition, expected) => {
+    const files = jobs(`  lint:\n    if: ${condition}\n    steps: [{ run: npm run lint }]\n`);
+    const report = draftSkippedChecks(files, ['lint']);
+    expect(report.issues).toHaveLength(expected === 'skips' ? 1 : 0);
+    expect(report.problems).toHaveLength(expected === 'undecided' ? 1 : 0);
+  });
+
   it('does not report jobs that run on drafts, or only on drafts', () => {
     const files = jobs(
       [
@@ -284,6 +307,11 @@ describe('tool-server definitions', () => {
   it.each([
     ['an environment value', { env: { API_TOKEN: 'abcdefgh1234' } }, 'env.API_TOKEN'],
     ['a header', { headers: { Authorization: 'Bearer abcdefgh1234' } }, 'headers.Authorization'],
+    [
+      'a nested address',
+      { env: { DATABASE: 'postgres://app:abcdefgh1234@db.example.invalid/app' } },
+      'env.DATABASE',
+    ],
     ['an option', { command: 'server', args: ['--api-key', 'abcdefgh1234'] }, '--api-key'],
     ['an inline option', { command: 'server', args: ['--token=abcdefgh1234'] }, '--token'],
     ['an assignment', { command: 'env', args: ['DB_PASSWORD=abcdefgh1234', 'x'] }, 'DB_PASSWORD'],
@@ -340,15 +368,16 @@ describe('finding results', () => {
   });
   const reader = (files: Record<string, string>): FileReader => {
     const read = (paths: string[]) =>
-      Promise.resolve(
-        Object.entries(files)
+      Promise.resolve({
+        unread: [],
+        files: Object.entries(files)
           .filter(([path]) =>
             paths.some(
               (pattern) => pattern === path || (pattern.includes('*.yml') && path.endsWith('.yml')),
             ),
           )
           .map(([path, text]) => ({ path, text })),
-      );
+      });
     return { matching: read, exactly: read };
   };
   const skipping =
@@ -375,6 +404,44 @@ describe('finding results', () => {
     expect(finding).toMatchObject({
       status: 'present',
       references: ['.github/workflows/ci.yml'],
+    });
+  });
+
+  it('counts oversized guidance by its size and never calls an unread file clear', async () => {
+    const unread = (path: string): FileReader => {
+      const read = (patterns: string[]) =>
+        Promise.resolve({
+          files: [],
+          unread: patterns.some((pattern) => pattern.endsWith(path.split('/').at(-1) ?? ''))
+            ? [{ path, bytes: 600_000 }]
+            : [],
+        });
+      return { matching: read, exactly: read };
+    };
+    const guidanceRule = rule({
+      type: 'guidance_load_limit',
+      guidance_limits: [
+        {
+          id: 'example',
+          name: 'Example harness',
+          contract_source: 'https://example.invalid/docs',
+          contract_reviewed: '2026-12-25',
+          file_names: ['AGENTS.md'],
+          max_bytes: 32_768,
+        },
+      ],
+    });
+    const [oversized] = await evaluateFindings([guidanceRule], unread('AGENTS.md'), []);
+    expect(oversized).toMatchObject({ status: 'present', references: ['AGENTS.md'] });
+    const declarations = ['.agentic/merge-rules.yaml'];
+    const [undecided] = await evaluateFindings(
+      [rule({ declarations })],
+      unread('.agentic/merge-rules.yaml'),
+      [],
+    );
+    expect(undecided).toMatchObject({
+      status: 'unknown',
+      details: [expect.stringContaining('past the scanner')],
     });
   });
 
@@ -417,6 +484,10 @@ describe('TOML settings', () => {
     'key = 1 2',
     'key = "a"\nkey = "b"',
     'key = 1\n[key.child]\nx = 1',
+    '[servers.docs]\nurl = "a"\n[servers.docs]\ntoken = "b"',
+    'servers.docs.url = "a"\n[servers.docs]\ntoken = "b"',
+    'servers = { docs = 1 }\n[servers.other]\nx = 1',
+    '[[hooks]]\nname = "a"\n[hooks]\nname = "b"',
     'key = nope',
     '= 1',
     'key = [1',
@@ -424,6 +495,13 @@ describe('TOML settings', () => {
     `key = ${'['.repeat(40)}`,
   ])('refuses %j instead of guessing', (text) => {
     expect(() => parseToml(text)).toThrow();
+  });
+
+  it('lets a header define a table that another header only passed through', () => {
+    const text = '[servers.docs]\nurl = "a"\n[servers]\nmode = "strict"\n[servers.api]\nurl = "b"';
+    expect(JSON.parse(JSON.stringify(parseToml(text)))).toEqual({
+      servers: { docs: { url: 'a' }, mode: 'strict', api: { url: 'b' } },
+    });
   });
 
   it('keeps a prototype key as plain data', () => {

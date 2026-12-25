@@ -1,0 +1,902 @@
+/**
+ * Reads the structure of a POSIX or Bash script without running it: which simple commands it
+ * contains, with quoting resolved, and whether each one can be reached. It exists so that comments,
+ * quoted text, uncalled functions and dead branches never count as something a script does. Syntax
+ * it does not follow makes the whole script unread (`null`), so callers fail closed.
+ */
+
+export type ShellConnector = '' | ';' | '&&' | '||' | '|' | '&';
+
+export interface ShellRedirect {
+  operator: string;
+  target: string;
+}
+
+export interface ShellBlock {
+  id: number;
+  kind: 'branch' | 'loop' | 'subshell' | 'function';
+  /** Shared by the alternative branches of one `if` or `case`, of which at most one runs. */
+  choice: number;
+  /** The function's name when `kind` is `function`. */
+  name: string | null;
+  /** Never entered, such as the body of `if false`. */
+  dead: boolean;
+}
+
+export interface ShellCommand {
+  /** Words with quotes removed. References such as `$NAME` stay as written. */
+  words: string[];
+  /** `NAME=value` words in front of the command. */
+  assignments: string[];
+  /** The source text without comments, followed by any here-document it reads. */
+  text: string;
+  line: number;
+  before: ShellConnector;
+  after: ShellConnector;
+  negated: boolean;
+  /** Part of what an `if`, `while` or `until` tests, so its failure stops nothing. */
+  condition: boolean;
+  /** In the order they apply, starting with those of the enclosing compound commands. */
+  redirects: ShellRedirect[];
+  hereDocuments: string[];
+  /** Enclosing blocks, outermost first. */
+  blocks: ShellBlock[];
+  /** Scripts in command substitutions, and strings given to `sh -c` or `eval`. */
+  nested: ShellScript[];
+  /** Whether running the script can reach this command. */
+  live: boolean;
+}
+
+export interface ShellScript {
+  commands: ShellCommand[];
+}
+
+type LexToken =
+  | {
+      type: 'word';
+      value: string;
+      start: number;
+      end: number;
+      quoted: boolean;
+      substitutions: string[];
+    }
+  | { type: 'operator'; value: string; start: number; end: number }
+  | { type: 'redirect'; redirect: ShellRedirect; body: string | null; start: number; end: number };
+
+type WordToken = Extract<LexToken, { type: 'word' }>;
+type RedirectToken = Extract<LexToken, { type: 'redirect' }>;
+
+class UnsupportedShell extends Error {}
+
+const maxNestedScripts = 8;
+const assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
+const operators = ['&&', '||', ';;&', ';;', ';&', '|&', ';', '&', '|', '(', ')', '\n'];
+const redirectPattern = /(?:\d+|\{\w+\})?(?:<<<|<<-?|<>|<&|>>|>\||>&|<|>)|&>>?/uy;
+
+export function parseShell(text: string, depth = 0): ShellScript | null {
+  if (depth > maxNestedScripts) return null;
+  try {
+    const source = text.replaceAll('\r\n', '\n');
+    const commands = new StructureReader(source, new Lexer(source).tokens(), depth).commands();
+    markUnreachable(commands);
+    return { commands };
+  } catch (error) {
+    if (error instanceof UnsupportedShell) return null;
+    throw error;
+  }
+}
+
+/** Every command the script can reach, including the ones inside substitutions and `sh -c`. */
+export function liveCommands(script: ShellScript): ShellCommand[] {
+  return script.commands
+    .filter(({ live }) => live)
+    .flatMap((command) => [command, ...command.nested.flatMap(liveCommands)]);
+}
+
+/** Whether a command runs every time its block runs, in the script's own process. */
+export function runsUnconditionally(command: ShellCommand): boolean {
+  return (
+    command.before !== '&&' &&
+    command.before !== '||' &&
+    command.before !== '|' &&
+    command.after !== '|' &&
+    command.after !== '&'
+  );
+}
+
+/** Where a command's standard output goes once its redirections apply. */
+export function outputTarget({ redirects, after }: ShellCommand): string {
+  let output = after === '|' ? 'pipe' : 'stdout';
+  let errors = 'stderr';
+  const destination = (target: string): string => {
+    if (target === '1' || target === '/dev/stdout') return output;
+    return target === '2' || target === '/dev/stderr' ? errors : target;
+  };
+  for (const { operator, target } of redirects) {
+    if (/^&>/u.test(operator)) {
+      output = target;
+      errors = target;
+    } else if (/^1?>/u.test(operator)) {
+      output = destination(target);
+    } else if (/^2>/u.test(operator)) {
+      errors = destination(target);
+    }
+  }
+  return output;
+}
+
+/** Splits an argument string into words the way a shell quotes them; null when a quote is open. */
+export function quotedWords(text: string): string[] | null {
+  const words = text.match(/(?:[^\s'"\\]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|['"])+/gu) ?? [];
+  const plain = words.map((word) =>
+    word.replace(
+      /\\([\s\S])|'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"/gu,
+      (_match, escaped?: string, single?: string, double?: string) =>
+        escaped ?? single ?? (double ?? '').replace(/\\(["\\$`])/gu, '$1'),
+    ),
+  );
+  const open = words.some((word) =>
+    /['"]/u.test(word.replace(/\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/gu, '')),
+  );
+  return open ? null : plain;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Words, operators and redirections
+
+class Lexer {
+  private index = 0;
+  private readonly found: LexToken[] = [];
+  private readonly pendingBodies: Array<{ token: RedirectToken; delimiter: string }> = [];
+
+  constructor(private readonly text: string) {}
+
+  tokens(): LexToken[] {
+    while (this.index < this.text.length) this.next();
+    if (this.pendingBodies.length > 0) throw new UnsupportedShell();
+    return this.found;
+  }
+
+  private next(): void {
+    const character = this.text[this.index] ?? '';
+    if (/[^\S\n]/u.test(character)) {
+      this.index += 1;
+    } else if (character === '\\' && this.text[this.index + 1] === '\n') {
+      this.index += 2;
+    } else if (character === '#') {
+      const end = this.text.indexOf('\n', this.index);
+      this.index = end < 0 ? this.text.length : end;
+    } else if (this.redirect() || this.arithmetic() || this.operator()) {
+      return;
+    } else {
+      const word = this.word();
+      if (word.value === '[[' && !word.quoted) this.finishTest(word);
+      this.found.push(word);
+    }
+  }
+
+  private redirect(): boolean {
+    redirectPattern.lastIndex = this.index;
+    const match = redirectPattern.exec(this.text);
+    if (!match) return false;
+    const following = this.text[redirectPattern.lastIndex] ?? '';
+    if (following === '(' && /[<>]$/u.test(match[0])) return false;
+    const start = this.index;
+    this.index = redirectPattern.lastIndex;
+    while (/[ \t]/u.test(this.text[this.index] ?? '')) this.index += 1;
+    const target = this.word();
+    if (target.value === '' && !target.quoted) throw new UnsupportedShell();
+    const token: RedirectToken = {
+      type: 'redirect',
+      redirect: { operator: match[0], target: target.value },
+      body: match[0].endsWith('<<<') ? target.value : null,
+      start,
+      end: this.index,
+    };
+    if (/<<-?$/u.test(match[0]) && !match[0].endsWith('<<<')) {
+      this.pendingBodies.push({ token, delimiter: target.value });
+    }
+    this.found.push(token);
+    return true;
+  }
+
+  /** `(( ... ))` is one command whose text is an expression, not a nested subshell. */
+  private arithmetic(): boolean {
+    if (!this.text.startsWith('((', this.index)) return false;
+    const end = this.text.indexOf('))', this.index);
+    if (end < 0) throw new UnsupportedShell();
+    const start = this.index;
+    this.index = end + 2;
+    const value = this.text.slice(start, this.index);
+    this.found.push({
+      type: 'word',
+      value,
+      start,
+      end: this.index,
+      quoted: true,
+      substitutions: [],
+    });
+    return true;
+  }
+
+  private operator(): boolean {
+    const value = operators.find((candidate) => this.text.startsWith(candidate, this.index));
+    if (value === undefined) return false;
+    const start = this.index;
+    this.index += value.length;
+    this.found.push({ type: 'operator', value, start, end: this.index });
+    if (value === '\n') this.readBodies();
+    return true;
+  }
+
+  private readBodies(): void {
+    for (const { token, delimiter } of this.pendingBodies.splice(0)) {
+      const lines: string[] = [];
+      for (;;) {
+        if (this.index >= this.text.length) throw new UnsupportedShell();
+        const newline = this.text.indexOf('\n', this.index);
+        const end = newline < 0 ? this.text.length : newline;
+        const line = this.text.slice(this.index, end);
+        this.index = Math.min(end + 1, this.text.length);
+        const stripped = token.redirect.operator.endsWith('-') ? line.replace(/^\t+/u, '') : line;
+        if (stripped === delimiter) break;
+        lines.push(stripped);
+      }
+      token.body = lines.join('\n');
+    }
+  }
+
+  private finishTest(word: WordToken): void {
+    const end = /\s\]\](?=[\s;&|)]|$)/u.exec(this.text.slice(this.index));
+    if (!end) throw new UnsupportedShell();
+    this.index += end.index + end[0].length;
+    word.value = this.text.slice(word.start, this.index);
+    word.end = this.index;
+    word.quoted = true;
+  }
+
+  private word(): WordToken {
+    const start = this.index;
+    const word: WordToken = {
+      type: 'word',
+      value: '',
+      start,
+      end: start,
+      quoted: false,
+      substitutions: [],
+    };
+    while (this.index < this.text.length) {
+      const character = this.text[this.index] ?? '';
+      if (/[\s;&|()]/u.test(character)) break;
+      if ((character === '<' || character === '>') && this.text[this.index + 1] !== '(') break;
+      this.wordPart(word, character);
+    }
+    word.end = this.index;
+    return word;
+  }
+
+  private wordPart(word: WordToken, character: string): void {
+    if (character === "'") {
+      word.value += this.until("'", this.index + 1);
+      word.quoted = true;
+    } else if (character === '"') {
+      this.index += 1;
+      word.quoted = true;
+      this.doubleQuoted(word);
+    } else if (character === '\\') {
+      const escaped = this.text[this.index + 1] ?? '';
+      if (escaped !== '\n') word.value += escaped;
+      word.quoted = true;
+      this.index += 2;
+    } else if (character === '$' && this.text[this.index + 1] === "'") {
+      word.value += this.ansiString();
+      word.quoted = true;
+    } else if (character === '<' || character === '>') {
+      word.value += character;
+      this.index += 1;
+      this.substitution(word);
+    } else {
+      this.expansionOrCharacter(word, character);
+    }
+  }
+
+  private doubleQuoted(word: WordToken): void {
+    for (;;) {
+      const character = this.text[this.index];
+      if (character === undefined) throw new UnsupportedShell();
+      if (character === '"') {
+        this.index += 1;
+        return;
+      }
+      if (character === '\\') {
+        const escaped = this.text[this.index + 1] ?? '';
+        if (escaped !== '\n') word.value += /["\\$`]/u.test(escaped) ? escaped : `\\${escaped}`;
+        this.index += 2;
+      } else {
+        this.expansionOrCharacter(word, character);
+      }
+    }
+  }
+
+  private expansionOrCharacter(word: WordToken, character: string): void {
+    if (character === '`') {
+      const body = this.until('`', this.index + 1);
+      word.value += `\`${body}\``;
+      word.substitutions.push(body);
+    } else if (this.text.startsWith('${{', this.index)) {
+      word.value += this.through('}}');
+    } else if (this.text.startsWith('$((', this.index)) {
+      word.value += this.through('))');
+    } else if (this.text.startsWith('${', this.index)) {
+      word.value += this.through('}');
+    } else if (this.text.startsWith('$(', this.index)) {
+      word.value += '$';
+      this.index += 1;
+      this.substitution(word);
+    } else {
+      word.value += character;
+      this.index += 1;
+    }
+  }
+
+  /** Reads `( ... )` as a nested script, whose own quotes may contain parentheses. */
+  private substitution(word: WordToken): void {
+    const start = this.index;
+    let open = 0;
+    while (this.index < this.text.length) {
+      const character = this.text[this.index] ?? '';
+      if (character === "'") {
+        this.until("'", this.index + 1);
+        continue;
+      }
+      if (character === '"') {
+        this.index += 1;
+        this.doubleQuoted({ ...word, substitutions: [] });
+        continue;
+      }
+      this.index += character === '\\' ? 2 : 1;
+      if (character === '(') open += 1;
+      else if (character === ')') open -= 1;
+      if (open === 0) {
+        word.value += this.text.slice(start, this.index);
+        word.substitutions.push(this.text.slice(start + 1, this.index - 1));
+        return;
+      }
+    }
+    throw new UnsupportedShell();
+  }
+
+  private ansiString(): string {
+    const start = this.index + 2;
+    const match = /^(?:[^'\\]|\\[\s\S])*'/u.exec(this.text.slice(start));
+    if (!match) throw new UnsupportedShell();
+    this.index = start + match[0].length;
+    return match[0].slice(0, -1);
+  }
+
+  private until(delimiter: string, from: number): string {
+    const end = this.text.indexOf(delimiter, from);
+    if (end < 0) throw new UnsupportedShell();
+    this.index = end + delimiter.length;
+    return this.text.slice(from, end);
+  }
+
+  private through(delimiter: string): string {
+    const start = this.index;
+    this.until(delimiter, start + 2);
+    return this.text.slice(start, this.index);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands and the blocks around them
+
+interface Frame {
+  closes: 'fi' | 'done' | 'esac' | '}' | ')';
+  /** Blocks that enclose the whole compound command, then the branch being read. */
+  outer: ShellBlock[];
+  branch: ShellBlock | null;
+  /** Where the commands of the current condition start. */
+  conditionFrom: number;
+  /** Where the commands of the whole compound command start. */
+  from: number;
+  choice: number;
+  kind: 'if' | 'while' | 'until' | 'for' | 'case' | 'group';
+}
+
+const compoundOpeners: Record<string, { closes: Frame['closes']; kind: Frame['kind'] }> = {
+  if: { closes: 'fi', kind: 'if' },
+  while: { closes: 'done', kind: 'while' },
+  until: { closes: 'done', kind: 'until' },
+  for: { closes: 'done', kind: 'for' },
+  select: { closes: 'done', kind: 'for' },
+  case: { closes: 'esac', kind: 'case' },
+  '{': { closes: '}', kind: 'group' },
+};
+
+class StructureReader {
+  private position = 0;
+  private blockCount = 0;
+  private connector: ShellConnector = '';
+  private pendingFunction: string | null = null;
+  private negated = false;
+  /** The fixed result of the `&&`/`||` list read so far, if it has one. */
+  private listResult: boolean | null = null;
+  private lastCommand: ShellCommand | null = null;
+  private lastCompound: { from: number; level: number } | null = null;
+  private readonly frames: Frame[] = [];
+  private readonly found: ShellCommand[] = [];
+
+  constructor(
+    private readonly source: string,
+    private readonly tokens: LexToken[],
+    private readonly depth: number,
+  ) {}
+
+  commands(): ShellCommand[] {
+    while (this.position < this.tokens.length) this.next();
+    if (this.frames.length > 0 || this.pendingFunction !== null) throw new UnsupportedShell();
+    return this.found;
+  }
+
+  private next(): void {
+    const token = this.tokens[this.position];
+    if (!token) return;
+    if (token.type === 'operator') this.operator(token.value);
+    else if (token.type === 'word' && !token.quoted && this.keyword(token)) return;
+    else this.simpleCommand();
+  }
+
+  private operator(value: string): void {
+    this.position += 1;
+    if (value === '(') {
+      this.open({ closes: ')', kind: 'group' }, 'subshell');
+    } else if (value === ')') {
+      this.close(')');
+    } else if (value === ';;' || value === ';&' || value === ';;&') {
+      this.nextCasePattern();
+    } else if (value === '\n') {
+      // A newline after `&&`, `||` or `|` continues the list.
+      if (!['&&', '||', '|'].includes(this.connector)) this.connect(';');
+    } else {
+      this.connect(value === '|&' ? '|' : (value as ShellConnector));
+    }
+  }
+
+  private connect(connector: ShellConnector): void {
+    if (this.lastCommand) this.lastCommand.after = connector;
+    if (this.lastCompound && connector === '|') {
+      // Every part of a pipeline runs in its own process, so its `exit` does not end the script.
+      const { from, level } = this.lastCompound;
+      const process = this.block('subshell');
+      for (const { blocks } of this.found.slice(from)) blocks.splice(level, 0, process);
+    }
+    this.lastCommand = null;
+    this.lastCompound = null;
+    this.connector = connector;
+  }
+
+  /** Handles a reserved word in command position; returns false for an ordinary command. */
+  private keyword(token: WordToken): boolean {
+    const { value } = token;
+    const opener = Object.hasOwn(compoundOpeners, value) ? compoundOpeners[value] : undefined;
+    if (opener) return this.openKeyword(value, opener);
+    switch (value) {
+      case 'then':
+      case 'do':
+        this.position += 1;
+        this.enterBranch(value);
+        return true;
+      case 'elif':
+      case 'else':
+        this.position += 1;
+        this.alternative(value);
+        return true;
+      case 'fi':
+      case 'done':
+      case 'esac':
+      case '}':
+        this.position += 1;
+        this.close(value);
+        return true;
+      case '!':
+        this.position += 1;
+        this.negated = !this.negated;
+        return true;
+      case 'time':
+        this.position += 1;
+        return true;
+      case 'function':
+        this.position += 1;
+        this.functionName();
+        return true;
+      default:
+        return this.functionDefinition(value);
+    }
+  }
+
+  private openKeyword(
+    value: string,
+    opener: { closes: Frame['closes']; kind: Frame['kind'] },
+  ): boolean {
+    this.position += 1;
+    this.open(opener, 'group');
+    if (value === 'for' || value === 'select') this.skipHeader();
+    if (value === 'case') this.caseHeader();
+    return true;
+  }
+
+  private open(
+    { closes, kind }: { closes: Frame['closes']; kind: Frame['kind'] },
+    group: 'group' | 'subshell',
+  ): void {
+    const outer = this.blocks();
+    if (this.pendingFunction !== null) {
+      outer.push(this.block('function', { name: this.pendingFunction }));
+      this.pendingFunction = null;
+    } else if (this.connector === '&&' || this.connector === '||') {
+      outer.push(this.block('branch', { dead: this.skippedInList() }));
+    }
+    if (this.connector === '|' || group === 'subshell') outer.push(this.block('subshell'));
+    const from = this.found.length;
+    this.blockCount += 1;
+    this.frames.push({
+      closes,
+      kind,
+      outer,
+      branch: null,
+      conditionFrom: from,
+      from,
+      choice: this.blockCount,
+    });
+    this.startList();
+    this.negated = false;
+  }
+
+  private close(closer: Frame['closes']): void {
+    const frame = this.frames.pop();
+    if (frame?.closes !== closer) throw new UnsupportedShell();
+    this.startList();
+    this.lastCompound = { from: frame.from, level: this.blocks().length };
+  }
+
+  private startList(): void {
+    this.connector = ';';
+    this.listResult = null;
+    this.lastCommand = null;
+    this.lastCompound = null;
+  }
+
+  private enterBranch(word: 'then' | 'do'): void {
+    const frame = this.frames.at(-1);
+    const expected = word === 'then' ? ['if'] : ['while', 'until', 'for'];
+    if (!frame || !expected.includes(frame.kind)) throw new UnsupportedShell();
+    const constant = this.constantCondition(frame);
+    const dead = frame.kind === 'until' ? constant === true : constant === false;
+    const { choice } = frame;
+    frame.branch = this.block(word === 'then' ? 'branch' : 'loop', { dead, choice });
+    this.startList();
+  }
+
+  private alternative(word: 'elif' | 'else'): void {
+    const frame = this.frames.at(-1);
+    if (frame?.kind !== 'if' || !frame.branch) throw new UnsupportedShell();
+    const settings = { dead: this.constantCondition(frame) === true, choice: frame.choice };
+    // An `elif` condition runs only when the earlier branches did not.
+    if (word === 'elif') frame.outer = [...frame.outer, this.block('branch', settings)];
+    frame.branch = word === 'else' ? this.block('branch', settings) : null;
+    if (word === 'elif') frame.conditionFrom = this.found.length;
+    this.startList();
+  }
+
+  /** The fixed result of `true`, `:` or `false` as a whole condition. */
+  private constantCondition(frame: Frame): boolean | null {
+    const branchDepth = frame.outer.length;
+    const condition = this.found
+      .slice(frame.conditionFrom)
+      .filter(({ blocks }) => blocks.length === branchDepth);
+    const [only] = condition;
+    if (condition.length !== 1 || !only) return null;
+    return constantResult(only);
+  }
+
+  /** Whether `false &&` or `true ||` earlier in the list skips what comes next. */
+  private skippedInList(): boolean {
+    if (this.connector === '&&') return this.listResult === false;
+    return this.connector === '||' && this.listResult === true;
+  }
+
+  private skipHeader(): void {
+    while (this.position < this.tokens.length) {
+      const token = this.tokens[this.position];
+      if (token?.type === 'operator' && token.value !== '(' && token.value !== ')') return;
+      if (token?.type === 'word' && token.value === 'do' && !token.quoted) return;
+      this.position += 1;
+    }
+  }
+
+  private caseHeader(): void {
+    while (this.position < this.tokens.length) {
+      const token = this.tokens[this.position];
+      this.position += 1;
+      if (token?.type === 'word' && token.value === 'in' && !token.quoted) {
+        this.nextCasePattern();
+        return;
+      }
+    }
+    throw new UnsupportedShell();
+  }
+
+  private nextCasePattern(): void {
+    const frame = this.frames.at(-1);
+    if (frame?.kind !== 'case') throw new UnsupportedShell();
+    this.startList();
+    while (this.position < this.tokens.length) {
+      const token = this.tokens[this.position];
+      if (token?.type === 'word' && token.value === 'esac' && !token.quoted) return;
+      this.position += 1;
+      if (token?.type === 'operator' && token.value === ')') {
+        frame.branch = this.block('branch', { choice: frame.choice });
+        return;
+      }
+    }
+    throw new UnsupportedShell();
+  }
+
+  private functionName(): void {
+    const token = this.tokens[this.position];
+    if (token?.type !== 'word') throw new UnsupportedShell();
+    this.position += 1;
+    this.skipParentheses();
+    this.expectBody(token.value);
+  }
+
+  private functionDefinition(name: string): boolean {
+    const [open, close] = this.tokens.slice(this.position + 1, this.position + 3);
+    if (open?.type !== 'operator' || open.value !== '(') return false;
+    if (close?.type !== 'operator' || close.value !== ')') throw new UnsupportedShell();
+    this.position += 3;
+    this.expectBody(name);
+    return true;
+  }
+
+  private skipParentheses(): void {
+    const [open, close] = this.tokens.slice(this.position, this.position + 2);
+    if (open?.type === 'operator' && open.value === '(') {
+      if (close?.type !== 'operator' || close.value !== ')') throw new UnsupportedShell();
+      this.position += 2;
+    }
+  }
+
+  private expectBody(name: string): void {
+    let token = this.tokens[this.position];
+    while (token?.type === 'operator' && token.value === '\n') {
+      this.position += 1;
+      token = this.tokens[this.position];
+    }
+    const opens =
+      (token?.type === 'word' && token.value === '{') ||
+      (token?.type === 'operator' && token.value === '(');
+    if (!opens) throw new UnsupportedShell();
+    this.pendingFunction = name;
+  }
+
+  private simpleCommand(): void {
+    if (this.pendingFunction !== null) throw new UnsupportedShell();
+    const first = this.tokens[this.position];
+    const words: WordToken[] = [];
+    const redirects: RedirectToken[] = [];
+    let end = first?.end ?? 0;
+    for (;;) {
+      const token = this.tokens[this.position];
+      if (!token || token.type === 'operator') break;
+      if (token.type === 'word') words.push(token);
+      else redirects.push(token);
+      end = token.end;
+      this.position += 1;
+    }
+    if (words.length === 0) {
+      this.redirectCompound(redirects);
+      return;
+    }
+    const command = this.command(words, redirects, first?.start ?? 0, end);
+    if (this.skippedInList()) command.blocks.push(this.block('branch', { dead: true }));
+    else this.listResult = constantResult(command);
+    this.found.push(command);
+    this.lastCommand = command;
+    this.lastCompound = null;
+    this.connector = '';
+    this.negated = false;
+  }
+
+  /** Redirections after `fi`, `done` or `}` apply to every command of that compound command. */
+  private redirectCompound(redirects: RedirectToken[]): void {
+    if (!this.lastCompound) return;
+    for (const command of this.found.slice(this.lastCompound.from)) {
+      command.redirects.unshift(...redirects.map(({ redirect }) => redirect));
+    }
+  }
+
+  private command(
+    words: WordToken[],
+    redirects: RedirectToken[],
+    start: number,
+    end: number,
+  ): ShellCommand {
+    const from = words.findIndex((word) => !assignmentPattern.test(word.value));
+    const split = from < 0 ? words.length : from;
+    const bodies = redirects.flatMap(({ body }) => (body === null ? [] : [body]));
+    const own = words.slice(split).map(({ value }) => value);
+    const frame = this.frames.at(-1);
+    return {
+      words: own,
+      assignments: words.slice(0, split).map(({ value }) => value),
+      text: [this.source.slice(start, end), ...bodies].join('\n'),
+      line: this.source.slice(0, start).split('\n').length - 1,
+      before: this.connector,
+      after: ';',
+      negated: this.negated,
+      condition: frame?.branch === null && ['if', 'while', 'until'].includes(frame.kind),
+      redirects: redirects.map(({ redirect }) => redirect),
+      hereDocuments: bodies,
+      blocks: this.blocks(),
+      nested: this.nestedScripts(words, own),
+      live: true,
+    };
+  }
+
+  private nestedScripts(words: WordToken[], own: string[]): ShellScript[] {
+    const sources = words.flatMap(({ substitutions }) => substitutions);
+    const inline = inlineScript(own);
+    if (inline !== null) sources.push(inline);
+    return sources.map((source) => {
+      const script = parseShell(source, this.depth + 1);
+      if (!script) throw new UnsupportedShell();
+      return script;
+    });
+  }
+
+  private blocks(): ShellBlock[] {
+    const frame = this.frames.at(-1);
+    if (!frame) return [];
+    return frame.branch ? [...frame.outer, frame.branch] : [...frame.outer];
+  }
+
+  private block(
+    kind: ShellBlock['kind'],
+    settings: Partial<Pick<ShellBlock, 'dead' | 'choice' | 'name'>> = {},
+  ): ShellBlock {
+    this.blockCount += 1;
+    const id = this.blockCount;
+    return { id, kind, choice: id, name: null, dead: false, ...settings };
+  }
+}
+
+function constantResult({ words, negated }: ShellCommand): boolean | null {
+  if (words.length !== 1) return null;
+  const result = { true: true, ':': true, false: false }[words[0] ?? ''];
+  if (result === undefined) return null;
+  return negated ? !result : result;
+}
+
+/** The script a command line passes as text, as in `timeout 5m bash -lc "..."` or `eval "..."`. */
+function inlineScript(words: string[]): string | null {
+  if (words[0] === 'eval') return words.slice(1).join(' ');
+  for (const [index, word] of words.entries()) {
+    const executable = word.split('/').at(-1) ?? word;
+    if (!/^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u.test(executable)) continue;
+    const flag = words.findIndex((candidate, at) => at > index && /^-[a-z]*c$/u.test(candidate));
+    if (flag > index) return words[flag + 1] ?? null;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reachability
+
+function markUnreachable(commands: ShellCommand[]): void {
+  for (const command of commands) {
+    if (command.blocks.some(({ dead }) => dead)) command.live = false;
+  }
+  commands.forEach((command, index) => {
+    if (!command.live || !endsBlock(command)) return;
+    const chain = command.blocks.map(({ id }) => id);
+    for (const later of commands.slice(index + 1)) {
+      if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
+    }
+  });
+  const called = calledFunctions(commands);
+  for (const command of commands) {
+    const name = enclosingFunction(command);
+    if (name !== null && !called.has(name)) command.live = false;
+  }
+}
+
+function endsBlock(command: ShellCommand): boolean {
+  const [name] = command.words;
+  const ends =
+    name === 'exit' || name === 'return' || (name === 'exec' && command.words.length > 1);
+  return ends && runsUnconditionally(command);
+}
+
+function enclosingFunction({ blocks }: ShellCommand): string | null {
+  return blocks.filter(({ kind }) => kind === 'function').at(-1)?.name ?? null;
+}
+
+function calledFunctions(commands: ShellCommand[]): Set<string> {
+  const called = new Set<string>();
+  let size = -1;
+  while (size !== called.size) {
+    size = called.size;
+    for (const command of commands) {
+      const inside = enclosingFunction(command);
+      if (!command.live || (inside !== null && !called.has(inside))) continue;
+      calledNames(command).forEach((name) => called.add(name));
+    }
+  }
+  return called;
+}
+
+/** A command calls the function it is named after; `trap` calls the one in its first argument. */
+function calledNames(command: ShellCommand): string[] {
+  const [name = '', argument = ''] = command.words;
+  const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
+  return name === 'trap'
+    ? [name, argument.trim().split(/\s+/u)[0] ?? '', ...nested]
+    : [name, ...nested];
+}
+
+/**
+ * The live commands a script runs in its own process, in order, with each call to one of its own
+ * functions replaced by the function's body. Substitutions and `sh -c` strings are left out,
+ * because what they do to variables or exits stays in their own process.
+ */
+export function inlinedCommands(script: ShellScript): ShellCommand[] {
+  const bodies = new Map<string, ShellCommand[]>();
+  for (const command of script.commands) {
+    const name = enclosingFunction(command);
+    if (name !== null && command.live) bodies.set(name, [...(bodies.get(name) ?? []), command]);
+  }
+  let lastId = Math.max(0, ...script.commands.flatMap(({ blocks }) => blocks.map(({ id }) => id)));
+  const nextId = () => {
+    lastId += 1;
+    return lastId;
+  };
+  const expand = (command: ShellCommand, calling: string[]): ShellCommand[] => {
+    const [name = ''] = command.words;
+    const body = bodies.get(name);
+    if (!body || calling.includes(name) || calling.length >= maxNestedScripts) return [command];
+    const renamed = new Map<number, number>();
+    const fresh = (id: number): number => {
+      const known = renamed.get(id) ?? nextId();
+      renamed.set(id, known);
+      return known;
+    };
+    return body.flatMap((part) => {
+      const start = part.blocks.findIndex((block) => block.name === name);
+      const inner = part.blocks
+        .slice(start)
+        .map((block) => ({ ...block, id: fresh(block.id), choice: fresh(block.choice) }));
+      const blocks = [...callerBlocks(command, fresh), ...inner];
+      const redirects = [...command.redirects, ...part.redirects];
+      const condition = command.condition || part.condition;
+      return expand({ ...part, blocks, redirects, condition }, [...calling, name]);
+    });
+  };
+  return script.commands
+    .filter((command) => command.live && enclosingFunction(command) === null)
+    .flatMap((command) => expand(command, []));
+}
+
+/** The blocks around a function call: a call in a list or pipeline adds one of its own. */
+function callerBlocks(call: ShellCommand, fresh: (id: number) => number): ShellBlock[] {
+  const blocks = [...call.blocks];
+  // Negative ids cannot clash with the ids of the blocks in the function's body.
+  const add = (kind: ShellBlock['kind'], key: number) => {
+    const id = fresh(key);
+    blocks.push({ id, kind, choice: id, name: null, dead: false });
+  };
+  if (call.before === '&&' || call.before === '||') add('branch', -1);
+  if (call.before === '|' || call.after === '|' || call.after === '&') add('subshell', -2);
+  return blocks;
+}

@@ -4090,6 +4090,67 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     }
   }, 30_000);
 
+  it('labels a result attested when an owner supplied any of its records', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({
+      '.agentic/merge-rules.yaml':
+        'branch: main\nrequired_checks: [verify]\nrequired_approvals: 1\ndrift_check:\n  freshness_days: 7\n',
+    });
+    const rules = {
+      branch: 'main',
+      required_checks: ['verify'],
+      required_approvals: 1,
+      drift_check: { enabled: true, last_success: '2026-12-13T06:00:00Z' },
+    };
+    const provenance = {
+      references: [v05CorpusReference],
+      collected_at: '2026-12-13T08:00:00Z',
+      expires_at: '2027-01-13T08:00:00Z',
+    };
+    const claim = {
+      status: 'met',
+      scope: 'platform',
+      summary: 'The branch is protected and bypasses are recorded',
+      ...provenance,
+    };
+    const confidence = async (collectedRules: unknown[], attestedRules: unknown[]) => {
+      const report = await assess(repository, benchmark, controls, 'pr-creation', {
+        now: new Date(v05DefaultAssessedAt),
+        agentEvidence: v05EvidenceBundle(repository, {
+          claims: { 'ADRB-GOV-003': claim },
+          ...(collectedRules.length > 0 ? { merge_rules: collectedRules } : {}),
+        }),
+        attestations: AttestationFileV05Schema.parse({
+          benchmark_version: '0.5.0',
+          target: { repository: 'https://example.invalid/acme/repository.git' },
+          attestations: {},
+          ...(attestedRules.length > 0 ? { merge_rules: attestedRules } : {}),
+        }),
+      });
+      const control = controlStatus(report, 'ADRB-GOV-003');
+      return [control?.status, control?.confidence, control?.evidence[0]?.confirmed_by];
+    };
+    const collected = { ...rules, ...provenance };
+    const attested = {
+      ...rules,
+      owner: 'Platform team',
+      evidence: v05CorpusReference,
+      reviewed_at: '2026-12-13',
+      expires_at: '2027-01-13',
+    };
+    try {
+      expect(await confidence([collected], [])).toEqual([
+        'met',
+        'agent-collected',
+        'agent-collected',
+      ]);
+      expect(await confidence([], [attested])).toEqual(['met', 'attested', 'attested']);
+      expect(await confidence([collected], [attested])).toEqual(['met', 'attested', 'attested']);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it('judges platform records before claims and refuses unusable ones', async () => {
     const { benchmark, controls } = await loadBenchmark(v05Root);
     const repository = await gitFixture({
@@ -4174,6 +4235,30 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
       await expect(run({ merge_rules: [future] })).rejects.toThrow(/future collection timestamp/);
       const unresolved = { ...rules, references: ['TODO: link the rules'] };
       await expect(run({ merge_rules: [unresolved] })).rejects.toThrow(/unresolved TODO/);
+
+      const token = `ghp_${'a'.repeat(36)}`;
+      const { collected_at: collectedAt, expires_at: expiresAt } = provenance;
+      const session = {
+        collected_at: collectedAt,
+        expires_at: expiresAt,
+        project_settings_trusted: true,
+      };
+      for (const contents of [
+        { containment: [{ ...containment, environment: token }] },
+        { merge_rules: [{ ...rules, required_checks: [token] }] },
+        { sessions: [{ ...session, entry_path: token }] },
+      ]) {
+        const refused = await run(contents).then(
+          () => 'accepted',
+          (error: unknown) => String(error),
+        );
+        expect(refused).toMatch(/never a credential value/);
+        expect(refused).not.toContain(token);
+      }
+      const early = { ...session, collected_at: '2026-12-20T08:00:00Z' };
+      await expect(run({ sessions: [early] })).rejects.toThrow(/future collection timestamp/);
+      const reversed = { ...session, expires_at: '2026-12-13T07:00:00Z' };
+      await expect(run({ sessions: [reversed] })).rejects.toThrow(/expires before it was/);
     } finally {
       await rm(repository, { recursive: true, force: true });
     }
@@ -4671,6 +4756,28 @@ const v05AgentWorkflow = (steps: string): string =>
     '',
   ].join('\n');
 
+const v05AgentRun = 'codex exec "Fix the failing test."';
+const v05CiPreflight = (steps: string[]): Record<string, string> => ({
+  '.codex/hooks.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+  '.github/workflows/agent.yml': v05AgentWorkflow(steps.join('\n')),
+});
+
+/** The prompt hook runs a preflight with these lines, and a session confirms that it ran. */
+const v05PreflightScriptCase = (
+  id: string,
+  status: 'met' | 'not_met' | 'unknown',
+  lines: string[],
+): CalibrationCase =>
+  v05HarnessCase(
+    id,
+    {
+      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      'scripts/agent-preflight.sh': ['#!/usr/bin/env bash', ...lines, ''].join('\n'),
+    },
+    status,
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  );
+
 const v05HarnessEdgeCases: CalibrationCase[] = [
   v05HarnessCase(
     'project-directory-variable',
@@ -4762,6 +4869,107 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
     'not_met',
     [v05Session('UserPromptSubmit', 'bash scripts/missing.sh')],
   ),
+  v05PreflightScriptCase('blocking-exit-in-a-function-nothing-calls', 'not_met', [
+    'fail() {',
+    '  echo "preflight: $1" >&2',
+    '  exit 2',
+    '}',
+    'command -v node >/dev/null || echo "node is not installed" >&2',
+  ]),
+  v05PreflightScriptCase('blocking-exit-after-the-script-has-ended', 'not_met', [
+    'exit 0',
+    'echo "preflight: node is not installed" >&2',
+    'exit 2',
+  ]),
+  v05PreflightScriptCase('blocking-exit-in-a-branch-with-its-reason', 'met', [
+    'if ! command -v node >/dev/null; then',
+    '  echo "preflight: node is not installed" >&2',
+    '  exit 2',
+    'fi',
+  ]),
+  v05PreflightScriptCase('decision-only-in-a-comment', 'not_met', [
+    '# Print {"decision":"block","reason":"..."} to stop a prompt.',
+    'command -v node >/dev/null',
+  ]),
+  v05PreflightScriptCase('decision-written-to-a-log', 'not_met', [
+    'echo \'{"decision":"block","reason":"node is not installed"}\' >> preflight.log',
+  ]),
+  v05PreflightScriptCase('decision-printed-through-a-variable', 'met', [
+    'payload=\'{"decision":"block","reason":"node is not installed"}\'',
+    'command -v node >/dev/null || echo "$payload"',
+  ]),
+  v05PreflightScriptCase('preflight-with-unreadable-syntax', 'unknown', [
+    'echo "preflight',
+    'exit 2',
+  ]),
+  v05HarnessCase(
+    'ci-agent-starts-after-a-failed-preflight',
+    v05CiPreflight([`- run: ${v05PreflightCommand}`, '- if: always()', `  run: ${v05AgentRun}`]),
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-agent-condition-still-stops-after-a-failed-preflight',
+    v05CiPreflight([
+      '- id: preflight',
+      `  run: ${v05PreflightCommand}`,
+      "- if: always() && steps.preflight.outcome == 'success'",
+      `  run: ${v05AgentRun}`,
+    ]),
+    'met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-preflight-in-a-branch-that-never-runs',
+    v05CiPreflight([
+      '- run: |',
+      '    if false; then',
+      `      ${v05PreflightCommand}`,
+      '    fi',
+      `- run: ${v05AgentRun}`,
+    ]),
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-preflight-in-a-shell-that-continues',
+    v05CiPreflight([
+      '- shell: bash {0}',
+      '  run: |',
+      `    ${v05PreflightCommand}`,
+      '    echo "preflight finished"',
+      `- run: ${v05AgentRun}`,
+    ]),
+    'not_met',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'one-entry-path-did-not-run-the-hook',
+    { '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand) },
+    'not_met',
+    [
+      v05Session('UserPromptSubmit', v05PreflightCommand),
+      v05SessionRecord({ entry_path: 'scheduled run' }),
+    ],
+  ),
+  v05HarnessCase(
+    'hooks-of-another-harness-not-parsed',
+    {
+      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.codex/config.toml': '[hooks]\n',
+    },
+    'unknown',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
+  v05HarnessCase(
+    'ci-workflow-too-large-to-read',
+    {
+      '.claude/settings.json': v05HookFile('UserPromptSubmit', v05PreflightCommand),
+      '.github/workflows/agent.yml': `${v05AgentWorkflow(`- run: ${v05AgentRun}`)}# ${'x'.repeat(520_000)}\n`,
+    },
+    'unknown',
+    [v05Session('UserPromptSubmit', v05PreflightCommand)],
+  ),
 ];
 
 const v05PlatformRecord = (
@@ -4823,6 +5031,12 @@ const v05AuthorityEdgeCases: CalibrationCase[] = [
     v05PlatformRecord(),
     v05PlatformRecord(v05MergePermitted, 'attested'),
   ]),
+  v05AuthorityCase('records-for-different-identities', {}, 'unknown', [
+    v05PlatformRecord({
+      actions: { ...(v05PlatformRecord().claims.actions as object), merge: 'unknown' },
+    }),
+    v05PlatformRecord({ agent_identity: 'other-agent[bot]' }, 'attested'),
+  ]),
   v05AuthorityCase('action-missing-from-record', {}, 'unknown', [
     v05PlatformRecord({ actions: { 'create-branch': 'permitted' } }),
   ]),
@@ -4836,6 +5050,37 @@ const v05AuthorityEdgeCases: CalibrationCase[] = [
     { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
     'met',
     [v05PlatformRecord(v05MergePermitted), v05PermissionSession(['Bash(gh pr merge:*)'])],
+  ),
+  v05AuthorityCase(
+    'harness-rule-without-platform-evidence',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'unknown',
+    [
+      v05PlatformRecord({
+        actions: { ...(v05PlatformRecord().claims.actions as object), merge: 'unknown' },
+      }),
+      v05PermissionSession(['Bash(gh pr merge *)']),
+    ],
+  ),
+  v05AuthorityCase(
+    'one-session-without-the-harness-rule',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'unknown',
+    [
+      v05PlatformRecord(v05MergePermitted),
+      v05PermissionSession(['Bash(gh pr merge *)']),
+      v05PermissionSession([], { entry_path: 'scheduled run' }),
+    ],
+  ),
+  v05AuthorityCase(
+    'one-session-blocks-a-needed-action',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr ready:*)'] }) },
+    'not_met',
+    [
+      v05PlatformRecord(),
+      v05PermissionSession(['Bash(gh pr ready:*)']),
+      v05PermissionSession([], { entry_path: 'scheduled run' }),
+    ],
   ),
   v05AuthorityCase(
     'unconfirmed-harness-rule-is-a-declared-default',
@@ -5002,6 +5247,42 @@ const v05Claude = (args = '') => [
   `        run: claude -p "Address the requested changes"${args}`,
 ];
 
+/** A review-triggered launch behind a gate step whose script counts rounds, then runs `script`. */
+const v05RoundGateCase = (
+  id: string,
+  status: RunCapEdgeCase['status'],
+  gate: { condition: string; script?: string[]; summary?: string },
+): RunCapEdgeCase =>
+  v05RunCap(
+    id,
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(
+        [
+          ...v05Claude(' --max-turns 20'),
+          ...(gate.condition === '' ? [] : [`        if: ${gate.condition}`]),
+        ],
+        { before: v05Gate() },
+      ),
+    ),
+    status,
+    gate.summary,
+    {
+      'scripts/review-round.sh': [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'rounds=$(gh pr view "$1" --json labels --jq "[.labels[].name] | length")',
+        ...(gate.script ?? [
+          'if [ "$rounds" -ge 3 ]; then',
+          '  gh pr edit "$1" --add-label needs-human',
+          '  echo "over_budget=true" >> "$GITHUB_OUTPUT"',
+          'fi',
+        ]),
+        '',
+      ].join('\n'),
+    },
+  );
+
 const v05RunCapEdgeCases: RunCapEdgeCase[] = [
   v05RunCap(
     'dispatch-capped-by-job-timeout',
@@ -5089,6 +5370,72 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
     ),
     'met',
     '--max-budget-usd 5.00',
+  ),
+  v05RunCap(
+    'cap-text-in-another-action-input',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - uses: anthropics/claude-code-action@v1',
+        '        with:',
+        '          prompt: Explain what --max-turns 10 does',
+      ]),
+    ),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'cap-text-in-the-prompt',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: claude -p "Explain what --max-turns 10 does"']),
+    ),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'cap-text-after-the-options-end',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: claude -p -- explain --max-turns 10']),
+    ),
+    'not_met',
+    'no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'one-of-two-launches-in-a-step-is-capped',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob([
+        '      - run: |',
+        '          claude -p "Fix the build" --max-turns 10',
+        '          claude -p "Fix the tests"',
+      ]),
+    ),
+    'not_met',
+    'launch 2 starts Claude Code with no turn, time or spend cap',
+  ),
+  v05RunCap(
+    'timeout-around-a-shell-that-starts-the-agent',
+    v05RunCapWorkflow(
+      '[workflow_dispatch]',
+      v05AgentJob(['      - run: timeout 20m bash -c "codex exec \'Fix the build\'"']),
+    ),
+    'met',
+    'a timeout wrapper',
+  ),
+  v05RunCap(
+    'agent-named-only-in-a-comment',
+    v05RunCapWorkflow('[workflow_dispatch]', [
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - run: |',
+      '          # claude -p "Fix the build"',
+      '          npm test',
+    ]),
+    'not_met',
+    'No tracked CI workflow starts an agent harness',
   ),
   v05RunCap(
     'cap-argument-without-a-value',
@@ -5197,6 +5544,80 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
         'if [ "$rounds" -ge 3 ]; then exit 1; fi',
         '',
       ].join('\n'),
+    },
+  ),
+  v05RoundGateCase('launch-that-ignores-the-gate-output', 'not_met', {
+    condition: "steps.rounds.outputs.over_budget == 'true' || github.actor != ''",
+    summary: 'without first reading a round count',
+  }),
+  v05RoundGateCase('launch-only-when-over-the-round-budget', 'not_met', {
+    condition: "steps.rounds.outputs.over_budget == 'true'",
+    summary: 'without first reading a round count',
+  }),
+  v05RoundGateCase('launch-reads-an-output-the-gate-never-writes', 'not_met', {
+    condition: "steps.rounds.outputs.over != 'true'",
+    summary: 'without first reading a round count',
+  }),
+  v05RoundGateCase('launch-allowed-by-an-output-set-below-the-budget', 'met', {
+    condition: "steps.rounds.outputs.go == 'true'",
+    script: [
+      'if [ "$rounds" -lt 3 ]; then',
+      '  echo "go=true" >> "$GITHUB_OUTPUT"',
+      '  exit 0',
+      'fi',
+      'gh pr edit "$1" --add-label needs-human',
+    ],
+  }),
+  v05RoundGateCase('gate-output-written-through-a-variable', 'met', {
+    condition: "steps.rounds.outputs.over_budget != 'true'",
+    script: [
+      'over=false',
+      'if [ "$rounds" -ge 3 ]; then',
+      '  gh pr edit "$1" --add-label needs-human',
+      '  over=true',
+      'fi',
+      'echo "over_budget=$over" >> "$GITHUB_OUTPUT"',
+    ],
+  }),
+  v05RoundGateCase('gate-that-stops-in-a-function', 'met', {
+    condition: '',
+    script: [
+      'stop() {',
+      '  gh pr edit "$1" --add-label needs-human',
+      '  exit 1',
+      '}',
+      '[ "$rounds" -lt 3 ] || stop "$1"',
+    ],
+  }),
+  v05RoundGateCase('decision-named-only-in-a-gate-comment', 'not_met', {
+    condition: "steps.rounds.outputs.over_budget != 'true'",
+    script: [
+      '# Hand off to a human at the budget.',
+      'echo "over_budget=false" >> "$GITHUB_OUTPUT"',
+    ],
+    summary: 'without first reading a round count',
+  }),
+  v05RoundGateCase('gate-output-the-scanner-cannot-read', 'unknown', {
+    condition: "steps.rounds.outputs.over_budget != 'true'",
+    script: [
+      'if [ "$rounds" -ge 3 ]; then gh pr edit "$1" --add-label needs-human; fi',
+      'printf "over_budget=%d\\n" "$((rounds >= 3))" >> "$GITHUB_OUTPUT"',
+    ],
+    summary: 'cannot tell whether step "Count rounds" stops it',
+  }),
+  v05RunCap(
+    'round-gate-in-another-script-language',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(v05Claude(' --max-turns 20'), {
+        before: ['      - name: Count rounds', '        run: node scripts/rounds.mjs'],
+      }),
+    ),
+    'unknown',
+    'cannot tell whether step "Count rounds" stops it',
+    {
+      'scripts/rounds.mjs':
+        "const rounds = await countRounds();\nif (rounds >= 3) {\n  await label('needs-human');\n  process.exit(1);\n}\n",
     },
   ),
   v05RunCap(

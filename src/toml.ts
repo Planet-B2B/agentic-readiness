@@ -25,6 +25,10 @@ const maxNesting = 32;
 class TomlReader {
   private index = 0;
   private depth = 0;
+  /** Tables that a header or a dotted key has defined, so no other header may define them again. */
+  private readonly defined = new Set<object>();
+  /** Inline tables and arrays, which nothing outside them may extend. */
+  private readonly closed = new Set<object>();
 
   constructor(private readonly text: string) {}
 
@@ -50,13 +54,22 @@ class TomlReader {
     const path = this.keyPath();
     this.expect(']');
     if (isArray) this.expect(']');
-    const parent = descend(root, path.slice(0, -1));
+    const parent = this.descend(root, path.slice(0, -1));
     const name = path.at(-1) ?? '';
-    if (!isArray) return descend(parent, [name]);
+    const table = isArray ? this.appendTable(parent, name) : this.descend(parent, [name]);
+    if (this.defined.has(table)) throw new Error(`TOML table ${name} is defined twice`);
+    this.defined.add(table);
+    return table;
+  }
+
+  private appendTable(parent: TomlTable, name: string): TomlTable {
     const entries = parent[name] ?? [];
-    if (!Array.isArray(entries)) throw new Error(`TOML key ${name} is already defined`);
+    if (!Array.isArray(entries) || this.closed.has(entries)) {
+      throw new Error(`TOML key ${name} is already defined`);
+    }
     const entry = newTable();
-    parent[name] = [...(entries as unknown[]), entry];
+    entries.push(entry);
+    parent[name] = entries;
     return entry;
   }
 
@@ -65,7 +78,11 @@ class TomlReader {
     this.expect('=');
     this.skipSpaces();
     const value = this.value();
-    const parent = descend(table, path.slice(0, -1));
+    const parents = path.slice(0, -1);
+    const parent = this.descend(table, parents);
+    parents.forEach((_name, level) =>
+      this.defined.add(this.descend(table, parents.slice(0, level + 1))),
+    );
     const name = path.at(-1) ?? '';
     if (Object.hasOwn(parent, name)) throw new Error(`TOML key ${name} is defined twice`);
     parent[name] = value;
@@ -173,6 +190,7 @@ class TomlReader {
       this.index += 1;
     }
     this.expect(']');
+    this.closed.add(values);
     return values;
   }
 
@@ -188,6 +206,7 @@ class TomlReader {
       this.index += 1;
     }
     this.expect('}');
+    this.closed.add(table);
     return table;
   }
 
@@ -200,6 +219,23 @@ class TomlReader {
     if (!Number.isNaN(number)) return number;
     if (/^\d/.test(match[0])) return match[0];
     throw new Error('Unsupported TOML value');
+  }
+
+  private descend(table: TomlTable, path: string[]): TomlTable {
+    let current = table;
+    for (const name of path) {
+      const existing = current[name];
+      const next: unknown = Array.isArray(existing) ? existing.at(-1) : (existing ?? newTable());
+      if (typeof next !== 'object' || next === null) {
+        throw new Error(`TOML key ${name} is not a table`);
+      }
+      if (this.closed.has(next) || (Array.isArray(existing) && this.closed.has(existing))) {
+        throw new Error(`TOML key ${name} is already defined`);
+      }
+      if (existing === undefined) current[name] = next;
+      current = next as TomlTable;
+    }
+    return current;
   }
 
   private endOfLine(): void {
@@ -243,18 +279,4 @@ class TomlReader {
 /** A table without a prototype, so a key such as `__proto__` is only a key. */
 function newTable(): TomlTable {
   return Object.create(null) as TomlTable;
-}
-
-function descend(table: TomlTable, path: string[]): TomlTable {
-  let current = table;
-  for (const name of path) {
-    const existing = current[name];
-    const next: unknown = Array.isArray(existing) ? existing.at(-1) : (existing ?? newTable());
-    if (typeof next !== 'object' || next === null) {
-      throw new Error(`TOML key ${name} is not a table`);
-    }
-    if (existing === undefined) current[name] = next;
-    current = next as TomlTable;
-  }
-  return current;
 }

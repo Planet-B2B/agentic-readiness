@@ -54,18 +54,26 @@ agent-harness settings and CI workflows structurally and executes nothing. Its f
   Re-review the contract when the harness changes its hook semantics.
 
 A hook counts only when its command runs one repository-relative, tracked script with no compound
-operators, redirection or unresolved variables. A shell script blocks when every non-zero `exit`
-uses the blocking code (with a stderr write before it in the same line or function when the harness
-requires a reason) or when it emits a structured blocking decision the event accepts. Computed exit
-statuses and other script languages fail closed as `unknown`. Each CI job that starts an agent
-through a `launchers` entry must run the same preflight in an earlier step without a condition or
-`continue-on-error`; providers other than GitHub Actions are not parsed, so a launcher there fails
-closed. `ci_providers` extensions add the files searched for entry paths.
+operators, redirection or unresolved variables. The collector reads the commands a shell script can
+reach: comments, functions nothing calls, branches that never run and code after the script has ended
+do not count. A shell script blocks when every non-zero `exit` uses the blocking code or, without such
+an exit, when it prints a structured decision the event accepts to standard output. Where the harness
+requires a reason, a command that always runs before the exit must write it to stderr. Computed exit
+statuses, other script languages and shell syntax the collector does not read fail closed as
+`unknown`.
+
+Each CI job that starts an agent through a `launchers` entry must run the same preflight in an earlier
+step without a condition or `continue-on-error`. That step must fail when the preflight fails, and the
+launch must not run after that failure, for example under `if: always()`. Providers other than GitHub
+Actions are not parsed, so a launcher there fails closed. `ci_providers` extensions add the files
+searched for entry paths. A tracked hook or CI file that is too large or cannot be read leaves the
+result `unknown` instead of being passed over.
 
 A match is labelled `harness-enforced`. Committed settings take effect only after a local trust step
 and can be overridden on the machine, so a match is a declared default (`unknown`) until an
 unexpired `sessions` record in the agent evidence bundle shows the settings were trusted and the
-same event and command ran. A confirmed match scores as `agent-collected`, never as
+same event and command ran. Every unexpired record must show it, so one session that ran without the
+hook leaves the control unmet; leave superseded records out of the bundle. A confirmed match scores as `agent-collected`, never as
 repository-detected, and counts for session-level outcomes only, never as merge-gate or platform
 enforcement.
 
@@ -93,8 +101,11 @@ that deny every one of its commands, in every harness with tracked rules, deny i
 action. `ask` and `allow` rules never deny. Like hooks, a rule is a declared default until an
 unexpired, trusted `sessions` record for the same harness (or with no harness named) lists it among
 its effective rules of the same decision; only then does it decide an action, and the result is
-labelled `harness-enforced`. A harness rule covers the command forms it names, not the platform
-permission behind it, which is why the platform side of the matrix is required.
+labelled `harness-enforced`. One such record is enough for a rule to block a needed action, while a
+denial of an excluded action needs the rule in every unexpired record for that harness. A harness rule
+covers the command forms it names, not the platform permission behind it, so an action whose platform
+permission is `unknown` stays unresolved whatever the rules deny. When an agent-collected and an
+attested record name different identities, neither is used.
 
 ### Run caps on unattended agent runs in v0.5
 
@@ -103,28 +114,34 @@ term lists, `round_terms` and `decision_terms`; two extension kinds supply the r
 
 - `run_cap_harnesses`: for one harness, the `launchers` that start a non-interactive run (as for
   `blocking-preflight`) and the `cap_arguments` that cap a run's turns or spend, with
-  `contract_source` and `contract_reviewed`. A cap argument counts on the launch command line, after
-  the executable and with a value, or in any string input of a launching action.
+  `contract_source` and `contract_reviewed`. A cap argument counts as an option of the launch command,
+  with a value and before any `--`; the same text inside a prompt does not count. For a launching
+  action, a launcher's `argument_inputs` names the inputs the action passes on as command-line
+  arguments, and only those are read.
 - `ci_providers`: the CI files searched for agent runs. Only GitHub Actions workflows are parsed; an
   agent launcher in another provider's file fails closed as `unknown`.
 
-Each step that starts an agent through a launcher needs three things:
+Each launch of an agent through a launcher needs three things, also when one step starts several:
 
 1. A cap: a numeric `timeout-minutes` on the job or the step, a `timeout <duration>` wrapper in
    front of the launcher, or a cap argument. The CI platform's default job timeout is not a declared
    cap, and a `timeout-minutes` expression fails closed as `unknown`.
 2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose `if` runs it
-   on `failure()`, `cancelled()` or `always()`, and whose command or inputs contain a decision term.
+   on `failure()`, `cancelled()` or `always()`, and whose command or inputs contain a decision term
+   outside comments.
    Prefer a step timeout shorter than the job's: it ends only that step, while the platform may stop
    the whole job, the decision step included, at a job timeout.
 3. A round gate, when an event that review or check activity raises can start the workflow
    (`check_run`, `check_suite`, `issue_comment`, `pull_request_review`,
    `pull_request_review_comment`, `workflow_run`): an earlier step without a condition or
    `continue-on-error`, in the same job or a job it `needs`, whose command or the tracked script it
-   runs contains a round term and a decision term, and which stops the launch. It stops the launch
-   when the launch's `if` reads that step's or job's outputs, or when the gate exits non-zero and
-   the launch has no condition that runs it after a failure. Per-run caps alone never satisfy this,
-   because every round starts a fresh run.
+   runs contains a round term and a decision term, and which stops the launch. The collector follows
+   the shell script from the command that names the decision to the end of the step, and evaluates the
+   launch's conditions with the exit status and step outputs it finds there. The gate counts only when
+   the launch is skipped at the budget: because the step failed, or because the launch's `if` reads an
+   output the gate wrote. Naming the output without depending on it does not count. A gate in another
+   script language, or one whose ending the collector cannot follow, is `unknown`. Per-run caps alone
+   never satisfy this, because every round starts a fresh run.
 
 A reusable workflow inherits the events of the tracked workflows that call it; one that no tracked
 workflow calls fails closed as `unknown`. A met result notes a loop workflow whose runs are not
@@ -294,7 +311,8 @@ with. Each record names the optional harness ID and the entry path (default `int
 collection and expiry timestamps, whether the committed project settings were trusted, the
 effective hooks as event and command, and optionally the effective permission rules (allow, ask,
 deny) for the harness side of authority controls. A record never carries credential values, prompt
-text or transcript content.
+text or transcript content. As with every record, a collection timestamp in the future, or an expiry
+before collection, is refused.
 
 A v0.5 bundle may also carry one `authority` record for `ADRB-SEC-008`: the identity agents act
 under (a name, never a credential; values shaped like tokens are refused), durable references, the
@@ -314,6 +332,10 @@ evidence, review date and expiry instead of references and collection times:
   credential placement are `contained`, `open` or `unknown`, what kind of mechanism enforces it
   (`managed-configuration`, `hosted-environment` or `committed-settings`) and its name. A record
   says where credentials are placed, never what they are.
+
+A record whose names (identity, environment, branch, required check or entry path) are shaped like a
+credential is refused, and the error never repeats the value. A result that rests on any attested
+record is labelled `attested`, also when agent-collected records agree with it.
 
 A claim or attestation for a Level 4 control may carry a `method` with the fields the scoring policy
 lists. A method holds references and definitions, never pull-request text, prompts or log content.

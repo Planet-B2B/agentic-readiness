@@ -242,12 +242,19 @@ const HarnessLauncherSchema = z
     executables: z.array(z.string().regex(/^[^\s/]+$/)).default([]),
     arguments: z.array(z.string().min(1)).default([]),
     actions: z.array(z.string().regex(/^[^@\s]+$/)).default([]),
+    argument_inputs: z.array(z.string().regex(/^[\w-]+$/)).default([]),
   })
   .strict()
   .refine(
     ({ executables, actions }) => executables.length > 0 || actions.length > 0,
     'A harness launcher must name executables or actions',
+  )
+  .refine(
+    ({ actions, argument_inputs: inputs }) => inputs.length === 0 || actions.length > 0,
+    'Only a harness launcher that names actions can declare argument inputs',
   );
+
+export type HarnessLauncher = z.infer<typeof HarnessLauncherSchema>;
 
 export const HarnessSchema = z
   .object({

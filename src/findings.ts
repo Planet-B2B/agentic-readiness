@@ -11,10 +11,25 @@ import { inspectToolServers, type ToolServerSource } from './toolservers.js';
 
 type TrackedText = Array<{ path: string; text: string }>;
 
+/** A tracked file that a size or count limit kept from being read. */
+export interface UnreadFile {
+  path: string;
+  bytes: number;
+}
+
+export interface TrackedFiles {
+  files: TrackedText;
+  unread: UnreadFile[];
+}
+
 /** Reads tracked files with their original letter case, by glob pattern or by exact path. */
 export interface FileReader {
-  matching: (patterns: string[]) => Promise<TrackedText>;
-  exactly: (paths: string[]) => Promise<TrackedText>;
+  matching: (patterns: string[]) => Promise<TrackedFiles>;
+  exactly: (paths: string[]) => Promise<TrackedFiles>;
+}
+
+export function unreadNote({ path, bytes }: UnreadFile): string {
+  return `${path} (${bytes} bytes) is past the scanner's reading limits, so it was not checked`;
 }
 
 interface Observation {
@@ -92,12 +107,16 @@ async function observeDraftSkips(
   read: FileReader,
   mergeRules: MergeRulesRecord[],
 ): Promise<Observation> {
-  const declared = parseMergeRulesContracts(
-    await read.matching(rule.declarations),
-  ).contracts.flatMap(({ requiredChecks }) => requiredChecks);
+  const [declarations, workflows] = await Promise.all([
+    read.matching(rule.declarations),
+    read.matching(rule.ci_files),
+  ]);
+  const declared = parseMergeRulesContracts(declarations.files).contracts.flatMap(
+    ({ requiredChecks }) => requiredChecks,
+  );
   const recorded = mergeRules.flatMap(({ required_checks: checks }) => checks);
   const required = [...new Set([...declared, ...recorded])];
-  const report = draftSkippedChecks(await read.matching(rule.ci_files), required);
+  const report = draftSkippedChecks(workflows.files, required);
   const undecided =
     required.length === 0 && report.others.length > 0
       ? [
@@ -107,7 +126,11 @@ async function observeDraftSkips(
   return {
     issues: report.issues,
     references: report.references,
-    problems: [...report.problems, ...undecided],
+    problems: [
+      ...report.problems,
+      ...undecided,
+      ...[...declarations.unread, ...workflows.unread].map(unreadNote),
+    ],
     clear: 'No workflow job known to produce a required check skips draft pull requests',
   };
 }
@@ -117,16 +140,20 @@ async function observeGuidanceLimits(rule: FindingRule, read: FileReader): Promi
   const settingPaths = rule.guidance_limits.flatMap(({ limit_setting: setting }) =>
     setting ? [setting.path] : [],
   );
-  const [files, settings] = await Promise.all([
+  const [guidance, settings] = await Promise.all([
     readGuidance(read, names),
     read.exactly(settingPaths),
   ]);
+  // The size alone decides this finding, so guidance too large to read still counts.
+  const unread = guidance.unread.map(({ path, bytes }) => ({ path, bytes, text: '' }));
+  const observation = guidanceOverLimit(
+    rule.guidance_limits,
+    [...guidance.files, ...unread],
+    new Map(settings.files.map(({ path, text }) => [path, text])),
+  );
   return {
-    ...guidanceOverLimit(
-      rule.guidance_limits,
-      files,
-      new Map(settings.map(({ path, text }) => [path, text])),
-    ),
+    ...observation,
+    problems: [...observation.problems, ...settings.unread.map(unreadNote)],
     clear: 'No always-loaded guidance exceeds a load limit declared by an adapter',
   };
 }
@@ -136,23 +163,35 @@ async function observeGuidancePointers(rule: FindingRule, read: FileReader): Pro
     ...rule.canonical_guidance,
     ...rule.guidance_entries.flatMap(({ entry_files: entryFiles }) => entryFiles),
   ];
-  const files = new Map((await readGuidance(read, names)).map((file) => [file.path, file]));
+  const guidance = await readGuidance(read, names);
+  const files = new Map(guidance.files.map((file) => [file.path, file]));
+  const problems = guidance.unread.map(unreadNote);
   const depth = Math.max(...rule.guidance_entries.map((entry) => entry.max_import_depth));
-  let unread = [...files.values()];
-  for (let hop = 0; hop < depth && unread.length > 0; hop += 1) {
-    const targets = new Set(unread.flatMap(importedFilePaths).filter((path) => !files.has(path)));
+  let latest = [...files.values()];
+  for (let hop = 0; hop < depth && latest.length > 0; hop += 1) {
+    const targets = new Set(latest.flatMap(importedFilePaths).filter((path) => !files.has(path)));
     // Sequential on purpose: each hop's imports are only known once the previous hop is read.
-    unread = guidanceFiles(await read.exactly([...targets])); // NOSONAR
-    for (const file of unread) files.set(file.path, file);
+    const imported = await read.exactly([...targets]); // NOSONAR
+    problems.push(...imported.unread.map(unreadNote));
+    latest = guidanceFiles(imported.files);
+    for (const file of latest) files.set(file.path, file);
   }
+  const observation = proseOnlyPointers(rule.guidance_entries, rule.canonical_guidance, [
+    ...files.values(),
+  ]);
   return {
-    ...proseOnlyPointers(rule.guidance_entries, rule.canonical_guidance, [...files.values()]),
+    ...observation,
+    problems: [...observation.problems, ...problems],
     clear: 'No harness entry file names canonical guidance without importing it',
   };
 }
 
-async function readGuidance(read: FileReader, names: string[]): Promise<GuidanceFile[]> {
-  return guidanceFiles(await read.matching(names.map((name) => `**/${name}`)));
+async function readGuidance(
+  read: FileReader,
+  names: string[],
+): Promise<{ files: GuidanceFile[]; unread: UnreadFile[] }> {
+  const { files, unread } = await read.matching(names.map((name) => `**/${name}`));
+  return { files: guidanceFiles(files), unread };
 }
 
 function guidanceFiles(files: TrackedText): GuidanceFile[] {
@@ -161,16 +200,17 @@ function guidanceFiles(files: TrackedText): GuidanceFile[] {
 
 async function observeToolServers(rule: FindingRule, read: FileReader): Promise<Observation> {
   const sources: ToolServerSource[] = [];
+  const problems: string[] = [];
   for (const definition of rule.tool_server_files) {
-    for (const { path, text } of await read.matching([definition.pattern])) {
-      sources.push({ path, text, definition });
-    }
+    const { files, unread } = await read.matching([definition.pattern]);
+    sources.push(...files.map(({ path, text }) => ({ path, text, definition })));
+    problems.push(...unread.map(unreadNote));
   }
   const report = inspectToolServers(sources, rule.package_launchers);
   return {
     issues: report.issues,
     references: report.issues.length > 0 ? sources.map(({ path }) => path) : [],
-    problems: report.problems,
+    problems: [...report.problems, ...problems],
     clear: `${report.servers} tracked tool-server definition(s), none with an unpinned package or an inline secret`,
   };
 }

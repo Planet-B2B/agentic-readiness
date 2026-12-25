@@ -1,4 +1,5 @@
-import { asRecord, withNotes, type HarnessFile } from './harness.js';
+import type { HarnessFile } from './harness.js';
+import { asRecord, withNotes } from './records.js';
 import { parseToml } from './toml.js';
 import {
   containmentComponents,

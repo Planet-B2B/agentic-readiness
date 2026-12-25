@@ -1,6 +1,6 @@
 import { looksLikeCredential } from './authority.js';
 import { parseSettings } from './containment.js';
-import { asRecord } from './harness.js';
+import { asRecord } from './records.js';
 import type { PackageLauncher, ToolServerFile } from './schema.js';
 
 /**
@@ -180,7 +180,10 @@ function inlineSecretKeys(server: Record<string, unknown>): string[] {
 
 function nestedSecretKeys(key: string, settings: Record<string, unknown>): string[] {
   return Object.entries(settings)
-    .filter(([name, entry]) => typeof entry === 'string' && isInlineSecret(name, entry))
+    .filter(
+      ([name, entry]) =>
+        typeof entry === 'string' && (isInlineSecret(name, entry) || urlCarriesSecret(entry)),
+    )
     .map(([name]) => `${key}.${name}`);
 }
 

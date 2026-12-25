@@ -20,6 +20,8 @@ guidance: `ADRB-CTX-002` for `planning`; also `ADRB-ENV-005` for `local-implemen
   `ADRB-SEC-007` to rest on a containment record for every agent environment.
 - Accept structured records in evidence bundles: `sessions`, `authority`, `merge_rules` and
   `containment`. `init` and `init-evidence` show each format.
+- Refuse records whose names are shaped like a credential or whose timestamps cannot be right.
+- Report `unknown`, not a pass, when a tracked file the new checks need is too large or unreadable.
 - Require a documented method for every `met` claim on a Level 4 control.
 - Judge every readiness profile with its own `ADRB-SEC-008` result.
 - Report four findings that never change a score: required checks that skip draft pull requests,

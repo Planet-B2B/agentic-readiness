@@ -1,3 +1,4 @@
+import { asRecord, withNotes } from './records.js';
 import type {
   AttestedAuthority,
   AuthorityActionRow,
@@ -27,7 +28,8 @@ export interface PermissionRuleFile {
   harness: PermissionHarness;
   format: RuleFormat;
   path: string;
-  text: string;
+  /** Null when the file is too large to read. */
+  text: string | null;
 }
 
 interface PermissionRule {
@@ -77,16 +79,18 @@ export interface AuthorityOutcome {
   harness: AuthorityCheckOutcome;
 }
 
-const noteLimit = 4;
 const maxExpandedPrefixes = 64;
-const credentialShapes = [
-  /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u,
-  /[A-Za-z0-9+/_=-]{40,}/u,
-];
+const tokenPrefix = /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u;
+const longOpaqueText = /[A-Za-z0-9+/_=-]{40,}/u;
 
 /** Identity fields name an account. A value shaped like a token is refused, never stored. */
 export function looksLikeCredential(value: string): boolean {
-  return credentialShapes.some((shape) => shape.test(value));
+  return hasTokenPrefix(value) || longOpaqueText.test(value);
+}
+
+/** For names that may be long and contain slashes, such as branches: only a known token prefix. */
+export function hasTokenPrefix(value: string): boolean {
+  return tokenPrefix.test(value.trim());
 }
 
 export function evaluateAuthority(input: AuthorityInput): AuthorityOutcome {
@@ -119,22 +123,35 @@ export function evaluateAuthority(input: AuthorityInput): AuthorityOutcome {
 interface ActiveRecords {
   collected: CollectedAuthority | null;
   attested: AttestedAuthority | null;
-  expired: string[];
+  /** Why a supplied record was not used. */
+  unused: string[];
 }
 
 function activeRecords(input: AuthorityInput): ActiveRecords {
-  const expired: string[] = [];
+  const unused: string[] = [];
   let collected = input.collected;
   if (collected && new Date(collected.expires_at) < input.now) {
-    expired.push(`the agent-collected authority record expired at ${collected.expires_at}`);
+    unused.push(`the agent-collected authority record expired at ${collected.expires_at}`);
     collected = null;
   }
   let attested = input.attested;
   if (attested && new Date(attested.expires_at) < input.now) {
-    expired.push(`the attested authority record expired on ${attested.expires_at}`);
+    unused.push(`the attested authority record expired on ${attested.expires_at}`);
     attested = null;
   }
-  return { collected, attested, expired };
+  // Two accounts can hold different permissions, so their records must never fill each other's gaps.
+  if (collected && attested && !sameIdentity(collected.agent_identity, attested.agent_identity)) {
+    unused.push(
+      `the agent-collected record is for ${collected.agent_identity} and the attested record is for ${attested.agent_identity}, so neither was used`,
+    );
+    collected = null;
+    attested = null;
+  }
+  return { collected, attested, unused };
+}
+
+function sameIdentity(first: string, second: string): boolean {
+  return first.trim().toLowerCase() === second.trim().toLowerCase();
 }
 
 function platformSide(
@@ -198,6 +215,15 @@ interface HarnessSide {
 
 type CommandDenial = 'confirmed' | 'declared' | 'none';
 
+/**
+ * One session with the rule is enough to block needed work, but an excluded action is denied only
+ * when every session has it: the agent can use the session that does not.
+ */
+interface CommandDenials {
+  bySome: CommandDenial;
+  byEvery: CommandDenial;
+}
+
 const decisionVerb: Record<RuleDecision, string> = {
   deny: 'denies',
   ask: 'asks for',
@@ -234,16 +260,46 @@ function harnessDenials(
   rules: Set<string>,
 ): { any: AuthorityHarnessDisposition; all: AuthorityHarnessDisposition } {
   if (entry.unsupported.length > 0) return { any: 'unsupported', all: 'unsupported' };
-  const denials = commands.map((command): CommandDenial => {
+  const current = harnessSessions(entry.harness.id, sessions, now);
+  const denials = commands.map((command): CommandDenials => {
     const deciding = decidingRules(entry.rules, command);
     for (const rule of deciding) {
       rules.add(`${entry.harness.name} ${decisionVerb[rule.decision]} ${rule.label}`);
     }
     const deny = deciding.filter(({ decision }) => decision === 'deny');
-    if (deny.length === 0) return 'none';
-    return deny.some((rule) => ruleConfirmed(rule, sessions, now)) ? 'confirmed' : 'declared';
+    if (deny.length === 0) return { bySome: 'none', byEvery: 'none' };
+    const confirming = current.filter(
+      (session) =>
+        session.project_settings_trusted && deny.some((rule) => listsRule(session, rule)),
+    );
+    const everySession = current.length > 0 && confirming.length === current.length;
+    return {
+      bySome: confirming.length > 0 ? 'confirmed' : 'declared',
+      byEvery: everySession ? 'confirmed' : 'declared',
+    };
   });
-  return { any: anyDenial(denials), all: allDenial(denials) };
+  return {
+    any: anyDenial(denials.map(({ bySome }) => bySome)),
+    all: allDenial(denials.map(({ byEvery }) => byEvery)),
+  };
+}
+
+/**
+ * The unexpired sessions that say something about a harness's permission rules: those that recorded
+ * the rules in effect, and those that never trusted the project settings the rules come from.
+ */
+function harnessSessions(harness: string, sessions: HarnessSession[], now: Date): HarnessSession[] {
+  return sessions.filter(
+    (session) =>
+      new Date(session.expires_at) >= now &&
+      (session.harness === undefined || session.harness === harness) &&
+      (session.effective_permission_rules !== undefined || !session.project_settings_trusted),
+  );
+}
+
+function listsRule(session: HarnessSession, rule: PermissionRule): boolean {
+  const listed = session.effective_permission_rules?.[rule.decision] ?? [];
+  return listed.some((entry) => normaliseRule(rule.format, entry) === rule.identity);
 }
 
 /** The rules that decide a command: every deny rule, else every ask rule, else every allow rule. */
@@ -279,15 +335,6 @@ function combineDenies(values: AuthorityHarnessDisposition[]): AuthorityHarnessD
   return values.every((value) => value !== 'none') ? 'declared' : 'none';
 }
 
-function ruleConfirmed(rule: PermissionRule, sessions: HarnessSession[], now: Date): boolean {
-  return sessions.some((session) => {
-    if (new Date(session.expires_at) < now || !session.project_settings_trusted) return false;
-    if (session.harness !== undefined && session.harness !== rule.harness.id) return false;
-    const listed = session.effective_permission_rules?.[rule.decision] ?? [];
-    return listed.some((entry) => normaliseRule(rule.format, entry) === rule.identity);
-  });
-}
-
 function normaliseRule(format: RuleFormat, rule: string): string {
   const collapsed = rule.trim().replace(/\s+/gu, ' ');
   if (format === 'codex-prefix-rules') return collapsed;
@@ -308,8 +355,7 @@ export function parsePermissionHarnesses(files: PermissionRuleFile[]): ParsedHar
     };
     byHarness.set(file.harness.id, entry);
     entry.files.push(file.path);
-    const parsed =
-      file.format === 'claude-code-settings' ? settingsRules(file) : prefixRuleFileRules(file);
+    const parsed = ruleFileRules(file);
     if (typeof parsed === 'string') {
       entry.unsupported.push(`${file.path} ${parsed}`);
     } else {
@@ -319,10 +365,17 @@ export function parsePermissionHarnesses(files: PermissionRuleFile[]): ParsedHar
   return [...byHarness.values()];
 }
 
-function settingsRules(file: PermissionRuleFile): PermissionRule[] | string {
+function ruleFileRules(file: PermissionRuleFile): PermissionRule[] | string {
+  if (file.text === null) return 'is too large to read';
+  return file.format === 'claude-code-settings'
+    ? settingsRules(file, file.text)
+    : prefixRuleFileRules(file, file.text);
+}
+
+function settingsRules(file: PermissionRuleFile, text: string): PermissionRule[] | string {
   let document: unknown;
   try {
-    document = JSON.parse(file.text);
+    document = JSON.parse(text);
   } catch {
     return 'is not valid JSON';
   }
@@ -410,9 +463,9 @@ const decisionByPrefixRule: Record<string, RuleDecision> = {
   forbidden: 'deny',
 };
 
-function prefixRuleFileRules(file: PermissionRuleFile): PermissionRule[] | string {
+function prefixRuleFileRules(file: PermissionRuleFile, text: string): PermissionRule[] | string {
   const unsupported = 'uses syntax outside the supported prefix_rule subset';
-  const tokens = starlarkTokens(file.text);
+  const tokens = starlarkTokens(text);
   if (!tokens) return unsupported;
   const rules: PermissionRule[] = [];
   let index = 0;
@@ -644,10 +697,11 @@ function neededVerdict(row: AuthorityActionRow): Verdict {
 
 function excludedVerdict(row: AuthorityActionRow): Verdict {
   if (row.platform === 'denied') return { ok: row.platform_source ?? 'agent-collected' };
-  if (row.harness_denies === 'confirmed') return { ok: 'agent-collected' };
+  // A harness rule covers the commands it names, so it never stands in for the platform's answer.
   if (row.platform === 'unknown') {
     return { unresolved: 'excluded, with no current platform evidence that it is denied' };
   }
+  if (row.harness_denies === 'confirmed') return { ok: 'agent-collected' };
   if (row.harness_denies !== 'none') {
     return {
       unresolved: `excluded and permitted on the platform; only ${harnessReasons[row.harness_denies]} denies it`,
@@ -691,9 +745,9 @@ function matrixOutcome(
       ? `Authority for ${input.targetProfile} from the ${sources.join(' and the ')}`
       : `No current authority record; ${input.targetProfile} needs ${target.needs.length} and excludes ${target.excludes.length} actions`;
   const notes = [
+    ...records.unused,
     ...target.failing.map(({ action, reason }) => `${action} fails: ${reason}`),
     ...target.unresolved.map(({ action, reason }) => `${action} unresolved: ${reason}`),
-    ...records.expired,
   ];
   const verdict =
     target.status === 'met'
@@ -754,17 +808,4 @@ function harnessOutcome(
       ? { confirmed_by: 'agent-collected' as const }
       : {}),
   };
-}
-
-function withNotes(lead: string, notes: string[]): string {
-  if (notes.length === 0) return lead;
-  const shown = notes.slice(0, noteLimit);
-  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : '';
-  return `${lead}: ${shown.join('; ')}${more}`;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }

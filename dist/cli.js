@@ -200,10 +200,14 @@ var HarnessBlockingEventSchema = z.object({
 var HarnessLauncherSchema = z.object({
   executables: z.array(z.string().regex(/^[^\s/]+$/)).default([]),
   arguments: z.array(z.string().min(1)).default([]),
-  actions: z.array(z.string().regex(/^[^@\s]+$/)).default([])
+  actions: z.array(z.string().regex(/^[^@\s]+$/)).default([]),
+  argument_inputs: z.array(z.string().regex(/^[\w-]+$/)).default([])
 }).strict().refine(
   ({ executables, actions }) => executables.length > 0 || actions.length > 0,
   "A harness launcher must name executables or actions"
+).refine(
+  ({ actions, argument_inputs: inputs }) => inputs.length === 0 || actions.length > 0,
+  "Only a harness launcher that names actions can declare argument inputs"
 );
 var HarnessSchema = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/),
@@ -1889,15 +1893,27 @@ function recordExamples(benchmark, kinds, side, { collectedAt, expiresAt }) {
 import { readFile as readFile3 } from "fs/promises";
 import { join as join2 } from "path";
 
-// src/authority.ts
+// src/records.ts
 var noteLimit = 4;
+function asRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function withNotes(lead, notes) {
+  if (notes.length === 0) return lead;
+  const shown = notes.slice(0, noteLimit);
+  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : "";
+  return `${lead}: ${shown.join("; ")}${more}`;
+}
+
+// src/authority.ts
 var maxExpandedPrefixes = 64;
-var credentialShapes = [
-  /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u,
-  /[A-Za-z0-9+/_=-]{40,}/u
-];
+var tokenPrefix = /^(?:gh[opsuhr]_|github_pat_|glpat-|xox[abposr]-|sk-|AKIA|ASIA)/u;
+var longOpaqueText = /[A-Za-z0-9+/_=-]{40,}/u;
 function looksLikeCredential(value) {
-  return credentialShapes.some((shape) => shape.test(value));
+  return hasTokenPrefix(value) || longOpaqueText.test(value);
+}
+function hasTokenPrefix(value) {
+  return tokenPrefix.test(value.trim());
 }
 function evaluateAuthority(input) {
   const parsed = parsePermissionHarnesses(input.ruleFiles);
@@ -1926,18 +1942,28 @@ function evaluateAuthority(input) {
   };
 }
 function activeRecords(input) {
-  const expired = [];
+  const unused = [];
   let collected = input.collected;
   if (collected && new Date(collected.expires_at) < input.now) {
-    expired.push(`the agent-collected authority record expired at ${collected.expires_at}`);
+    unused.push(`the agent-collected authority record expired at ${collected.expires_at}`);
     collected = null;
   }
   let attested = input.attested;
   if (attested && new Date(attested.expires_at) < input.now) {
-    expired.push(`the attested authority record expired on ${attested.expires_at}`);
+    unused.push(`the attested authority record expired on ${attested.expires_at}`);
     attested = null;
   }
-  return { collected, attested, expired };
+  if (collected && attested && !sameIdentity(collected.agent_identity, attested.agent_identity)) {
+    unused.push(
+      `the agent-collected record is for ${collected.agent_identity} and the attested record is for ${attested.agent_identity}, so neither was used`
+    );
+    collected = null;
+    attested = null;
+  }
+  return { collected, attested, unused };
+}
+function sameIdentity(first, second) {
+  return first.trim().toLowerCase() === second.trim().toLowerCase();
 }
 function platformSide(action, records) {
   const collected = records.collected?.actions[action] ?? "unknown";
@@ -1999,16 +2025,36 @@ function harnessSide(parsed, commands, sessions, now) {
 }
 function harnessDenials(entry, commands, sessions, now, rules) {
   if (entry.unsupported.length > 0) return { any: "unsupported", all: "unsupported" };
+  const current = harnessSessions(entry.harness.id, sessions, now);
   const denials = commands.map((command) => {
     const deciding = decidingRules(entry.rules, command);
     for (const rule of deciding) {
       rules.add(`${entry.harness.name} ${decisionVerb[rule.decision]} ${rule.label}`);
     }
     const deny = deciding.filter(({ decision }) => decision === "deny");
-    if (deny.length === 0) return "none";
-    return deny.some((rule) => ruleConfirmed(rule, sessions, now)) ? "confirmed" : "declared";
+    if (deny.length === 0) return { bySome: "none", byEvery: "none" };
+    const confirming = current.filter(
+      (session) => session.project_settings_trusted && deny.some((rule) => listsRule(session, rule))
+    );
+    const everySession = current.length > 0 && confirming.length === current.length;
+    return {
+      bySome: confirming.length > 0 ? "confirmed" : "declared",
+      byEvery: everySession ? "confirmed" : "declared"
+    };
   });
-  return { any: anyDenial(denials), all: allDenial(denials) };
+  return {
+    any: anyDenial(denials.map(({ bySome }) => bySome)),
+    all: allDenial(denials.map(({ byEvery }) => byEvery))
+  };
+}
+function harnessSessions(harness, sessions, now) {
+  return sessions.filter(
+    (session) => new Date(session.expires_at) >= now && (session.harness === void 0 || session.harness === harness) && (session.effective_permission_rules !== void 0 || !session.project_settings_trusted)
+  );
+}
+function listsRule(session, rule) {
+  const listed = session.effective_permission_rules?.[rule.decision] ?? [];
+  return listed.some((entry) => normaliseRule(rule.format, entry) === rule.identity);
 }
 function decidingRules(rules, command) {
   for (const decision of ["deny", "ask", "allow"]) {
@@ -2035,14 +2081,6 @@ function combineDenies(values) {
   if (values.every((value) => value === "confirmed")) return "confirmed";
   return values.every((value) => value !== "none") ? "declared" : "none";
 }
-function ruleConfirmed(rule, sessions, now) {
-  return sessions.some((session) => {
-    if (new Date(session.expires_at) < now || !session.project_settings_trusted) return false;
-    if (session.harness !== void 0 && session.harness !== rule.harness.id) return false;
-    const listed = session.effective_permission_rules?.[rule.decision] ?? [];
-    return listed.some((entry) => normaliseRule(rule.format, entry) === rule.identity);
-  });
-}
 function normaliseRule(format, rule) {
   const collapsed = rule.trim().replace(/\s+/gu, " ");
   if (format === "codex-prefix-rules") return collapsed;
@@ -2059,7 +2097,7 @@ function parsePermissionHarnesses(files) {
     };
     byHarness.set(file.harness.id, entry);
     entry.files.push(file.path);
-    const parsed = file.format === "claude-code-settings" ? settingsRules(file) : prefixRuleFileRules(file);
+    const parsed = ruleFileRules(file);
     if (typeof parsed === "string") {
       entry.unsupported.push(`${file.path} ${parsed}`);
     } else {
@@ -2068,10 +2106,14 @@ function parsePermissionHarnesses(files) {
   }
   return [...byHarness.values()];
 }
-function settingsRules(file) {
+function ruleFileRules(file) {
+  if (file.text === null) return "is too large to read";
+  return file.format === "claude-code-settings" ? settingsRules(file, file.text) : prefixRuleFileRules(file, file.text);
+}
+function settingsRules(file, text) {
   let document;
   try {
-    document = JSON.parse(file.text);
+    document = JSON.parse(text);
   } catch {
     return "is not valid JSON";
   }
@@ -2142,9 +2184,9 @@ var decisionByPrefixRule = {
   prompt: "ask",
   forbidden: "deny"
 };
-function prefixRuleFileRules(file) {
+function prefixRuleFileRules(file, text) {
   const unsupported = "uses syntax outside the supported prefix_rule subset";
-  const tokens = starlarkTokens(file.text);
+  const tokens = starlarkTokens(text);
   if (!tokens) return unsupported;
   const rules = [];
   let index = 0;
@@ -2339,10 +2381,10 @@ function neededVerdict(row) {
 }
 function excludedVerdict(row) {
   if (row.platform === "denied") return { ok: row.platform_source ?? "agent-collected" };
-  if (row.harness_denies === "confirmed") return { ok: "agent-collected" };
   if (row.platform === "unknown") {
     return { unresolved: "excluded, with no current platform evidence that it is denied" };
   }
+  if (row.harness_denies === "confirmed") return { ok: "agent-collected" };
   if (row.harness_denies !== "none") {
     return {
       unresolved: `excluded and permitted on the platform; only ${harnessReasons[row.harness_denies]} denies it`
@@ -2365,9 +2407,9 @@ function matrixOutcome(target, records, input) {
   ].filter((source) => source !== null);
   const lead = sources.length > 0 ? `Authority for ${input.targetProfile} from the ${sources.join(" and the ")}` : `No current authority record; ${input.targetProfile} needs ${target.needs.length} and excludes ${target.excludes.length} actions`;
   const notes = [
+    ...records.unused,
     ...target.failing.map(({ action, reason }) => `${action} fails: ${reason}`),
-    ...target.unresolved.map(({ action, reason }) => `${action} unresolved: ${reason}`),
-    ...records.expired
+    ...target.unresolved.map(({ action, reason }) => `${action} unresolved: ${reason}`)
   ];
   const verdict = target.status === "met" ? `${lead}: every needed action is permitted and every excluded action is denied` : withNotes(lead, notes);
   return {
@@ -2419,15 +2461,6 @@ function harnessOutcome(target, parsed, rows) {
     ...blocked.length > 0 || confirmedDenials.length > 0 ? { confirmed_by: "agent-collected" } : {}
   };
 }
-function withNotes(lead, notes) {
-  if (notes.length === 0) return lead;
-  const shown = notes.slice(0, noteLimit);
-  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : "";
-  return `${lead}: ${shown.join("; ")}${more}`;
-}
-function asRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
 
 // src/evidence.ts
 import { lstat, readFile as readFile2, realpath as realpath2, stat } from "fs/promises";
@@ -2435,459 +2468,6 @@ import { resolve as resolve3, sep as sep2 } from "path";
 import fg2 from "fast-glob";
 import { parse as parse5 } from "yaml";
 import { z as z2 } from "zod";
-
-// src/harness.ts
-import { parse as parse2 } from "yaml";
-var noteLimit2 = 4;
-function parseHarnessHooks(harnesses, hookFiles) {
-  const hooks = [];
-  const problems = [];
-  for (const harness of harnesses) {
-    const paths = new Set(harness.hook_files.map(({ path }) => path));
-    for (const file of hookFiles.filter(({ path }) => paths.has(path))) {
-      const parsed = parseHooksJson(harness, file);
-      hooks.push(...parsed.hooks);
-      if (parsed.problem) problems.push(parsed.problem);
-    }
-  }
-  return { hooks, problems };
-}
-function parseHooksJson(harness, file) {
-  const unsupported = (detail) => ({
-    hooks: [],
-    problem: `${file.path} has ${detail}, so its ${harness.name} hooks were not read`
-  });
-  let document;
-  try {
-    document = JSON.parse(file.text);
-  } catch {
-    return unsupported("invalid JSON");
-  }
-  const root = asRecord2(document);
-  if (!root) return unsupported("a top level that is not an object");
-  if (root.hooks === void 0) return { hooks: [], problem: null };
-  const events = asRecord2(root.hooks);
-  if (!events) return unsupported("a hooks value that is not an object");
-  const hooks = [];
-  for (const [event, groups] of Object.entries(events)) {
-    const parsed = parseEventGroups(harness, file.path, event, groups);
-    if (parsed === null) return unsupported(`an unsupported ${event} hook shape`);
-    hooks.push(...parsed);
-  }
-  return { hooks, problem: null };
-}
-function parseEventGroups(harness, file, event, groups) {
-  if (!Array.isArray(groups)) return null;
-  const hooks = [];
-  for (const groupValue of groups) {
-    const group = asRecord2(groupValue);
-    if (!group || !Array.isArray(group.hooks)) return null;
-    if (group.matcher !== void 0 && typeof group.matcher !== "string") return null;
-    const commands = handlerCommands(group.hooks);
-    if (commands === null) return null;
-    const matcher = typeof group.matcher === "string" ? group.matcher : null;
-    hooks.push(...commands.map((command) => ({ harness, file, event, matcher, command })));
-  }
-  return hooks;
-}
-function handlerCommands(handlers) {
-  const commands = [];
-  for (const handlerValue of handlers) {
-    const handler = asRecord2(handlerValue);
-    if (!handler || typeof handler.type !== "string") return null;
-    if (handler.type !== "command") continue;
-    if (typeof handler.command !== "string") return null;
-    commands.push(handler.command);
-  }
-  return commands;
-}
-function unsupportedHookSyntax(harnesses, files) {
-  return harnesses.flatMap(
-    (harness) => harness.unsupported_hook_files.flatMap(({ path, pattern, reason }) => {
-      const file = files.find((candidate) => candidate.path === path);
-      if (!file || !new RegExp(pattern, "mu").test(file.text)) return [];
-      return [`${path}: ${reason}`];
-    })
-  );
-}
-function hookCommandScript(harness, command) {
-  const trimmed = command.trim();
-  if (/\|\||&&|[;|&\n`<>]|\$\(/.test(trimmed)) {
-    return {
-      reason: /\|\|/.test(trimmed) ? "replaces or discards the script exit status" : "is compound or redirects output, so the script exit status may not reach the harness"
-    };
-  }
-  const tokens = shellWords(stripProjectDirPrefix(trimmed, harness.project_dir_variables));
-  if (!tokens) return { reason: "has quoting the scanner does not parse" };
-  if (tokens.some((token) => token.includes("$"))) {
-    return { reason: "uses a variable the scanner cannot resolve" };
-  }
-  const interpreter = /^(?:\/(?:usr\/)?bin\/)?(?:ba)?sh$/.test(tokens[0] ?? "");
-  const otherInterpreter = /^(?:python3?|node|tsx|ruby|perl|pwsh|deno|bun)$/.test(tokens[0] ?? "");
-  if (otherInterpreter) {
-    const script2 = (tokens[1] ?? "").replace(/^\.\//, "");
-    return isRepositoryRelativePath(script2) && !script2.startsWith("-") ? { script: script2, shell: false } : { reason: "does not name a script file" };
-  }
-  const path = interpreter ? tokens[1] : tokens[0];
-  if (!path || path.startsWith("-")) return { reason: "does not name a script file" };
-  const script = path.replace(/^\.\//, "");
-  if (!isRepositoryRelativePath(script) || !interpreter && !path.includes("/")) {
-    return { reason: "does not run a repository-relative script" };
-  }
-  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script) };
-}
-function stripProjectDirPrefix(command, variables) {
-  let result2 = command;
-  for (const variable of variables) {
-    const prefix = new RegExp(String.raw`^"?\$(?:\{${variable}\}|${variable}\b)"?/`, "u");
-    result2 = result2.split(/\s+/).map((token) => token.replace(/^"(.*)"$/u, "$1").replace(prefix, "")).join(" ");
-  }
-  return result2;
-}
-function shellWords(command) {
-  const words = [];
-  for (const raw of command.split(/\s+/).filter(Boolean)) {
-    const quoted = /^(['"])(.*)\1$/u.exec(raw);
-    const word = quoted ? quoted[2] ?? "" : raw;
-    if (/['"]/.test(word)) return null;
-    words.push(word);
-  }
-  return words;
-}
-function isRepositoryRelativePath(path) {
-  if (path.length === 0 || path.startsWith("/") || path.startsWith("~")) return false;
-  return !path.split(/[\\/]+/).some((segment) => segment === ".." || segment === "");
-}
-function eventContract(hook) {
-  const contract = hook.harness.blocking_events.find(({ event }) => event === hook.event);
-  if (!contract) return null;
-  if (contract.matcher_must_cover_all && !matcherCoversAll(hook.matcher)) return null;
-  return contract;
-}
-function matcherCoversAll(matcher) {
-  return matcher === null || ["", "*", ".*"].includes(matcher.trim());
-}
-function shellScriptBlocking(harness, contract, text) {
-  const lines = executableShellLines(text);
-  const exits = shellExits(lines);
-  const code = harness.blocking_exit_code;
-  if (exits.some(({ code: exitCode }) => exitCode === null)) {
-    return { reason: "exits with a computed status the scanner cannot read" };
-  }
-  const nonBlocking = exits.find(({ code: exitCode }) => exitCode !== 0 && exitCode !== code);
-  if (nonBlocking) {
-    return {
-      reason: `exits ${nonBlocking.code}, which ${harness.name} treats as a non-blocking error on ${contract.event}`
-    };
-  }
-  const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
-  const decision = contract.json_decisions.find(
-    ({ field, value }) => new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, "u").test(text)
-  );
-  if (blockingExits.length === 0) {
-    if (decision) return { method: `a structured "${decision.field}": "${decision.value}" output` };
-    const alternatives = contract.json_decisions.length > 0 ? " or a structured decision" : "";
-    return {
-      reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`
-    };
-  }
-  if (harness.exit_requires_stderr_reason) {
-    const blocks = shellFunctionBlocks(lines);
-    if (blockingExits.some((exit) => !stderrReasonBefore(lines, blocks, exit.line))) {
-      return {
-        reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`
-      };
-    }
-  }
-  return { method: `exit ${code}${harness.exit_requires_stderr_reason ? " with a reason" : ""}` };
-}
-function executableShellLines(text) {
-  return text.split(/\r?\n/).map((line) => {
-    if (/^\s*#/.test(line)) return "";
-    const comment = /\s#.*$/.exec(line);
-    if (comment && !/['"]/.test(line.slice(0, comment.index))) return line.slice(0, comment.index);
-    return line;
-  });
-}
-function shellExits(lines) {
-  const exits = [];
-  lines.forEach((line, index) => {
-    for (const match of line.matchAll(
-      /(?:^|[\s;&|{(])exit(?:\s+([^\s;&|)}]+))?(?=$|[\s;&|)}])/gu
-    )) {
-      const value = match[1];
-      if (value === void 0) {
-        exits.push({ line: index, code: null });
-      } else {
-        exits.push({ line: index, code: /^\d+$/.test(value) ? Number(value) : null });
-      }
-    }
-  });
-  return exits;
-}
-function shellFunctionBlocks(lines) {
-  const blocks = [];
-  lines.forEach((line, start) => {
-    if (!/^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*(?:\(\s*\)\s*)?\{/.test(line)) return;
-    if (!/\(\s*\)|^\s*function\s/.test(line)) return;
-    let depth = 0;
-    for (let end = start; end < lines.length; end += 1) {
-      depth += unquotedBraceDelta(lines[end] ?? "");
-      if (depth <= 0) {
-        blocks.push({ start, end });
-        return;
-      }
-    }
-  });
-  return blocks;
-}
-function unquotedBraceDelta(line) {
-  const unquoted = line.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "");
-  return (unquoted.match(/\{/g)?.length ?? 0) - (unquoted.match(/\}/g)?.length ?? 0);
-}
-var stderrWrite = /(?:^|[^0-9&])>&2(?!\d)|\b1>&2|>\s*\/dev\/stderr\b/u;
-function stderrReasonBefore(lines, blocks, exitLine) {
-  const line = lines[exitLine] ?? "";
-  const exitIndex = line.search(/(?:^|[\s;&|{(])exit\b/u);
-  if (stderrWrite.test(line.slice(0, Math.max(exitIndex, 0)))) return true;
-  const block = blocks.find(({ start, end }) => start <= exitLine && exitLine <= end);
-  if (!block) return false;
-  return lines.slice(block.start, exitLine).some((candidate) => stderrWrite.test(candidate));
-}
-function entryPathGaps(providers, harnesses, preflightScripts) {
-  const gaps = [];
-  const problems = [];
-  for (const provider of providers) {
-    for (const file of provider.files) {
-      if (provider.id === "github-actions") {
-        const result2 = githubEntryPathGaps(file, harnesses, preflightScripts);
-        gaps.push(...result2.gaps);
-        if (result2.problem) problems.push(result2.problem);
-      } else if (file.text.split(/\r?\n/).some((line) => launchMatch(line, harnesses))) {
-        problems.push(
-          `${file.path} starts an agent through a CI provider this check does not parse`
-        );
-      }
-    }
-  }
-  return { gaps, problems };
-}
-function githubEntryPathGaps(file, harnesses, preflightScripts) {
-  let document;
-  try {
-    document = parse2(file.text, { maxAliasCount: 50 });
-  } catch {
-    return { gaps: [], problem: `${file.path} is not valid YAML` };
-  }
-  const jobs = asRecord2(asRecord2(document)?.jobs);
-  if (!jobs) return { gaps: [], problem: null };
-  const gaps = Object.entries(jobs).flatMap(
-    ([jobId, job]) => githubJobGaps(`${file.path} job ${jobId}`, job, harnesses, preflightScripts)
-  );
-  return { gaps, problem: null };
-}
-function githubJobGaps(location, jobValue, harnesses, preflightScripts) {
-  const steps = Array.isArray(asRecord2(jobValue)?.steps) ? asRecord2(jobValue)?.steps : [];
-  let preflightRan = false;
-  const gaps = [];
-  steps.forEach((stepValue, index) => {
-    const step = asRecord2(stepValue);
-    if (!step) return;
-    const label = typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
-    const launched = githubStepLaunch(step, harnesses);
-    if (launched && !preflightRan) {
-      gaps.push(
-        `${location}, ${label} starts ${launched.name} without running the preflight first`
-      );
-    }
-    if (githubStepRunsPreflight(step, harnesses, preflightScripts)) preflightRan = true;
-  });
-  return gaps;
-}
-function githubStepLaunch(step, harnesses) {
-  const action = actionLaunch(step, harnesses);
-  if (action) return action;
-  if (typeof step.run !== "string") return null;
-  for (const line of step.run.split(/\r?\n/)) {
-    const match = launchMatch(line, harnesses);
-    if (match) return match.harness;
-  }
-  return null;
-}
-function actionLaunch(step, harnesses) {
-  if (typeof step.uses !== "string") return null;
-  const identity = step.uses.split("@")[0]?.toLowerCase() ?? "";
-  return harnesses.find(
-    ({ launchers }) => launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity))
-  ) ?? null;
-}
-function launchMatch(line, harnesses) {
-  const tokens = line.trim().split(/\s+/).map((token) => token.replace(/^['"]|['"]$/g, ""));
-  for (const harness of harnesses) {
-    for (const { executables, arguments: launchArguments } of harness.launchers) {
-      const index = tokens.findIndex((token, position) => {
-        const executable = token.split("/").pop() ?? token;
-        if (!executables.includes(executable)) return false;
-        if (launchArguments.length === 0) return true;
-        return tokens.slice(position + 1).some((argument) => launchArguments.includes(argument));
-      });
-      if (index >= 0) return { harness, tokens, index };
-    }
-  }
-  return null;
-}
-function githubStepRunsPreflight(step, harnesses, preflightScripts) {
-  if (typeof step.run !== "string" || step.if !== void 0) return false;
-  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return false;
-  return step.run.split(/\r?\n/).some(
-    (line) => harnesses.some((harness) => {
-      const resolution = hookCommandScript(harness, line);
-      return "script" in resolution && preflightScripts.has(resolution.script);
-    })
-  );
-}
-function sessionDisposition(wired, sessions, now) {
-  const active = sessions.filter(({ expires_at: expiresAt }) => new Date(expiresAt) >= now);
-  if (active.length === 0) return { disposition: "none", session: null };
-  for (const session of active) {
-    if (!session.project_settings_trusted) continue;
-    const confirmed = wired.some(
-      ({ hook }) => (session.harness === void 0 || session.harness === hook.harness.id) && session.effective_hooks.some(
-        ({ event, command }) => event === hook.event && normalizedCommand(command) === normalizedCommand(hook.command)
-      )
-    );
-    if (confirmed) return { disposition: "confirmed", session };
-  }
-  return { disposition: "not-observed", session: active[0] ?? null };
-}
-function normalizedCommand(command) {
-  return command.trim().replace(/\s+/g, " ");
-}
-function wirePreflights(hooks, scripts) {
-  const wired = [];
-  const notes = [];
-  const unsupported = [];
-  for (const hook of hooks) {
-    const resolution = hookCommandScript(hook.harness, hook.command);
-    if (!("script" in resolution)) continue;
-    const where = `${hook.event} hook in ${hook.file} runs ${resolution.script}`;
-    const contract = eventContract(hook);
-    if (!contract) {
-      notes.push(`${where}, but ${hook.harness.name} cannot block work on that hook`);
-      continue;
-    }
-    const text = scripts.get(resolution.script);
-    if (text === void 0) {
-      notes.push(`${where}, which is not a tracked file`);
-      continue;
-    }
-    if (!resolution.shell) {
-      unsupported.push(`${where}, a script language this check does not analyse`);
-      continue;
-    }
-    const blocking = shellScriptBlocking(hook.harness, contract, text);
-    if ("reason" in blocking) {
-      notes.push(`${where}, which ${blocking.reason}`);
-      continue;
-    }
-    wired.push({ hook, script: resolution.script, method: blocking.method });
-  }
-  return { wired, notes, unsupported };
-}
-function neutralisedHookNotes(hooks) {
-  return hooks.flatMap((hook) => {
-    const resolution = hookCommandScript(hook.harness, hook.command);
-    if ("script" in resolution || !/\.(?:ba)?sh\b|scripts?\//u.test(hook.command)) return [];
-    return [`${hook.event} hook in ${hook.file} ${resolution.reason}`];
-  });
-}
-function evaluateHarnessPreflight(input) {
-  const parsed = parseHarnessHooks(input.harnesses, input.hookFiles);
-  const problems = [
-    ...parsed.problems,
-    ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles)
-  ];
-  const { wired, notes, unsupported } = wirePreflights(parsed.hooks, input.scripts);
-  const references2 = [
-    .../* @__PURE__ */ new Set([...input.hookFiles.map(({ path }) => path), ...wired.map(({ script }) => script)])
-  ];
-  const explanation = [
-    ...problems,
-    ...unsupported,
-    ...neutralisedHookNotes(parsed.hooks),
-    ...notes
-  ];
-  if (wired.length === 0) {
-    return {
-      status: problems.length > 0 || unsupported.length > 0 ? "unknown" : "not_met",
-      summary: withNotes2(
-        "No agent-harness hook runs a tracked preflight that can block work before it starts",
-        explanation
-      ),
-      references: references2
-    };
-  }
-  const wiredSummary = describeWired(wired);
-  const entry = entryPathGaps(
-    input.providers,
-    input.harnesses,
-    new Set(wired.map(({ script }) => script))
-  );
-  if (entry.gaps.length > 0 || entry.problems.length > 0) {
-    return {
-      status: entry.gaps.length > 0 ? "not_met" : "unknown",
-      summary: withNotes2(`${wiredSummary}, but not every entry path runs it`, [
-        ...entry.gaps,
-        ...entry.problems
-      ]),
-      references: [...references2, ...entry.gaps.map((gap) => gap.split(" job ")[0] ?? gap)],
-      enforcement: "harness-enforced"
-    };
-  }
-  return sessionResult(wired, wiredSummary, references2, input);
-}
-function sessionResult(wired, wiredSummary, references2, input) {
-  const { disposition, session } = sessionDisposition(wired, input.sessions, input.now);
-  const boundary = "Harness-enforced: counts for session-level outcomes only, never as merge-gate or platform enforcement";
-  if (disposition === "confirmed" && session) {
-    return {
-      status: "met",
-      summary: `${wiredSummary}; agent-collected session evidence (${session.entry_path}, expires ${session.expires_at}) confirms the hook was trusted and ran. ${boundary}`,
-      references: references2,
-      enforcement: "harness-enforced",
-      confirmed_by: "agent-collected"
-    };
-  }
-  if (disposition === "not-observed") {
-    return {
-      status: "not_met",
-      summary: `${wiredSummary}, but the agent-collected session evidence shows it was not trusted or did not run`,
-      references: references2,
-      enforcement: "harness-enforced"
-    };
-  }
-  return {
-    status: "unknown",
-    summary: `${wiredSummary}. This is a declared default: committed project hooks take effect only after a local trust step, so it does not score until unexpired agent-collected session evidence confirms the effective hooks`,
-    references: references2,
-    enforcement: "harness-enforced"
-  };
-}
-function describeWired(wired) {
-  const shown = wired.slice(0, noteLimit2).map(
-    ({ hook, script, method }) => `${hook.harness.name} runs ${script} on ${hook.event} (${hook.file}) and blocks on ${method}`
-  );
-  return shown.join("; ");
-}
-function withNotes2(lead, notes) {
-  if (notes.length === 0) return lead;
-  const shown = notes.slice(0, noteLimit2);
-  const more = notes.length > noteLimit2 ? `; and ${notes.length - noteLimit2} more` : "";
-  return `${lead}: ${shown.join("; ")}${more}`;
-}
-function asRecord2(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
 
 // src/toml.ts
 function parseToml(text) {
@@ -2912,6 +2492,10 @@ var TomlReader = class {
   text;
   index = 0;
   depth = 0;
+  /** Tables that a header or a dotted key has defined, so no other header may define them again. */
+  defined = /* @__PURE__ */ new Set();
+  /** Inline tables and arrays, which nothing outside them may extend. */
+  closed = /* @__PURE__ */ new Set();
   document() {
     const root = newTable();
     let current = root;
@@ -2933,13 +2517,21 @@ var TomlReader = class {
     const path = this.keyPath();
     this.expect("]");
     if (isArray) this.expect("]");
-    const parent = descend(root, path.slice(0, -1));
+    const parent = this.descend(root, path.slice(0, -1));
     const name = path.at(-1) ?? "";
-    if (!isArray) return descend(parent, [name]);
+    const table = isArray ? this.appendTable(parent, name) : this.descend(parent, [name]);
+    if (this.defined.has(table)) throw new Error(`TOML table ${name} is defined twice`);
+    this.defined.add(table);
+    return table;
+  }
+  appendTable(parent, name) {
     const entries = parent[name] ?? [];
-    if (!Array.isArray(entries)) throw new Error(`TOML key ${name} is already defined`);
+    if (!Array.isArray(entries) || this.closed.has(entries)) {
+      throw new Error(`TOML key ${name} is already defined`);
+    }
     const entry = newTable();
-    parent[name] = [...entries, entry];
+    entries.push(entry);
+    parent[name] = entries;
     return entry;
   }
   assignment(table) {
@@ -2947,7 +2539,11 @@ var TomlReader = class {
     this.expect("=");
     this.skipSpaces();
     const value = this.value();
-    const parent = descend(table, path.slice(0, -1));
+    const parents = path.slice(0, -1);
+    const parent = this.descend(table, parents);
+    parents.forEach(
+      (_name, level) => this.defined.add(this.descend(table, parents.slice(0, level + 1)))
+    );
     const name = path.at(-1) ?? "";
     if (Object.hasOwn(parent, name)) throw new Error(`TOML key ${name} is defined twice`);
     parent[name] = value;
@@ -3044,6 +2640,7 @@ var TomlReader = class {
       this.index += 1;
     }
     this.expect("]");
+    this.closed.add(values);
     return values;
   }
   inlineTable() {
@@ -3058,6 +2655,7 @@ var TomlReader = class {
       this.index += 1;
     }
     this.expect("}");
+    this.closed.add(table);
     return table;
   }
   scalar() {
@@ -3069,6 +2667,22 @@ var TomlReader = class {
     if (!Number.isNaN(number)) return number;
     if (/^\d/.test(match[0])) return match[0];
     throw new Error("Unsupported TOML value");
+  }
+  descend(table, path) {
+    let current = table;
+    for (const name of path) {
+      const existing = current[name];
+      const next = Array.isArray(existing) ? existing.at(-1) : existing ?? newTable();
+      if (typeof next !== "object" || next === null) {
+        throw new Error(`TOML key ${name} is not a table`);
+      }
+      if (this.closed.has(next) || Array.isArray(existing) && this.closed.has(existing)) {
+        throw new Error(`TOML key ${name} is already defined`);
+      }
+      if (existing === void 0) current[name] = next;
+      current = next;
+    }
+    return current;
   }
   endOfLine() {
     this.skipSpaces();
@@ -3103,19 +2717,6 @@ var TomlReader = class {
 };
 function newTable() {
   return /* @__PURE__ */ Object.create(null);
-}
-function descend(table, path) {
-  let current = table;
-  for (const name of path) {
-    const existing = current[name];
-    const next = Array.isArray(existing) ? existing.at(-1) : existing ?? newTable();
-    if (typeof next !== "object" || next === null) {
-      throw new Error(`TOML key ${name} is not a table`);
-    }
-    if (existing === void 0) current[name] = next;
-    current = next;
-  }
-  return current;
 }
 
 // src/containment.ts
@@ -3156,7 +2757,7 @@ function judgeComponent(component, records, defaults) {
   if (entries.length === 0 || unresolved.length > 0) {
     const reason = entries.length === 0 ? "no active record" : `not shown to be enforced in ${environments(unresolved)}`;
     const declared = defaults.map(({ path, key }) => `${key} in ${path}`);
-    const note = declared.length > 0 ? withNotes2(", and committed settings are defaults only", declared) : "";
+    const note = declared.length > 0 ? withNotes(", and committed settings are defaults only", declared) : "";
     return { status: "unknown", summary: `${title}: ${reason}${note}` };
   }
   const enforcedBy = [...new Set(entries.map(({ enforced_by: name }) => name))].join(", ");
@@ -3183,7 +2784,7 @@ function declaredDefaults(input) {
 }
 function parseSettings(text, format) {
   try {
-    return format === "toml" ? parseToml(text) : asRecord2(JSON.parse(text));
+    return format === "toml" ? parseToml(text) : asRecord(JSON.parse(text));
   } catch {
     return null;
   }
@@ -3191,10 +2792,2015 @@ function parseSettings(text, format) {
 function hasKey(settings, key) {
   let current = settings;
   for (const part of key.split(".")) {
-    current = asRecord2(current)?.[part];
+    current = asRecord(current)?.[part];
     if (current === void 0) return false;
   }
   return true;
+}
+
+// src/conditions.ts
+var statusFunctions = /* @__PURE__ */ new Set(["always", "cancelled", "failure", "success"]);
+var tokenPattern = /\s*(?:('(?:[^']|'')*')|(0x[\da-f]+|[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?)(?![\w.])|([a-z_][\w-]*(?:\.(?:[a-z_][\w-]*|\*))*)|(&&|\|\||[=!<>]=|[!<>()[\],.]))/iy;
+var UnsupportedCondition = class extends Error {
+};
+function evaluateCondition(condition, state) {
+  if (condition === void 0 || condition === null || condition === "") {
+    return state.outcome === "success" ? "runs" : "skipped";
+  }
+  if (typeof condition === "boolean") {
+    return condition && state.outcome === "success" ? "runs" : "skipped";
+  }
+  if (typeof condition !== "string") return "unknown";
+  try {
+    const reader = new ConditionReader(tokenize(unwrapped(condition)), state);
+    const truthy = truthiness(reader.expression());
+    if (!reader.namesStatus && state.outcome !== "success") return "skipped";
+    if (truthy === null) return "unknown";
+    return truthy ? "runs" : "skipped";
+  } catch (error) {
+    if (error instanceof UnsupportedCondition) return "unknown";
+    throw error;
+  }
+}
+function unwrapped(condition) {
+  const whole = /^\s*\$\{\{([\s\S]*)\}\}\s*$/u.exec(condition);
+  const expression = whole ? whole[1] ?? "" : condition;
+  if (expression.includes("${{") || expression.includes("}}")) throw new UnsupportedCondition();
+  return expression;
+}
+function tokenize(text) {
+  const tokens = [];
+  const pattern = new RegExp(tokenPattern);
+  const end = text.trimEnd().length;
+  while (pattern.lastIndex < end) {
+    const match = pattern.exec(text);
+    if (!match) throw new UnsupportedCondition();
+    const [, quoted, number, name, operator] = match;
+    if (quoted !== void 0) {
+      tokens.push({ type: "literal", value: quoted.slice(1, -1).replaceAll("''", "'") });
+    } else if (number !== void 0) {
+      tokens.push({ type: "literal", value: Number(number) });
+    } else if (name !== void 0) {
+      tokens.push(nameToken(name.toLowerCase()));
+    } else {
+      tokens.push({ type: "operator", value: operator ?? "" });
+    }
+  }
+  return tokens;
+}
+function nameToken(name) {
+  if (name === "true" || name === "false") return { type: "literal", value: name === "true" };
+  if (name === "null") return { type: "literal", value: null };
+  return { type: "path", value: name };
+}
+var ConditionReader = class {
+  constructor(tokens, state) {
+    this.tokens = tokens;
+    this.state = state;
+  }
+  tokens;
+  state;
+  namesStatus = false;
+  index = 0;
+  expression() {
+    const value = this.disjunction();
+    if (this.index < this.tokens.length) throw new UnsupportedCondition();
+    return value;
+  }
+  disjunction() {
+    let left = this.conjunction();
+    while (this.accept("||")) left = either(left, this.conjunction());
+    return left;
+  }
+  conjunction() {
+    let left = this.comparison();
+    while (this.accept("&&")) left = both(left, this.comparison());
+    return left;
+  }
+  comparison() {
+    let left = this.unary();
+    for (; ; ) {
+      const operator = ["==", "!=", "<=", ">=", "<", ">"].find(
+        (candidate) => this.accept(candidate)
+      );
+      if (operator === void 0) return left;
+      left = compared(left, operator, this.unary());
+    }
+  }
+  unary() {
+    if (!this.accept("!")) return this.primary();
+    const truthy = truthiness(this.unary());
+    return truthy === null ? null : { known: !truthy };
+  }
+  primary() {
+    if (this.accept("(")) {
+      const value = this.disjunction();
+      this.require(")");
+      return value;
+    }
+    const token = this.tokens[this.index];
+    if (token === void 0 || token.type === "operator") throw new UnsupportedCondition();
+    this.index += 1;
+    if (token.type === "literal") return { known: token.value };
+    if (this.accept("(")) return this.call(token.value);
+    return this.contextValue(token.value);
+  }
+  call(name) {
+    if (!this.accept(")")) {
+      do
+        this.disjunction();
+      while (this.accept(","));
+      this.require(")");
+      if (statusFunctions.has(name)) throw new UnsupportedCondition();
+      return null;
+    }
+    if (!statusFunctions.has(name)) return null;
+    this.namesStatus = true;
+    if (name === "always") return { known: true };
+    return { known: name === this.state.outcome };
+  }
+  contextValue(path) {
+    let name = path;
+    let fixed = true;
+    for (; ; ) {
+      if (this.accept("[")) {
+        const key = this.disjunction();
+        this.require("]");
+        if (key && "known" in key) name += `.${String(key.known).toLowerCase()}`;
+        else fixed = false;
+      } else if (this.accept(".")) {
+        const next = this.tokens[this.index];
+        if (next?.type !== "path") throw new UnsupportedCondition();
+        this.index += 1;
+        name += `.${next.value}`;
+      } else {
+        const known = fixed ? this.state.value(name) : void 0;
+        return known === void 0 ? null : { known };
+      }
+    }
+  }
+  accept(operator) {
+    const token = this.tokens[this.index];
+    if (token?.type !== "operator" || token.value !== operator) return false;
+    this.index += 1;
+    return true;
+  }
+  require(operator) {
+    if (!this.accept(operator)) throw new UnsupportedCondition();
+  }
+};
+function truthiness(value) {
+  if (value === null) return null;
+  if ("truthy" in value) return value.truthy;
+  return Boolean(value.known);
+}
+function both(left, right) {
+  if (truthiness(left) === false) return left;
+  if (truthiness(left) === true) return right;
+  return truthiness(right) === false ? { truthy: false } : null;
+}
+function either(left, right) {
+  if (truthiness(left) === true) return left;
+  if (truthiness(left) === false) return right;
+  return truthiness(right) === true ? { truthy: true } : null;
+}
+function compared(left, operator, right) {
+  if (!left || !right || !("known" in left) || !("known" in right)) return null;
+  const [first, second] = comparable(left.known, right.known);
+  switch (operator) {
+    case "==":
+      return { known: first === second };
+    case "!=":
+      return { known: first !== second };
+    case "<":
+      return { known: first < second };
+    case "<=":
+      return { known: first <= second };
+    case ">":
+      return { known: first > second };
+    default:
+      return { known: first >= second };
+  }
+}
+function comparable(left, right) {
+  if (typeof left === "string" && typeof right === "string") {
+    return [left.toLowerCase(), right.toLowerCase()];
+  }
+  return [Number(left ?? 0), Number(right ?? 0)];
+}
+
+// src/runcaps.ts
+import { parse as parse2 } from "yaml";
+
+// src/shell.ts
+var UnsupportedShell = class extends Error {
+};
+var maxNestedScripts = 8;
+var assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
+var operators = ["&&", "||", ";;&", ";;", ";&", "|&", ";", "&", "|", "(", ")", "\n"];
+var redirectPattern = /(?:\d+|\{\w+\})?(?:<<<|<<-?|<>|<&|>>|>\||>&|<|>)|&>>?/uy;
+function parseShell(text, depth = 0) {
+  if (depth > maxNestedScripts) return null;
+  try {
+    const source = text.replaceAll("\r\n", "\n");
+    const commands = new StructureReader(source, new Lexer(source).tokens(), depth).commands();
+    markUnreachable(commands);
+    return { commands };
+  } catch (error) {
+    if (error instanceof UnsupportedShell) return null;
+    throw error;
+  }
+}
+function liveCommands(script) {
+  return script.commands.filter(({ live }) => live).flatMap((command) => [command, ...command.nested.flatMap(liveCommands)]);
+}
+function runsUnconditionally(command) {
+  return command.before !== "&&" && command.before !== "||" && command.before !== "|" && command.after !== "|" && command.after !== "&";
+}
+function outputTarget({ redirects, after }) {
+  let output = after === "|" ? "pipe" : "stdout";
+  let errors = "stderr";
+  const destination = (target) => {
+    if (target === "1" || target === "/dev/stdout") return output;
+    return target === "2" || target === "/dev/stderr" ? errors : target;
+  };
+  for (const { operator, target } of redirects) {
+    if (/^&>/u.test(operator)) {
+      output = target;
+      errors = target;
+    } else if (/^1?>/u.test(operator)) {
+      output = destination(target);
+    } else if (/^2>/u.test(operator)) {
+      errors = destination(target);
+    }
+  }
+  return output;
+}
+function quotedWords(text) {
+  const words = text.match(/(?:[^\s'"\\]|\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"|['"])+/gu) ?? [];
+  const plain = words.map(
+    (word) => word.replace(
+      /\\([\s\S])|'([^']*)'|"((?:[^"\\]|\\[\s\S])*)"/gu,
+      (_match, escaped, single, double) => escaped ?? single ?? (double ?? "").replace(/\\(["\\$`])/gu, "$1")
+    )
+  );
+  const open = words.some(
+    (word) => /['"]/u.test(word.replace(/\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/gu, ""))
+  );
+  return open ? null : plain;
+}
+var Lexer = class {
+  constructor(text) {
+    this.text = text;
+  }
+  text;
+  index = 0;
+  found = [];
+  pendingBodies = [];
+  tokens() {
+    while (this.index < this.text.length) this.next();
+    if (this.pendingBodies.length > 0) throw new UnsupportedShell();
+    return this.found;
+  }
+  next() {
+    const character = this.text[this.index] ?? "";
+    if (/[^\S\n]/u.test(character)) {
+      this.index += 1;
+    } else if (character === "\\" && this.text[this.index + 1] === "\n") {
+      this.index += 2;
+    } else if (character === "#") {
+      const end = this.text.indexOf("\n", this.index);
+      this.index = end < 0 ? this.text.length : end;
+    } else if (this.redirect() || this.arithmetic() || this.operator()) {
+      return;
+    } else {
+      const word = this.word();
+      if (word.value === "[[" && !word.quoted) this.finishTest(word);
+      this.found.push(word);
+    }
+  }
+  redirect() {
+    redirectPattern.lastIndex = this.index;
+    const match = redirectPattern.exec(this.text);
+    if (!match) return false;
+    const following = this.text[redirectPattern.lastIndex] ?? "";
+    if (following === "(" && /[<>]$/u.test(match[0])) return false;
+    const start = this.index;
+    this.index = redirectPattern.lastIndex;
+    while (/[ \t]/u.test(this.text[this.index] ?? "")) this.index += 1;
+    const target = this.word();
+    if (target.value === "" && !target.quoted) throw new UnsupportedShell();
+    const token = {
+      type: "redirect",
+      redirect: { operator: match[0], target: target.value },
+      body: match[0].endsWith("<<<") ? target.value : null,
+      start,
+      end: this.index
+    };
+    if (/<<-?$/u.test(match[0]) && !match[0].endsWith("<<<")) {
+      this.pendingBodies.push({ token, delimiter: target.value });
+    }
+    this.found.push(token);
+    return true;
+  }
+  /** `(( ... ))` is one command whose text is an expression, not a nested subshell. */
+  arithmetic() {
+    if (!this.text.startsWith("((", this.index)) return false;
+    const end = this.text.indexOf("))", this.index);
+    if (end < 0) throw new UnsupportedShell();
+    const start = this.index;
+    this.index = end + 2;
+    const value = this.text.slice(start, this.index);
+    this.found.push({
+      type: "word",
+      value,
+      start,
+      end: this.index,
+      quoted: true,
+      substitutions: []
+    });
+    return true;
+  }
+  operator() {
+    const value = operators.find((candidate) => this.text.startsWith(candidate, this.index));
+    if (value === void 0) return false;
+    const start = this.index;
+    this.index += value.length;
+    this.found.push({ type: "operator", value, start, end: this.index });
+    if (value === "\n") this.readBodies();
+    return true;
+  }
+  readBodies() {
+    for (const { token, delimiter } of this.pendingBodies.splice(0)) {
+      const lines = [];
+      for (; ; ) {
+        if (this.index >= this.text.length) throw new UnsupportedShell();
+        const newline = this.text.indexOf("\n", this.index);
+        const end = newline < 0 ? this.text.length : newline;
+        const line = this.text.slice(this.index, end);
+        this.index = Math.min(end + 1, this.text.length);
+        const stripped = token.redirect.operator.endsWith("-") ? line.replace(/^\t+/u, "") : line;
+        if (stripped === delimiter) break;
+        lines.push(stripped);
+      }
+      token.body = lines.join("\n");
+    }
+  }
+  finishTest(word) {
+    const end = /\s\]\](?=[\s;&|)]|$)/u.exec(this.text.slice(this.index));
+    if (!end) throw new UnsupportedShell();
+    this.index += end.index + end[0].length;
+    word.value = this.text.slice(word.start, this.index);
+    word.end = this.index;
+    word.quoted = true;
+  }
+  word() {
+    const start = this.index;
+    const word = {
+      type: "word",
+      value: "",
+      start,
+      end: start,
+      quoted: false,
+      substitutions: []
+    };
+    while (this.index < this.text.length) {
+      const character = this.text[this.index] ?? "";
+      if (/[\s;&|()]/u.test(character)) break;
+      if ((character === "<" || character === ">") && this.text[this.index + 1] !== "(") break;
+      this.wordPart(word, character);
+    }
+    word.end = this.index;
+    return word;
+  }
+  wordPart(word, character) {
+    if (character === "'") {
+      word.value += this.until("'", this.index + 1);
+      word.quoted = true;
+    } else if (character === '"') {
+      this.index += 1;
+      word.quoted = true;
+      this.doubleQuoted(word);
+    } else if (character === "\\") {
+      const escaped = this.text[this.index + 1] ?? "";
+      if (escaped !== "\n") word.value += escaped;
+      word.quoted = true;
+      this.index += 2;
+    } else if (character === "$" && this.text[this.index + 1] === "'") {
+      word.value += this.ansiString();
+      word.quoted = true;
+    } else if (character === "<" || character === ">") {
+      word.value += character;
+      this.index += 1;
+      this.substitution(word);
+    } else {
+      this.expansionOrCharacter(word, character);
+    }
+  }
+  doubleQuoted(word) {
+    for (; ; ) {
+      const character = this.text[this.index];
+      if (character === void 0) throw new UnsupportedShell();
+      if (character === '"') {
+        this.index += 1;
+        return;
+      }
+      if (character === "\\") {
+        const escaped = this.text[this.index + 1] ?? "";
+        if (escaped !== "\n") word.value += /["\\$`]/u.test(escaped) ? escaped : `\\${escaped}`;
+        this.index += 2;
+      } else {
+        this.expansionOrCharacter(word, character);
+      }
+    }
+  }
+  expansionOrCharacter(word, character) {
+    if (character === "`") {
+      const body = this.until("`", this.index + 1);
+      word.value += `\`${body}\``;
+      word.substitutions.push(body);
+    } else if (this.text.startsWith("${{", this.index)) {
+      word.value += this.through("}}");
+    } else if (this.text.startsWith("$((", this.index)) {
+      word.value += this.through("))");
+    } else if (this.text.startsWith("${", this.index)) {
+      word.value += this.through("}");
+    } else if (this.text.startsWith("$(", this.index)) {
+      word.value += "$";
+      this.index += 1;
+      this.substitution(word);
+    } else {
+      word.value += character;
+      this.index += 1;
+    }
+  }
+  /** Reads `( ... )` as a nested script, whose own quotes may contain parentheses. */
+  substitution(word) {
+    const start = this.index;
+    let open = 0;
+    while (this.index < this.text.length) {
+      const character = this.text[this.index] ?? "";
+      if (character === "'") {
+        this.until("'", this.index + 1);
+        continue;
+      }
+      if (character === '"') {
+        this.index += 1;
+        this.doubleQuoted({ ...word, substitutions: [] });
+        continue;
+      }
+      this.index += character === "\\" ? 2 : 1;
+      if (character === "(") open += 1;
+      else if (character === ")") open -= 1;
+      if (open === 0) {
+        word.value += this.text.slice(start, this.index);
+        word.substitutions.push(this.text.slice(start + 1, this.index - 1));
+        return;
+      }
+    }
+    throw new UnsupportedShell();
+  }
+  ansiString() {
+    const start = this.index + 2;
+    const match = /^(?:[^'\\]|\\[\s\S])*'/u.exec(this.text.slice(start));
+    if (!match) throw new UnsupportedShell();
+    this.index = start + match[0].length;
+    return match[0].slice(0, -1);
+  }
+  until(delimiter, from) {
+    const end = this.text.indexOf(delimiter, from);
+    if (end < 0) throw new UnsupportedShell();
+    this.index = end + delimiter.length;
+    return this.text.slice(from, end);
+  }
+  through(delimiter) {
+    const start = this.index;
+    this.until(delimiter, start + 2);
+    return this.text.slice(start, this.index);
+  }
+};
+var compoundOpeners = {
+  if: { closes: "fi", kind: "if" },
+  while: { closes: "done", kind: "while" },
+  until: { closes: "done", kind: "until" },
+  for: { closes: "done", kind: "for" },
+  select: { closes: "done", kind: "for" },
+  case: { closes: "esac", kind: "case" },
+  "{": { closes: "}", kind: "group" }
+};
+var StructureReader = class {
+  constructor(source, tokens, depth) {
+    this.source = source;
+    this.tokens = tokens;
+    this.depth = depth;
+  }
+  source;
+  tokens;
+  depth;
+  position = 0;
+  blockCount = 0;
+  connector = "";
+  pendingFunction = null;
+  negated = false;
+  /** The fixed result of the `&&`/`||` list read so far, if it has one. */
+  listResult = null;
+  lastCommand = null;
+  lastCompound = null;
+  frames = [];
+  found = [];
+  commands() {
+    while (this.position < this.tokens.length) this.next();
+    if (this.frames.length > 0 || this.pendingFunction !== null) throw new UnsupportedShell();
+    return this.found;
+  }
+  next() {
+    const token = this.tokens[this.position];
+    if (!token) return;
+    if (token.type === "operator") this.operator(token.value);
+    else if (token.type === "word" && !token.quoted && this.keyword(token)) return;
+    else this.simpleCommand();
+  }
+  operator(value) {
+    this.position += 1;
+    if (value === "(") {
+      this.open({ closes: ")", kind: "group" }, "subshell");
+    } else if (value === ")") {
+      this.close(")");
+    } else if (value === ";;" || value === ";&" || value === ";;&") {
+      this.nextCasePattern();
+    } else if (value === "\n") {
+      if (!["&&", "||", "|"].includes(this.connector)) this.connect(";");
+    } else {
+      this.connect(value === "|&" ? "|" : value);
+    }
+  }
+  connect(connector) {
+    if (this.lastCommand) this.lastCommand.after = connector;
+    if (this.lastCompound && connector === "|") {
+      const { from, level } = this.lastCompound;
+      const process2 = this.block("subshell");
+      for (const { blocks } of this.found.slice(from)) blocks.splice(level, 0, process2);
+    }
+    this.lastCommand = null;
+    this.lastCompound = null;
+    this.connector = connector;
+  }
+  /** Handles a reserved word in command position; returns false for an ordinary command. */
+  keyword(token) {
+    const { value } = token;
+    const opener = Object.hasOwn(compoundOpeners, value) ? compoundOpeners[value] : void 0;
+    if (opener) return this.openKeyword(value, opener);
+    switch (value) {
+      case "then":
+      case "do":
+        this.position += 1;
+        this.enterBranch(value);
+        return true;
+      case "elif":
+      case "else":
+        this.position += 1;
+        this.alternative(value);
+        return true;
+      case "fi":
+      case "done":
+      case "esac":
+      case "}":
+        this.position += 1;
+        this.close(value);
+        return true;
+      case "!":
+        this.position += 1;
+        this.negated = !this.negated;
+        return true;
+      case "time":
+        this.position += 1;
+        return true;
+      case "function":
+        this.position += 1;
+        this.functionName();
+        return true;
+      default:
+        return this.functionDefinition(value);
+    }
+  }
+  openKeyword(value, opener) {
+    this.position += 1;
+    this.open(opener, "group");
+    if (value === "for" || value === "select") this.skipHeader();
+    if (value === "case") this.caseHeader();
+    return true;
+  }
+  open({ closes, kind }, group) {
+    const outer = this.blocks();
+    if (this.pendingFunction !== null) {
+      outer.push(this.block("function", { name: this.pendingFunction }));
+      this.pendingFunction = null;
+    } else if (this.connector === "&&" || this.connector === "||") {
+      outer.push(this.block("branch", { dead: this.skippedInList() }));
+    }
+    if (this.connector === "|" || group === "subshell") outer.push(this.block("subshell"));
+    const from = this.found.length;
+    this.blockCount += 1;
+    this.frames.push({
+      closes,
+      kind,
+      outer,
+      branch: null,
+      conditionFrom: from,
+      from,
+      choice: this.blockCount
+    });
+    this.startList();
+    this.negated = false;
+  }
+  close(closer) {
+    const frame = this.frames.pop();
+    if (frame?.closes !== closer) throw new UnsupportedShell();
+    this.startList();
+    this.lastCompound = { from: frame.from, level: this.blocks().length };
+  }
+  startList() {
+    this.connector = ";";
+    this.listResult = null;
+    this.lastCommand = null;
+    this.lastCompound = null;
+  }
+  enterBranch(word) {
+    const frame = this.frames.at(-1);
+    const expected = word === "then" ? ["if"] : ["while", "until", "for"];
+    if (!frame || !expected.includes(frame.kind)) throw new UnsupportedShell();
+    const constant = this.constantCondition(frame);
+    const dead = frame.kind === "until" ? constant === true : constant === false;
+    const { choice } = frame;
+    frame.branch = this.block(word === "then" ? "branch" : "loop", { dead, choice });
+    this.startList();
+  }
+  alternative(word) {
+    const frame = this.frames.at(-1);
+    if (frame?.kind !== "if" || !frame.branch) throw new UnsupportedShell();
+    const settings = { dead: this.constantCondition(frame) === true, choice: frame.choice };
+    if (word === "elif") frame.outer = [...frame.outer, this.block("branch", settings)];
+    frame.branch = word === "else" ? this.block("branch", settings) : null;
+    if (word === "elif") frame.conditionFrom = this.found.length;
+    this.startList();
+  }
+  /** The fixed result of `true`, `:` or `false` as a whole condition. */
+  constantCondition(frame) {
+    const branchDepth = frame.outer.length;
+    const condition = this.found.slice(frame.conditionFrom).filter(({ blocks }) => blocks.length === branchDepth);
+    const [only] = condition;
+    if (condition.length !== 1 || !only) return null;
+    return constantResult(only);
+  }
+  /** Whether `false &&` or `true ||` earlier in the list skips what comes next. */
+  skippedInList() {
+    if (this.connector === "&&") return this.listResult === false;
+    return this.connector === "||" && this.listResult === true;
+  }
+  skipHeader() {
+    while (this.position < this.tokens.length) {
+      const token = this.tokens[this.position];
+      if (token?.type === "operator" && token.value !== "(" && token.value !== ")") return;
+      if (token?.type === "word" && token.value === "do" && !token.quoted) return;
+      this.position += 1;
+    }
+  }
+  caseHeader() {
+    while (this.position < this.tokens.length) {
+      const token = this.tokens[this.position];
+      this.position += 1;
+      if (token?.type === "word" && token.value === "in" && !token.quoted) {
+        this.nextCasePattern();
+        return;
+      }
+    }
+    throw new UnsupportedShell();
+  }
+  nextCasePattern() {
+    const frame = this.frames.at(-1);
+    if (frame?.kind !== "case") throw new UnsupportedShell();
+    this.startList();
+    while (this.position < this.tokens.length) {
+      const token = this.tokens[this.position];
+      if (token?.type === "word" && token.value === "esac" && !token.quoted) return;
+      this.position += 1;
+      if (token?.type === "operator" && token.value === ")") {
+        frame.branch = this.block("branch", { choice: frame.choice });
+        return;
+      }
+    }
+    throw new UnsupportedShell();
+  }
+  functionName() {
+    const token = this.tokens[this.position];
+    if (token?.type !== "word") throw new UnsupportedShell();
+    this.position += 1;
+    this.skipParentheses();
+    this.expectBody(token.value);
+  }
+  functionDefinition(name) {
+    const [open, close] = this.tokens.slice(this.position + 1, this.position + 3);
+    if (open?.type !== "operator" || open.value !== "(") return false;
+    if (close?.type !== "operator" || close.value !== ")") throw new UnsupportedShell();
+    this.position += 3;
+    this.expectBody(name);
+    return true;
+  }
+  skipParentheses() {
+    const [open, close] = this.tokens.slice(this.position, this.position + 2);
+    if (open?.type === "operator" && open.value === "(") {
+      if (close?.type !== "operator" || close.value !== ")") throw new UnsupportedShell();
+      this.position += 2;
+    }
+  }
+  expectBody(name) {
+    let token = this.tokens[this.position];
+    while (token?.type === "operator" && token.value === "\n") {
+      this.position += 1;
+      token = this.tokens[this.position];
+    }
+    const opens = token?.type === "word" && token.value === "{" || token?.type === "operator" && token.value === "(";
+    if (!opens) throw new UnsupportedShell();
+    this.pendingFunction = name;
+  }
+  simpleCommand() {
+    if (this.pendingFunction !== null) throw new UnsupportedShell();
+    const first = this.tokens[this.position];
+    const words = [];
+    const redirects = [];
+    let end = first?.end ?? 0;
+    for (; ; ) {
+      const token = this.tokens[this.position];
+      if (!token || token.type === "operator") break;
+      if (token.type === "word") words.push(token);
+      else redirects.push(token);
+      end = token.end;
+      this.position += 1;
+    }
+    if (words.length === 0) {
+      this.redirectCompound(redirects);
+      return;
+    }
+    const command = this.command(words, redirects, first?.start ?? 0, end);
+    if (this.skippedInList()) command.blocks.push(this.block("branch", { dead: true }));
+    else this.listResult = constantResult(command);
+    this.found.push(command);
+    this.lastCommand = command;
+    this.lastCompound = null;
+    this.connector = "";
+    this.negated = false;
+  }
+  /** Redirections after `fi`, `done` or `}` apply to every command of that compound command. */
+  redirectCompound(redirects) {
+    if (!this.lastCompound) return;
+    for (const command of this.found.slice(this.lastCompound.from)) {
+      command.redirects.unshift(...redirects.map(({ redirect }) => redirect));
+    }
+  }
+  command(words, redirects, start, end) {
+    const from = words.findIndex((word) => !assignmentPattern.test(word.value));
+    const split = from < 0 ? words.length : from;
+    const bodies = redirects.flatMap(({ body }) => body === null ? [] : [body]);
+    const own = words.slice(split).map(({ value }) => value);
+    const frame = this.frames.at(-1);
+    return {
+      words: own,
+      assignments: words.slice(0, split).map(({ value }) => value),
+      text: [this.source.slice(start, end), ...bodies].join("\n"),
+      line: this.source.slice(0, start).split("\n").length - 1,
+      before: this.connector,
+      after: ";",
+      negated: this.negated,
+      condition: frame?.branch === null && ["if", "while", "until"].includes(frame.kind),
+      redirects: redirects.map(({ redirect }) => redirect),
+      hereDocuments: bodies,
+      blocks: this.blocks(),
+      nested: this.nestedScripts(words, own),
+      live: true
+    };
+  }
+  nestedScripts(words, own) {
+    const sources = words.flatMap(({ substitutions }) => substitutions);
+    const inline = inlineScript(own);
+    if (inline !== null) sources.push(inline);
+    return sources.map((source) => {
+      const script = parseShell(source, this.depth + 1);
+      if (!script) throw new UnsupportedShell();
+      return script;
+    });
+  }
+  blocks() {
+    const frame = this.frames.at(-1);
+    if (!frame) return [];
+    return frame.branch ? [...frame.outer, frame.branch] : [...frame.outer];
+  }
+  block(kind, settings = {}) {
+    this.blockCount += 1;
+    const id = this.blockCount;
+    return { id, kind, choice: id, name: null, dead: false, ...settings };
+  }
+};
+function constantResult({ words, negated }) {
+  if (words.length !== 1) return null;
+  const result2 = { true: true, ":": true, false: false }[words[0] ?? ""];
+  if (result2 === void 0) return null;
+  return negated ? !result2 : result2;
+}
+function inlineScript(words) {
+  if (words[0] === "eval") return words.slice(1).join(" ");
+  for (const [index, word] of words.entries()) {
+    const executable = word.split("/").at(-1) ?? word;
+    if (!/^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u.test(executable)) continue;
+    const flag = words.findIndex((candidate, at) => at > index && /^-[a-z]*c$/u.test(candidate));
+    if (flag > index) return words[flag + 1] ?? null;
+  }
+  return null;
+}
+function markUnreachable(commands) {
+  for (const command of commands) {
+    if (command.blocks.some(({ dead }) => dead)) command.live = false;
+  }
+  commands.forEach((command, index) => {
+    if (!command.live || !endsBlock(command)) return;
+    const chain = command.blocks.map(({ id }) => id);
+    for (const later of commands.slice(index + 1)) {
+      if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
+    }
+  });
+  const called = calledFunctions(commands);
+  for (const command of commands) {
+    const name = enclosingFunction(command);
+    if (name !== null && !called.has(name)) command.live = false;
+  }
+}
+function endsBlock(command) {
+  const [name] = command.words;
+  const ends = name === "exit" || name === "return" || name === "exec" && command.words.length > 1;
+  return ends && runsUnconditionally(command);
+}
+function enclosingFunction({ blocks }) {
+  return blocks.filter(({ kind }) => kind === "function").at(-1)?.name ?? null;
+}
+function calledFunctions(commands) {
+  const called = /* @__PURE__ */ new Set();
+  let size = -1;
+  while (size !== called.size) {
+    size = called.size;
+    for (const command of commands) {
+      const inside = enclosingFunction(command);
+      if (!command.live || inside !== null && !called.has(inside)) continue;
+      calledNames(command).forEach((name) => called.add(name));
+    }
+  }
+  return called;
+}
+function calledNames(command) {
+  const [name = "", argument = ""] = command.words;
+  const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
+  return name === "trap" ? [name, argument.trim().split(/\s+/u)[0] ?? "", ...nested] : [name, ...nested];
+}
+function inlinedCommands(script) {
+  const bodies = /* @__PURE__ */ new Map();
+  for (const command of script.commands) {
+    const name = enclosingFunction(command);
+    if (name !== null && command.live) bodies.set(name, [...bodies.get(name) ?? [], command]);
+  }
+  let lastId = Math.max(0, ...script.commands.flatMap(({ blocks }) => blocks.map(({ id }) => id)));
+  const nextId = () => {
+    lastId += 1;
+    return lastId;
+  };
+  const expand2 = (command, calling) => {
+    const [name = ""] = command.words;
+    const body = bodies.get(name);
+    if (!body || calling.includes(name) || calling.length >= maxNestedScripts) return [command];
+    const renamed = /* @__PURE__ */ new Map();
+    const fresh = (id) => {
+      const known = renamed.get(id) ?? nextId();
+      renamed.set(id, known);
+      return known;
+    };
+    return body.flatMap((part) => {
+      const start = part.blocks.findIndex((block) => block.name === name);
+      const inner = part.blocks.slice(start).map((block) => ({ ...block, id: fresh(block.id), choice: fresh(block.choice) }));
+      const blocks = [...callerBlocks(command, fresh), ...inner];
+      const redirects = [...command.redirects, ...part.redirects];
+      const condition = command.condition || part.condition;
+      return expand2({ ...part, blocks, redirects, condition }, [...calling, name]);
+    });
+  };
+  return script.commands.filter((command) => command.live && enclosingFunction(command) === null).flatMap((command) => expand2(command, []));
+}
+function callerBlocks(call, fresh) {
+  const blocks = [...call.blocks];
+  const add = (kind, key) => {
+    const id = fresh(key);
+    blocks.push({ id, kind, choice: id, name: null, dead: false });
+  };
+  if (call.before === "&&" || call.before === "||") add("branch", -1);
+  if (call.before === "|" || call.after === "|" || call.after === "&") add("subshell", -2);
+  return blocks;
+}
+
+// src/githubrun.ts
+function githubRunDefaults(value) {
+  if (value === void 0) return { shell: void 0, valid: true, workingDirectory: void 0 };
+  const defaults = asRecord(value);
+  if (!defaults) return { shell: void 0, valid: false, workingDirectory: void 0 };
+  if (defaults.run === void 0) {
+    return { shell: void 0, valid: true, workingDirectory: void 0 };
+  }
+  const run = asRecord(defaults.run);
+  return run ? { shell: run.shell, valid: true, workingDirectory: run["working-directory"] } : { shell: void 0, valid: false, workingDirectory: void 0 };
+}
+function mergeGithubRunDefaults(workflow, job) {
+  return {
+    valid: workflow.valid && job.valid,
+    shell: job.shell ?? workflow.shell,
+    workingDirectory: job.workingDirectory ?? workflow.workingDirectory
+  };
+}
+function githubShellSemantics(value, runner) {
+  if (value === void 0) {
+    return githubRunnerUsesFailFastDefaultShell(runner) ? { failFast: true, supported: true } : { failFast: false, supported: false };
+  }
+  if (typeof value !== "string") return { failFast: false, supported: false };
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, " ");
+  if (["bash", "sh"].includes(normalized)) return { failFast: true, supported: true };
+  if (["bash {0}", "sh {0}"].includes(normalized)) {
+    return { failFast: false, supported: true };
+  }
+  return { failFast: false, supported: false };
+}
+function githubRunnerUsesFailFastDefaultShell(value) {
+  const labels = (Array.isArray(value) ? value : [value]).filter(
+    (label) => typeof label === "string"
+  );
+  if (labels.length === 0 || labels.some((label) => label.includes("${{"))) return false;
+  const normalized = labels.map((label) => label.trim().toLowerCase());
+  if (normalized.some((label) => label.includes("windows"))) return false;
+  return normalized.some(
+    (label) => ["ubuntu", "linux", "macos"].some((operatingSystem) => label.includes(operatingSystem))
+  );
+}
+function githubWorkingDirectoryIsRoot(value) {
+  if (value === void 0) return true;
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, "");
+  return [".", "./", "${{github.workspace}}", "$github_workspace", "${github_workspace}"].includes(
+    normalized
+  );
+}
+function githubStepRun(step, job, workflow) {
+  if (typeof step.run !== "string") return null;
+  const defaults = mergeGithubRunDefaults(
+    githubRunDefaults(workflow.defaults),
+    githubRunDefaults(job.defaults)
+  );
+  const shell = githubShellSemantics(step.shell ?? defaults.shell, job["runs-on"]);
+  const readable = shell.supported && defaults.valid;
+  return {
+    script: readable ? parseShell(step.run) : null,
+    failFast: shell.failFast,
+    atRoot: githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaults.workingDirectory)
+  };
+}
+function failFastAt(commands, position, initial) {
+  let failFast = initial;
+  for (const { words } of commands.slice(0, position)) {
+    if (words[0] !== "set") continue;
+    for (const [index, option] of words.entries()) {
+      const names = words[index + 1] === "errexit" && /^[-+][a-z]*o$/u.test(option);
+      if (names || /^[-+][a-z]*e/u.test(option)) failFast = option.startsWith("-");
+    }
+  }
+  return failFast;
+}
+function commandFailsStep(commands, position, failFast) {
+  const command = commands[position];
+  if (!command || command.blocks.length > 0 || command.negated || command.condition) return false;
+  if (!runsUnconditionally(command) || command.after !== ";") return false;
+  return position === commands.length - 1 || failFastAt(commands, position, failFast);
+}
+
+// src/launches.ts
+var printers = /* @__PURE__ */ new Set(["echo", "printf"]);
+function stepLaunches(step, harnesses) {
+  const action = actionLaunch(step, harnesses);
+  if (action) return [{ harness: action, words: null, index: 0, wrappers: [], readable: true }];
+  return typeof step.run === "string" ? commandLaunches(step.run, harnesses) : [];
+}
+function commandLaunches(text, harnesses) {
+  const script = parseShell(text);
+  return script ? scriptLaunches(script, harnesses, []) : lineLaunches(text, harnesses);
+}
+function lineLaunches(text, harnesses) {
+  return joinedLines(text).flatMap((line) => {
+    const words = line.trim().split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/gu, ""));
+    const match = launchPosition(words, harnesses);
+    return match ? [{ ...match, words, wrappers: [], readable: false }] : [];
+  });
+}
+function scriptLaunches(script, harnesses, outer) {
+  return script.commands.filter(({ live }) => live).flatMap((command) => {
+    const own = ownLaunch(command, harnesses, outer);
+    const nested = command.nested.flatMap(
+      (inner) => scriptLaunches(inner, harnesses, [...outer, ...command.words])
+    );
+    return own ? [own, ...nested] : nested;
+  });
+}
+function ownLaunch({ words }, harnesses, outer) {
+  if (printers.has(words[0] ?? "")) return null;
+  const match = launchPosition(words, harnesses);
+  if (!match) return null;
+  return {
+    ...match,
+    words,
+    wrappers: [...outer, ...words.slice(0, match.index)],
+    readable: true
+  };
+}
+function launchPosition(words, harnesses) {
+  for (const harness of harnesses) {
+    for (const { executables, arguments: launchArguments } of harness.launchers) {
+      const index = words.findIndex(
+        (word, position) => executables.includes(word.split("/").at(-1) ?? word) && (launchArguments.length === 0 || optionWords(words, position + 1).some((option) => launchArguments.includes(option)))
+      );
+      if (index >= 0) return { harness, index };
+    }
+  }
+  return null;
+}
+function optionWords(words, from) {
+  const rest = words.slice(from);
+  const end = rest.indexOf("--");
+  return end < 0 ? rest : rest.slice(0, end);
+}
+function actionLaunch(step, harnesses) {
+  if (typeof step.uses !== "string") return null;
+  const identity = step.uses.split("@")[0]?.toLowerCase() ?? "";
+  return harnesses.find(
+    ({ launchers }) => launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity))
+  ) ?? null;
+}
+function joinedLines(text) {
+  return text.replace(/\\\r?\n/gu, " ").split(/\r?\n/u);
+}
+
+// src/roundgate.ts
+var unreadGate = [
+  { outcome: "success", outputs: /* @__PURE__ */ new Map(), opaque: true },
+  { outcome: "failure", outputs: /* @__PURE__ */ new Map(), opaque: true }
+];
+var outputFile = /^\$(?:GITHUB_OUTPUT|\{GITHUB_OUTPUT\})$/u;
+var declarations = /* @__PURE__ */ new Set(["declare", "export", "local", "readonly", "typeset"]);
+var shellScript = /\.(?:ba)?sh$/iu;
+function gateResults(step) {
+  const commands = inlinedCommands(step.script);
+  const variables = () => new Map(step.variables);
+  return commands.flatMap((command, position) => {
+    const direct = namesDecisionAt(commands, position, variables(), step) ? new Walk(commands, position, variables(), step, step.failFast).results("success") : [];
+    const called = calledScript(command, step);
+    if (!called) return direct;
+    const inside = "unread" in called ? unreadGate : scriptResults(called.script, command, step);
+    return [
+      ...direct,
+      ...inside.flatMap(
+        (result2) => new Walk(commands, position, variables(), step, step.failFast, result2).results(
+          result2.outcome
+        )
+      )
+    ];
+  });
+}
+function calledScript({ words }, step) {
+  for (const word of words) {
+    const path = step.scriptPath(word);
+    const text = path === null ? void 0 : step.scripts.get(path);
+    if (path === null || text === void 0 || !step.namesDecision(text)) continue;
+    const script = shellScript.test(path) ? parseShell(text) : null;
+    return script ? { script } : { unread: true };
+  }
+  return null;
+}
+function scriptResults(script, call, step) {
+  const commands = inlinedCommands(script);
+  const scriptAt = call.words.findIndex((word) => step.scriptPath(word) !== null);
+  const variables = new Map(step.variables);
+  call.words.slice(scriptAt + 1).forEach((word, index) => {
+    variables.set(String(index + 1), /[$`]/u.test(word) ? null : word);
+  });
+  return commands.flatMap(
+    (_command, position) => namesDecisionAt(commands, position, variables, step) ? new Walk(commands, position, new Map(variables), step, false).results("success") : []
+  );
+}
+function namesDecisionAt(commands, position, variables, step) {
+  const command = commands[position];
+  if (!command || command.words.length === 0 || command.condition) return false;
+  if (declarations.has(command.words[0] ?? "")) return false;
+  const known = new Map(variables);
+  for (const earlier of commands.slice(0, position)) assign(earlier, known, "runs");
+  const text = [...command.words, ...command.hereDocuments].join(" ");
+  return step.namesDecision(expand(text, known));
+}
+var Walk = class {
+  constructor(commands, decision, variables, step, failFast, called) {
+    this.commands = commands;
+    this.decision = decision;
+    this.variables = variables;
+    this.step = step;
+    this.failFast = failFast;
+    this.called = called;
+  }
+  commands;
+  decision;
+  variables;
+  step;
+  failFast;
+  called;
+  outputs = /* @__PURE__ */ new Map();
+  opaque = false;
+  /** Statuses of exits that may have been taken before the end of the path. */
+  possibleExits = /* @__PURE__ */ new Set();
+  results(status) {
+    for (let position = 0; position < this.decision; position += 1) {
+      this.apply(position, this.beforeDecision(position));
+    }
+    this.apply(this.decision, "runs");
+    this.called?.outputs.forEach((value, name) => this.outputs.set(name, value));
+    this.opaque ||= this.called?.opaque ?? false;
+    const ending = this.afterDecision(status);
+    const outcomes = /* @__PURE__ */ new Set([...this.possibleExits, ...ending]);
+    return [...outcomes].map((outcome) => ({
+      outcome,
+      outputs: this.outputs,
+      opaque: this.opaque
+    }));
+  }
+  /** What ran before the decision: a branch that ends the script cannot have. */
+  beforeDecision(position) {
+    const relation = this.relation(position);
+    if (relation !== "maybe") return relation;
+    const { blocks } = this.commandAt(position);
+    const level = this.divergence(position);
+    const branch = blocks[level];
+    const ends = this.commands.some(
+      (other) => other.words[0] === "exit" && other.blocks.length === level + 1 && other.blocks[level]?.id === branch?.id
+    );
+    return branch && ends ? "excluded" : "maybe";
+  }
+  /** Follows the rest of the script and returns the ways it can end. */
+  afterDecision(status) {
+    const decision = this.commandAt(this.decision);
+    const piped = decision.after === "|" || decision.after === "&";
+    if (status === "failure" && (piped || decision.condition)) return ["success", "failure"];
+    let listStatus = decision.negated ? opposite(status) : status;
+    let last = listStatus;
+    for (let position = this.decision; position < this.commands.length; position += 1) {
+      const command = this.commandAt(position);
+      if (position > this.decision) {
+        const inList = command.before === "&&" || command.before === "||";
+        if (!inList) listStatus = null;
+        const relation = this.relationAfter(position, listStatus);
+        if (relation === "excluded") continue;
+        const exit = exitStatus(command, this.variables);
+        if (exit) {
+          if (relation === "runs") return exit;
+          exit.forEach((possible) => this.possibleExits.add(possible));
+          continue;
+        }
+        this.apply(position, relation);
+        if (relation === "runs" && listStatus !== null) listStatus = "success";
+        if (relation === "runs") last = "success";
+      }
+      const failed = position === this.decision && last === "failure";
+      if (failed && command.after === ";" && failFastAt(this.commands, position, this.failFast)) {
+        return ["failure"];
+      }
+    }
+    return [last];
+  }
+  relationAfter(position, listStatus) {
+    const relation = this.relation(position);
+    const { before, blocks } = this.commandAt(position);
+    if (listStatus === null) return relation;
+    const wanted = before === "&&" ? "success" : "failure";
+    if (listStatus !== wanted) return "excluded";
+    const sameBlock = blocks.length === this.commandAt(this.decision).blocks.length;
+    return sameBlock ? "runs" : relation;
+  }
+  /** Whether a command runs on the path through the decision, judged by the blocks around both. */
+  relation(position) {
+    const command = this.commandAt(position);
+    const level = this.divergence(position);
+    const own = command.blocks[level];
+    const other = this.commandAt(this.decision).blocks[level];
+    if (own && other && own.choice === other.choice) return "excluded";
+    const entered = command.blocks.slice(level).every(({ kind }) => kind === "function" || kind === "subshell");
+    const listed = command.before === "&&" || command.before === "||";
+    return entered && !listed ? "runs" : "maybe";
+  }
+  divergence(position) {
+    const target = this.commandAt(this.decision).blocks;
+    const { blocks } = this.commandAt(position);
+    let level = 0;
+    while (blocks[level] && blocks[level]?.id === target[level]?.id) level += 1;
+    return level;
+  }
+  apply(position, relation) {
+    if (relation === "excluded") return;
+    const command = this.commandAt(position);
+    assign(command, this.variables, relation);
+    if (this.touchesOutputs(command)) this.write(position, relation);
+  }
+  touchesOutputs(command) {
+    if (command.redirects.some(({ target }) => outputFile.test(target))) return true;
+    if (command.words[0] === "tee") return command.words.some((word) => outputFile.test(word));
+    return command.words.some((word) => {
+      const path = this.step.scriptPath(word);
+      if (path === null || command === this.commands[this.decision]) return false;
+      return this.step.scripts.get(path)?.includes("GITHUB_OUTPUT") ?? true;
+    });
+  }
+  write(position, relation) {
+    const command = this.commandAt(position);
+    const source = command.words[0] === "tee" ? this.commands[position - 1] : command;
+    const lines = source ? printedLines(source) : null;
+    if (!lines) {
+      this.opaque = true;
+      return;
+    }
+    for (const line of lines) {
+      const text = expand(line, this.variables);
+      const split = text.indexOf("=");
+      const name = text.slice(0, split).trim().toLowerCase();
+      if (split < 1 || !/^[\w-]+$/u.test(name)) {
+        this.opaque = true;
+        continue;
+      }
+      const value = text.slice(split + 1);
+      const fixed = /[$`]/u.test(value) ? null : value;
+      const certain = relation === "runs" && this.possibleExits.size === 0;
+      this.outputs.set(name, certain || this.outputs.get(name) === fixed ? fixed : null);
+    }
+  }
+  commandAt(position) {
+    const command = this.commands[position];
+    if (!command) throw new RangeError(`No command at position ${position}`);
+    return command;
+  }
+};
+function opposite(status) {
+  return status === "success" ? "failure" : "success";
+}
+function exitStatus(command, variables) {
+  const [name, argument = ""] = command.words;
+  const inSubshell = command.blocks.some(({ kind }) => kind === "subshell");
+  if (!["exit", "return", "exec"].includes(name ?? "") || inSubshell) return null;
+  if (name === "exec" && command.words.length === 1) return null;
+  if (name === "return") return argument === "" || argument === "0" ? null : ["success", "failure"];
+  const text = expand(argument, variables);
+  if (name === "exec" || !/^\d+$/u.test(text)) return ["success", "failure"];
+  return [Number(text) === 0 ? "success" : "failure"];
+}
+function assign(command, variables, relation) {
+  if (relation === "excluded") return;
+  const [name = "", ...rest] = command.words;
+  if (name === "read" || name === "unset") rest.forEach((word) => variables.set(word, null));
+  const declared = declarations.has(name) ? rest : [];
+  const own = command.words.length === 0 ? command.assignments : declared;
+  const isolated = command.blocks.some(({ kind }) => kind === "subshell");
+  for (const assignment of isolated ? [] : own) {
+    const [, variable, append, value = ""] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
+    if (variable === void 0) continue;
+    const text = expand(value, variables);
+    const fixed = relation === "runs" && append === "" && !/[$`]/u.test(text) ? text : null;
+    variables.set(variable, fixed);
+  }
+}
+function expand(text, variables) {
+  return text.replace(/\$(?:\{(\w+)\}|(\w+))/gu, (reference, braced, plain) => {
+    const value = variables.get(braced ?? plain ?? "");
+    return value ?? reference;
+  });
+}
+function printedLines({ words, hereDocuments }) {
+  const [name, ...rest] = words;
+  if (name === "cat" && rest.length === 0 && hereDocuments.length > 0) {
+    return nonEmptyLines(hereDocuments.at(-1) ?? "");
+  }
+  if (name === "echo") {
+    const from = rest.findIndex((word) => !/^-[neE]+$/u.test(word));
+    return nonEmptyLines(from < 0 ? "" : rest.slice(from).join(" "));
+  }
+  if (name !== "printf") return null;
+  const [format = "", ...values] = rest;
+  const placeholders = format.match(/%[^%]/gu) ?? [];
+  if (placeholders.some((placeholder) => placeholder !== "%s")) return null;
+  if (placeholders.length !== values.length) return null;
+  let next = 0;
+  const text = format.replaceAll(/%s/gu, () => {
+    const value = values[next] ?? "";
+    next += 1;
+    return value;
+  });
+  return nonEmptyLines(text.replaceAll(String.raw`\n`, "\n"));
+}
+function nonEmptyLines(text) {
+  return text.split("\n").filter((line) => line.trim() !== "");
+}
+function gateState({ outcome, outputs, opaque }, reference, mapped) {
+  return {
+    outcome,
+    value: (path) => {
+      if (reference === null || !path.startsWith(`${reference}.`)) return void 0;
+      const property = path.slice(reference.length + 1);
+      if (["outcome", "conclusion", "result"].includes(property)) return outcome;
+      const name = /^outputs\.([\w-]+)$/u.exec(property)?.[1];
+      const output = name === void 0 ? null : mapped(name);
+      if (output === null || opaque) return void 0;
+      return outputs.has(output) ? outputs.get(output) ?? void 0 : "";
+    }
+  };
+}
+
+// src/runcaps.ts
+var loopEvents = /* @__PURE__ */ new Set([
+  "check_run",
+  "check_suite",
+  "issue_comment",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "workflow_run"
+]);
+var conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
+var durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
+var scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
+var scriptExtensions = [".sh", ".bash", ".mjs", ".cjs", ".js", ".mts", ".ts", ".py"];
+function runCapScriptPaths(providers, harnesses) {
+  const paths = /* @__PURE__ */ new Set();
+  for (const workflow of githubWorkflows(providers).workflows) {
+    for (const [, job] of workflow.jobs) {
+      const steps = jobSteps(job);
+      if (!steps.some((step) => stepLaunches(step, harnesses).length > 0)) continue;
+      for (const step of [...steps, ...neededSteps(workflow, job)]) {
+        stepScripts(step).forEach((path) => paths.add(path));
+      }
+    }
+  }
+  return [...paths];
+}
+function evaluateRunCaps(input) {
+  const parsed = githubWorkflows(input.providers);
+  const findings = {
+    met: [],
+    gaps: [],
+    problems: [...parsed.problems, ...input.unread ?? [], ...unparsedProviderLaunches(input)],
+    references: /* @__PURE__ */ new Set(),
+    unserialised: []
+  };
+  const triggers = effectiveTriggers(parsed.workflows);
+  let launches = 0;
+  for (const workflow of parsed.workflows) {
+    const resolved = triggers.get(workflow.path) ?? { events: /* @__PURE__ */ new Set(), unresolved: true };
+    for (const [jobId, job] of workflow.jobs) {
+      const steps = jobSteps(job);
+      const jobLaunches = steps.flatMap(
+        (step, stepIndex) => labelledLaunches(step, stepIndex, input.harnesses)
+      );
+      if (jobLaunches.length === 0) continue;
+      launches += jobLaunches.length;
+      findings.references.add(workflow.path);
+      if (resolved.unresolved) {
+        findings.problems.push(
+          `${workflow.path} is a reusable workflow that starts an agent, and no tracked workflow calls it, so the events that start it are unknown`
+        );
+        continue;
+      }
+      const context = {
+        workflow,
+        jobId,
+        job,
+        steps,
+        loop: [...resolved.events].filter((event) => loopEvents.has(event)).sort((left, right) => left.localeCompare(right))
+      };
+      for (const launch of jobLaunches) judgeLaunch(context, launch, input, findings);
+    }
+  }
+  return runCapOutcome(launches, findings);
+}
+function runCapOutcome(launches, findings) {
+  const references2 = [...findings.references];
+  if (launches === 0 && findings.problems.length > 0) {
+    return {
+      status: "unknown",
+      summary: withNotes(
+        "No agent harness launch was found in the CI configuration this check could read",
+        findings.problems
+      ),
+      references: references2
+    };
+  }
+  if (launches === 0) {
+    return {
+      status: "not_met",
+      summary: "No tracked CI workflow starts an agent harness, so the repository shows no run caps; platform evidence can show caps on agent runs started elsewhere",
+      references: references2
+    };
+  }
+  if (findings.gaps.length > 0 || findings.problems.length > 0) {
+    return {
+      status: findings.gaps.length > 0 ? "not_met" : "unknown",
+      summary: withNotes("Not every CI agent run is capped, decided at its cap and round-gated", [
+        ...findings.gaps,
+        ...findings.problems
+      ]),
+      references: references2,
+      enforcement: "harness-enforced"
+    };
+  }
+  const caveat = findings.unserialised.length > 0 ? `. Runs are not serialised per pull request in ${findings.unserialised.join(", ")}, so two rounds can read the same count` : "";
+  return {
+    status: "met",
+    summary: `${withNotes("Every CI agent run is capped and ends in a named decision", findings.met)}${caveat}`,
+    references: references2,
+    enforcement: "harness-enforced"
+  };
+}
+function labelledLaunches(step, stepIndex, harnesses) {
+  const launches = stepLaunches(step, harnesses);
+  const label = stepLabel(step, stepIndex);
+  return launches.map((launch, position) => ({
+    ...launch,
+    label: launches.length > 1 ? `${label}, launch ${position + 1}` : label,
+    stepIndex,
+    step
+  }));
+}
+function judgeLaunch(context, launch, input, findings) {
+  const where = `${context.workflow.path} job ${context.jobId}, ${launch.label}`;
+  const caps = runCaps(context.job, launch);
+  if (caps.expression) {
+    findings.problems.push(
+      `${where} sets timeout-minutes from an expression this check does not evaluate`
+    );
+  }
+  if (!launch.readable) {
+    findings.problems.push(`${where} starts ${launch.harness.name} in a script it cannot read`);
+  } else if (caps.found.length === 0 && !caps.expression) {
+    findings.gaps.push(`${where} starts ${launch.harness.name} with no turn, time or spend cap`);
+  }
+  const decision = decisionAtCap(context, launch.stepIndex, input.decisionTerms);
+  if (!decision) {
+    findings.gaps.push(
+      `${where} has no later step that runs when the agent fails or is cancelled and names a decision`
+    );
+  }
+  const gate = context.loop.length > 0 ? judgeRoundGate(context, launch, input, findings) : null;
+  if (caps.found.length > 0 && decision && (context.loop.length === 0 || gate)) {
+    const rounds = gate ? `, rounds gated by ${gate}` : "";
+    findings.met.push(
+      `${where} caps ${launch.harness.name} by ${caps.found.join(" and ")}${rounds}, and ${decision} names the decision at the cap`
+    );
+  }
+}
+function judgeRoundGate(context, launch, input, findings) {
+  const where = `${context.workflow.path} job ${context.jobId}, ${launch.label}`;
+  const gates = roundGates(context, launch, input);
+  const found = gates.find(({ launch: result2 }) => result2 === "skipped");
+  const unclear = gates.find(({ launch: result2 }) => result2 === "unknown");
+  if (!found && unclear) {
+    findings.problems.push(
+      `${where} runs on ${context.loop.join(", ")}, and this check cannot tell whether ${unclear.label} stops it at the round budget`
+    );
+    return null;
+  }
+  if (!found) {
+    findings.gaps.push(
+      `${where} runs on ${context.loop.join(", ")} without first reading a round count that stops it at a budget with a named decision`
+    );
+    return null;
+  }
+  for (const path of stepScripts(found.step)) {
+    if (input.scripts.has(path)) findings.references.add(path);
+  }
+  if (!context.workflow.serialised && !("concurrency" in context.job)) {
+    findings.unserialised.push(context.workflow.path);
+  }
+  return found.label;
+}
+function runCaps(job, launch) {
+  const found = [];
+  let expression = false;
+  for (const [owner, value] of [
+    ["job", job["timeout-minutes"]],
+    ["step", launch.step["timeout-minutes"]]
+  ]) {
+    if (typeof value === "number" && value > 0) found.push(`${owner} timeout-minutes ${value}`);
+    if (typeof value === "string" && value.includes("${{")) expression = true;
+  }
+  if (launch.readable) found.push(...launchCaps(launch));
+  return { found, expression };
+}
+function launchCaps({ harness, words, index, wrappers, step }) {
+  if (words === null) return [...new Set(actionCaps(harness, step))];
+  const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
+  const timeout = wrappers.findIndex((word) => (word.split("/").at(-1) ?? word) === "timeout");
+  const timed = timeout >= 0 && wrappers.slice(timeout + 1).some((word) => durationToken.test(word) && Number.parseFloat(word) > 0);
+  return [.../* @__PURE__ */ new Set([...timed ? ["a timeout wrapper"] : [], ...caps])];
+}
+function actionCaps(harness, step) {
+  const inputs = new Map(
+    Object.entries(asRecord(step.with) ?? {}).map(([name, value]) => [name.toLowerCase(), value])
+  );
+  const names = harness.launchers.flatMap(({ argument_inputs: argumentInputs }) => argumentInputs);
+  return names.flatMap((name) => {
+    const value = inputs.get(name.toLowerCase());
+    if (typeof value !== "string") return [];
+    const uncommented = value.replaceAll(/^\s*#.*$/gmu, "");
+    return argumentCaps(optionWords(quotedWords(uncommented) ?? [], 0), harness.cap_arguments);
+  });
+}
+function argumentCaps(words, capArguments) {
+  return words.flatMap((word, position) => {
+    const separator = word.indexOf("=");
+    if (separator > 0 && separator < word.length - 1) {
+      return capArguments.includes(word.slice(0, separator)) ? [word.replace("=", " ")] : [];
+    }
+    const next = words[position + 1];
+    if (!capArguments.includes(word) || !next || next.startsWith("-")) return [];
+    return [`${word} ${next}`];
+  });
+}
+function decisionAtCap(context, launchIndex, terms) {
+  const step = context.steps.slice(launchIndex + 1).find((candidate) => runsOnFailure(candidate.if) && mentions(liveText(candidate), terms));
+  if (step) return stepLabel(step, context.steps.indexOf(step));
+  for (const [jobId, job] of context.workflow.jobs) {
+    if (!jobNeeds(job).includes(context.jobId) || !runsOnFailure(job.if)) continue;
+    if (jobSteps(job).some((candidate) => mentions(liveText(candidate), terms))) {
+      return `job ${jobId}`;
+    }
+  }
+  return null;
+}
+function runsOnFailure(condition) {
+  if (typeof condition !== "string" || !conditionalRun.test(condition)) return false;
+  return ["failure", "cancelled"].some(
+    (outcome) => evaluateCondition(condition, { outcome, value: () => void 0 }) !== "skipped"
+  );
+}
+function roundGates(context, launch, input) {
+  const direct = (path) => path;
+  const sameJob = context.steps.slice(0, launch.stepIndex).flatMap((step, index) => {
+    const results = gateStepResults(step, context.job, context.workflow, input);
+    if (!results) return [];
+    const reference = typeof step.id === "string" ? `steps.${step.id.toLowerCase()}` : null;
+    const effects = results.map(
+      (result2) => evaluateCondition(launch.step.if, gateState(result2, reference, direct))
+    );
+    return [{ label: stepLabel(step, index), step, launch: agreed(effects) }];
+  });
+  const needed = jobNeeds(context.job).flatMap((jobId) => {
+    const job = context.workflow.jobs.get(jobId) ?? {};
+    return jobSteps(job).flatMap((step) => {
+      const results = gateStepResults(step, job, context.workflow, input);
+      if (!results) return [];
+      const outputs = (name) => mappedOutput(job, step, name);
+      const effects = results.map((result2) => {
+        const state = gateState(result2, `needs.${jobId.toLowerCase()}`, outputs);
+        return neededGateEffect(context.job, launch, state);
+      });
+      return [{ label: `job ${jobId}`, step, launch: agreed(effects) }];
+    });
+  });
+  return [...sameJob, ...needed];
+}
+function neededGateEffect(job, launch, state) {
+  const jobRuns = evaluateCondition(job.if, state);
+  if (jobRuns === "skipped") return "skipped";
+  const stepRuns = evaluateCondition(launch.step.if, { ...state, outcome: "success" });
+  if (stepRuns === "skipped") return "skipped";
+  return jobRuns === "runs" && stepRuns === "runs" ? "runs" : "unknown";
+}
+function agreed(effects) {
+  const [first = "unknown", ...others] = effects;
+  return others.every((effect) => effect === first) ? first : "unknown";
+}
+function mappedOutput(job, step, name) {
+  const entry = Object.entries(asRecord(job.outputs) ?? {}).find(
+    ([output]) => output.toLowerCase() === name
+  );
+  if (!entry || typeof entry[1] !== "string" || typeof step.id !== "string") return null;
+  const source = /^\$\{\{\s*steps\.([\w-]+)\.outputs\.([\w-]+)\s*\}\}$/u.exec(entry[1].trim());
+  if (source?.[1]?.toLowerCase() !== step.id.toLowerCase()) return null;
+  return source[2]?.toLowerCase() ?? null;
+}
+function gateStepResults(step, job, workflow, input) {
+  if (step.if !== void 0) return null;
+  const continueOnError = step["continue-on-error"];
+  if (continueOnError !== void 0 && continueOnError !== false) return null;
+  const text = [
+    liveText(step),
+    ...stepScripts(step).map((path) => scriptText(path, input.scripts.get(path) ?? ""))
+  ].join("\n");
+  if (!mentions(text, input.roundTerms) || !mentions(text, input.decisionTerms)) return null;
+  const run = githubStepRun(step, job, workflow.document);
+  if (!run?.script) return unreadGate;
+  const variables = new Map(
+    Object.entries(asRecord(step.env) ?? {}).flatMap(
+      ([name, value]) => typeof value === "string" && !value.includes("${{") ? [[name, value]] : []
+    )
+  );
+  const results = gateResults({
+    script: run.script,
+    failFast: run.failFast,
+    variables,
+    scripts: input.scripts,
+    scriptPath,
+    namesDecision: (candidate) => mentions(candidate, input.decisionTerms)
+  });
+  return results.length > 0 ? results : null;
+}
+function liveText(step) {
+  const inputs = Object.values(asRecord(step.with) ?? {}).filter(
+    (value) => typeof value === "string"
+  );
+  const run = typeof step.run === "string" ? shellText(step.run) : "";
+  return [run, ...inputs].join("\n");
+}
+function scriptText(path, text) {
+  return /\.(?:ba)?sh$/iu.test(path) ? shellText(text) : text;
+}
+function shellText(text) {
+  const script = parseShell(text);
+  return script ? liveCommands(script).map((command) => command.text).join("\n") : text;
+}
+function stepScripts(step) {
+  if (typeof step.run !== "string") return [];
+  const paths = step.run.split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/g, "")).flatMap((token) => {
+    const path = scriptPath(token);
+    return path ? [path] : [];
+  });
+  return [...new Set(paths)];
+}
+function scriptPath(token) {
+  const path = token.replace(scriptPrefix, "");
+  if (!/^[\w./-]+$/u.test(path)) return null;
+  if (!scriptExtensions.some((extension) => path.endsWith(extension))) return null;
+  const segments = path.split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : path;
+}
+function mentions(text, terms) {
+  return terms.some((term) => termExpression(term).test(text));
+}
+function termExpression(term) {
+  const parts = term.trim().split(/\s+/u).map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
+  const separator = String.raw`[\s_-]+`;
+  return new RegExp(String.raw`\b${parts.join(separator)}\b`, "iu");
+}
+function stepLabel(step, index) {
+  return typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
+}
+function jobSteps(job) {
+  if (!Array.isArray(job.steps)) return [];
+  return job.steps.flatMap((step) => {
+    const record2 = asRecord(step);
+    return record2 ? [record2] : [];
+  });
+}
+function jobNeeds(job) {
+  if (typeof job.needs === "string") return [job.needs];
+  if (Array.isArray(job.needs)) {
+    return job.needs.filter((need) => typeof need === "string");
+  }
+  return [];
+}
+function neededSteps(workflow, job) {
+  return jobNeeds(job).flatMap((needed) => {
+    const neededJob = workflow.jobs.get(needed);
+    return neededJob ? jobSteps(neededJob) : [];
+  });
+}
+function githubWorkflows(providers) {
+  const workflows = [];
+  const problems = [];
+  for (const file of providers.find(({ id }) => id === "github-actions")?.files ?? []) {
+    const parsed = parseWorkflow(file);
+    if ("problem" in parsed) problems.push(parsed.problem);
+    else workflows.push(parsed.workflow);
+  }
+  return { workflows, problems };
+}
+function parseWorkflow(file) {
+  let document;
+  try {
+    document = parse2(file.text, { maxAliasCount: 50 });
+  } catch {
+    return { problem: `${file.path} is not valid YAML` };
+  }
+  const root = asRecord(document) ?? {};
+  const jobs = /* @__PURE__ */ new Map();
+  for (const [jobId, job] of Object.entries(asRecord(root.jobs) ?? {})) {
+    const record2 = asRecord(job);
+    if (record2) jobs.set(jobId, record2);
+  }
+  return {
+    workflow: {
+      path: file.path,
+      on: root.on,
+      triggers: workflowTriggers(root.on),
+      jobs,
+      document: root,
+      serialised: root.concurrency !== void 0
+    }
+  };
+}
+function workflowTriggers(value) {
+  if (typeof value === "string") return /* @__PURE__ */ new Set([value]);
+  if (Array.isArray(value)) {
+    return new Set(value.filter((event) => typeof event === "string"));
+  }
+  return new Set(Object.keys(asRecord(value) ?? {}));
+}
+function effectiveTriggers(workflows) {
+  const resolved = /* @__PURE__ */ new Map();
+  const resolve5 = (workflow, visiting) => {
+    const known = resolved.get(workflow.path);
+    if (known) return known;
+    const events = new Set([...workflow.triggers].filter((event) => event !== "workflow_call"));
+    let unresolved = false;
+    if (workflow.triggers.has("workflow_call")) {
+      const callers = workflows.filter(
+        (caller) => caller.path !== workflow.path && !visiting.has(caller.path) && [...caller.jobs.values()].some(
+          ({ uses }) => typeof uses === "string" && uses.replace(/^[.$]\//u, "").split("@")[0] === workflow.path
+        )
+      );
+      if (callers.length === 0 && events.size === 0) unresolved = true;
+      for (const caller of callers) {
+        const inherited = resolve5(caller, /* @__PURE__ */ new Set([...visiting, workflow.path]));
+        inherited.events.forEach((event) => events.add(event));
+        unresolved ||= inherited.unresolved;
+      }
+    }
+    const entry = { events, unresolved };
+    resolved.set(workflow.path, entry);
+    return entry;
+  };
+  workflows.forEach((workflow) => resolve5(workflow, /* @__PURE__ */ new Set([workflow.path])));
+  return resolved;
+}
+function unparsedProviderLaunches(input) {
+  return input.providers.filter(({ id }) => id !== "github-actions").flatMap(({ files }) => files).filter(({ text }) => lineLaunches(text, input.harnesses).length > 0).map(({ path }) => `${path} starts an agent through a CI provider this check does not parse`);
+}
+
+// src/draftchecks.ts
+var pullRequestEvents = ["pull_request", "pull_request_target"];
+var defaultActivityTypes = ["opened", "reopened", "synchronize"];
+var draftActivity = ["opened", "synchronize"];
+function draftSkippedChecks(files, requiredChecks) {
+  const report = { issues: [], others: [], references: [], problems: [] };
+  for (const file of files) {
+    const parsed = parseWorkflow(file);
+    if ("problem" in parsed) {
+      report.problems.push(parsed.problem);
+      continue;
+    }
+    const { workflow } = parsed;
+    if (!pullRequestEvents.some((event) => workflow.triggers.has(event))) continue;
+    addSkippedJobs(report, file.path, workflow, requiredChecks);
+  }
+  return report;
+}
+function addSkippedJobs(report, path, workflow, requiredChecks) {
+  const types = activityTypes(workflow);
+  const restart = types.includes("ready_for_review") ? "" : ", and leaving draft does not start it";
+  for (const [jobId, job] of workflow.jobs) {
+    const skip = draftSkip(workflow, jobId, types, /* @__PURE__ */ new Set());
+    if (skip === null) continue;
+    if ("undecided" in skip) {
+      report.problems.push(`${path} job "${jobId}" ${skip.undecided}`);
+      continue;
+    }
+    const required = requiredChecks.filter((check) => producesCheck(jobId, job, check));
+    const label = `${path} job "${jobId}" ${skip.skips}${restart}`;
+    if (required.length === 0) {
+      report.others.push(label);
+    } else {
+      report.issues.push(`required check ${required.join(", ")}: ${label}`);
+      report.references.push(path);
+    }
+  }
+}
+function activityTypes(workflow) {
+  const events = asRecord(workflow.on);
+  const declared = pullRequestEvents.flatMap((event) => {
+    if (!workflow.triggers.has(event)) return [];
+    const types = asRecord(events?.[event])?.types;
+    if (typeof types === "string") return [types];
+    return Array.isArray(types) ? types.map(String) : defaultActivityTypes;
+  });
+  return [...new Set(declared)];
+}
+function draftSkip(workflow, jobId, types, visiting) {
+  const actions = draftActivity.filter((action) => types.includes(action));
+  if (actions.length === 0) {
+    return { skips: "does not start when a pull request is opened or updated" };
+  }
+  const job = workflow.jobs.get(jobId);
+  if (!job || visiting.has(jobId)) return null;
+  const states = pullRequestEvents.filter((event) => workflow.triggers.has(event)).flatMap((event) => actions.map((action) => ({ event, action })));
+  const own = conditionOnDrafts(job.if, states, null);
+  if (own === "skipped") return { skips: "skips draft pull requests" };
+  const undecided = {
+    undecided: "reads the draft state in a condition this check could not decide"
+  };
+  for (const needed of jobNeeds(job)) {
+    const upstream = draftSkip(workflow, needed, types, /* @__PURE__ */ new Set([...visiting, jobId]));
+    if (upstream === null) continue;
+    const dependent = conditionOnDrafts(job.if, states, needed);
+    if (dependent === "runs") continue;
+    if (dependent === "unknown" || "undecided" in upstream) return undecided;
+    return { skips: `needs job "${needed}", which skips draft pull requests` };
+  }
+  return own === "unknown" ? undecided : null;
+}
+function conditionOnDrafts(condition, states, skippedJob) {
+  const results = states.map(({ event, action }) => {
+    const evaluate = (draft, afterSkip) => {
+      const values = new Map([
+        ["github.event_name", event],
+        ["github.event.action", action],
+        ["github.event.pull_request.draft", draft],
+        ...afterSkip === null ? [] : [[`needs.${afterSkip.toLowerCase()}.result`, "skipped"]]
+      ]);
+      return evaluateCondition(condition, {
+        outcome: afterSkip === null ? "success" : "skipped",
+        value: (path) => values.get(path)
+      });
+    };
+    const onDraft = evaluate(true, skippedJob);
+    return onDraft === evaluate(false, null) ? "runs" : onDraft;
+  });
+  if (results.includes("runs")) return "runs";
+  return results.includes("unknown") ? "unknown" : "skipped";
+}
+function producesCheck(jobId, job, check) {
+  const name = typeof job.name === "string" && job.name.trim() !== "" ? job.name.trim() : jobId;
+  const pattern = name.replace(/\$\{\{.*?\}\}/g, "*");
+  return [pattern, `${pattern} (*)`, `${pattern} / *`].some(
+    (candidate) => wildcardMatch(candidate, check)
+  );
+}
+
+// src/guidance.ts
+import { posix } from "path";
+function guidanceOverLimit(limits, files, settings) {
+  const observation = { issues: [], references: [], problems: [] };
+  for (const limit of limits) {
+    const { maximum, problem } = effectiveLimit(limit, settings);
+    if (problem) observation.problems.push(problem);
+    const byDirectory = /* @__PURE__ */ new Map();
+    for (const name of [...limit.file_names].reverse()) {
+      for (const file of files.filter(({ path }) => posix.basename(path) === name)) {
+        byDirectory.set(posix.dirname(file.path), file);
+      }
+    }
+    const chains = [...byDirectory.keys()].map(
+      (directory) => ancestorDirectories(directory).flatMap((ancestor) => byDirectory.get(ancestor) ?? [])
+    ).map((chain) => ({ chain, bytes: chain.reduce((total, { bytes }) => total + bytes, 0) })).filter(({ bytes }) => bytes > maximum);
+    const shortest = chains.filter(
+      ({ chain }) => !chains.some(
+        (other) => other.chain.length < chain.length && other.chain.every((file) => chain.includes(file))
+      )
+    );
+    for (const { chain, bytes } of shortest) {
+      const paths = chain.map(({ path }) => path);
+      observation.issues.push(
+        `${paths.join(" + ")} total ${bytes} bytes, and ${limit.name} loads at most ${maximum}`
+      );
+      observation.references.push(...paths);
+    }
+  }
+  return observation;
+}
+function effectiveLimit(limit, settings) {
+  const setting = limit.limit_setting;
+  const text = setting ? settings.get(setting.path) : void 0;
+  if (!setting || text === void 0) return { maximum: limit.max_bytes, problem: null };
+  const parsed = parseSettings(text, setting.format);
+  if (!parsed) {
+    return {
+      maximum: limit.max_bytes,
+      problem: `${setting.path} was not read, so the ${limit.name} default limit was used`
+    };
+  }
+  const configured = parsed[setting.key];
+  const valid = typeof configured === "number" && Number.isInteger(configured) && configured >= 0;
+  return { maximum: valid ? configured : limit.max_bytes, problem: null };
+}
+function ancestorDirectories(directory) {
+  if (directory === ".") return ["."];
+  const parts = directory.split("/");
+  return [".", ...parts.map((_, index) => parts.slice(0, index + 1).join("/"))];
+}
+function proseOnlyPointers(entries, canonicalGuidance, files) {
+  const observation = { issues: [], references: [], problems: [] };
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const directories = [...new Set(files.map(({ path }) => posix.dirname(path)))].sort(
+    (left, right) => left.localeCompare(right)
+  );
+  for (const entry of entries) {
+    for (const directory of directories) {
+      const canonical = canonicalGuidance.map((path) => posix.join(directory, path)).filter((path) => byPath.has(path));
+      const present = entry.entry_files.flatMap(
+        (path) => byPath.get(posix.join(directory, path)) ?? []
+      );
+      const loaded = new Set(
+        present.flatMap((file) => [...importedPaths(file, byPath, entry.max_import_depth)])
+      );
+      for (const file of present) {
+        const unloaded = canonical.filter(
+          (path) => path !== file.path && !loaded.has(path) && namesPath(file, path)
+        );
+        for (const path of unloaded) {
+          observation.issues.push(
+            `${file.path} names ${path} without importing it, so ${entry.name} does not load it`
+          );
+          observation.references.push(file.path);
+        }
+      }
+    }
+  }
+  return observation;
+}
+function namesPath(file, target) {
+  const relative2 = posix.relative(posix.dirname(file.path), target);
+  return [relative2, target].some((name) => {
+    let index = file.text.indexOf(name);
+    while (index >= 0) {
+      const before = file.text.slice(0, index).replace(/\.\/$/, "");
+      if (!/[\w./-]$/.test(before)) return true;
+      index = file.text.indexOf(name, index + 1);
+    }
+    return false;
+  });
+}
+function importedFilePaths(file) {
+  return importTargets(file.text).map((target) => posix.normalize(posix.join(posix.dirname(file.path), target))).filter((path) => !path.startsWith("../"));
+}
+function importedPaths(start, files, maxDepth) {
+  const seen = /* @__PURE__ */ new Set();
+  let current = [start];
+  for (let depth = 0; depth < maxDepth && current.length > 0; depth += 1) {
+    const next = [];
+    for (const file of current) {
+      for (const path of importedFilePaths(file)) {
+        if (seen.has(path)) continue;
+        seen.add(path);
+        const imported = files.get(path);
+        if (imported) next.push(imported);
+      }
+    }
+    current = next;
+  }
+  return seen;
+}
+function importTargets(text) {
+  const visible = withoutComments(withoutFences(text)).replace(/(`+)[^`]+\1/g, " ");
+  return [...visible.matchAll(/(?:^|\s)@((?:\\ |[^\s\\])+)/g)].map((match) => withoutTrailingPunctuation((match[1] ?? "").replaceAll(String.raw`\ `, " "))).filter((target) => target !== "" && !target.startsWith("/") && !target.startsWith("~"));
+}
+function withoutComments(text) {
+  const kept = [];
+  let position = 0;
+  while (position < text.length) {
+    const start = text.indexOf("<!--", position);
+    const end = start < 0 ? -1 : text.indexOf("-->", start + 4);
+    if (end < 0) break;
+    kept.push(text.slice(position, start));
+    position = end + 3;
+  }
+  return [...kept, text.slice(position)].join(" ");
+}
+function withoutTrailingPunctuation(target) {
+  let end = target.length;
+  while (end > 0 && "),.:;".includes(target.charAt(end - 1))) end -= 1;
+  return target.slice(0, end);
+}
+function withoutFences(text) {
+  let fence = null;
+  const kept = [];
+  for (const line of text.split(/\r?\n/)) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence !== null) {
+      if (marker?.startsWith(fence)) fence = null;
+    } else if (marker) {
+      fence = marker;
+    } else {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n");
 }
 
 // src/mergerules.ts
@@ -3217,7 +4823,7 @@ function parseContract(file) {
   } catch {
     return "is not valid YAML";
   }
-  const root = asRecord2(document);
+  const root = asRecord(document);
   if (typeof root?.branch !== "string" || root.branch.trim() === "") return "names no branch";
   const checks = root.required_checks;
   if (!Array.isArray(checks) || checks.length === 0 || !checks.every(isCheckName)) {
@@ -3227,7 +4833,7 @@ function parseContract(file) {
   if (typeof approvals !== "number" || !Number.isInteger(approvals) || approvals < 0) {
     return "does not declare required_approvals as a whole number";
   }
-  const drift = asRecord2(root.drift_check);
+  const drift = asRecord(root.drift_check);
   const freshness = drift?.freshness_days;
   return {
     path: file.path,
@@ -3253,7 +4859,7 @@ function evaluateMergeRules(input) {
     const declared = contracts.length > 0 ? `${references2.join(", ")} declares the merge rules` : "No tracked merge-rules contract was found";
     return {
       status: "unknown",
-      summary: withNotes2(
+      summary: withNotes(
         `${declared}, and no active platform record of the live rules was supplied`,
         problems
       ),
@@ -3263,7 +4869,7 @@ function evaluateMergeRules(input) {
   if (contracts.length === 0) {
     return {
       status: "not_met",
-      summary: withNotes2(
+      summary: withNotes(
         "The live rules were recorded, but no tracked contract declares the rules they should match",
         problems
       ),
@@ -3276,7 +4882,7 @@ function evaluateMergeRules(input) {
   ];
   return {
     status: failures.length === 0 ? "met" : "not_met",
-    summary: failures.length === 0 ? `Live rules match ${references2.join(", ")}, and the scheduled drift check last succeeded inside its declared window` : withNotes2("Declared and enforced merge rules are not shown to agree", failures),
+    summary: failures.length === 0 ? `Live rules match ${references2.join(", ")}, and the scheduled drift check last succeeded inside its declared window` : withNotes("Declared and enforced merge rules are not shown to agree", failures),
     references: references2
   };
 }
@@ -3311,401 +4917,804 @@ function driftCheckFailures(contract, { drift_check: drift }, now) {
   if (!drift?.enabled) return ["the drift check is not enabled"];
   if (drift.last_success === null) return ["the drift check has never succeeded"];
   const age = now.getTime() - new Date(drift.last_success).getTime();
+  if (age < 0) return ["the drift check has a last success dated in the future"];
   if (age <= contract.freshnessDays * dayMilliseconds) return [];
   return [
     `the drift check last succeeded ${Math.floor(age / dayMilliseconds)} day(s) ago, outside its ${contract.freshnessDays}-day window`
   ];
 }
 
-// src/runcaps.ts
-import { parse as parse4 } from "yaml";
-var loopEvents = /* @__PURE__ */ new Set([
-  "check_run",
-  "check_suite",
-  "issue_comment",
-  "pull_request_review",
-  "pull_request_review_comment",
-  "workflow_run"
+// src/toolservers.ts
+var commandKeys = /* @__PURE__ */ new Set(["command", "args", "cmd"]);
+var variableNameKeys = /* @__PURE__ */ new Set(["bearer_token_env_var", "env_http_headers", "env_vars"]);
+var secretWords = /* @__PURE__ */ new Set([
+  "apikey",
+  "auth",
+  "authorization",
+  "credential",
+  "credentials",
+  "passwd",
+  "password",
+  "pat",
+  "secret",
+  "token"
 ]);
-var conditionalRun = /\b(?:always|cancelled|failure)\(\)/u;
-var nonZeroExit = /\bexit[\s(]+[1-9]/u;
-var durationToken = /^\d+(?:\.\d+)?[smhd]?$/u;
-var scriptPrefix = /^(?:\.\/|\$\{?GITHUB_WORKSPACE\}?\/)/u;
-var scriptExtensions = [".sh", ".bash", ".mjs", ".cjs", ".js", ".mts", ".ts", ".py"];
-function runCapScriptPaths(providers, harnesses) {
-  const paths = /* @__PURE__ */ new Set();
-  for (const workflow of githubWorkflows(providers).workflows) {
-    for (const [, job] of workflow.jobs) {
-      const steps = jobSteps(job);
-      if (!steps.some((step) => stepLaunch(step, harnesses))) continue;
-      for (const step of [...steps, ...neededSteps(workflow, job)]) {
-        stepScripts(step).forEach((path) => paths.add(path));
+var keyQualifiers = /* @__PURE__ */ new Set(["access", "api", "auth", "encryption", "private", "secret"]);
+var minSecretLength = 8;
+function inspectToolServers(sources, launchers) {
+  const report = { servers: 0, issues: [], problems: [] };
+  for (const { path, text, definition } of sources) {
+    const settings = parseSettings(text, definition.format);
+    if (!settings) {
+      report.problems.push(`${path} is not valid ${definition.format.toUpperCase()}`);
+      continue;
+    }
+    const servers = asRecord(settings[definition.servers_key]);
+    for (const [name, value] of Object.entries(servers ?? {})) {
+      const server = asRecord(value);
+      if (!server) continue;
+      report.servers += 1;
+      const label = `${path} server "${name}"`;
+      const unpinned = unpinnedPackage(commandTokens(server), launchers);
+      if (unpinned) report.issues.push(`${label} runs ${unpinned}`);
+      for (const key of new Set(inlineSecretKeys(server))) {
+        report.issues.push(`${label} carries an inline secret in ${key}`);
       }
     }
   }
-  return [...paths];
+  return report;
 }
-function evaluateRunCaps(input) {
-  const parsed = githubWorkflows(input.providers);
-  const findings = {
-    met: [],
-    gaps: [],
-    problems: [...parsed.problems, ...unparsedProviderLaunches(input)],
-    references: /* @__PURE__ */ new Set(),
-    unserialised: []
-  };
-  const triggers = effectiveTriggers(parsed.workflows);
-  let launches = 0;
-  for (const workflow of parsed.workflows) {
-    const resolved = triggers.get(workflow.path) ?? { events: /* @__PURE__ */ new Set(), unresolved: true };
-    for (const [jobId, job] of workflow.jobs) {
-      const steps = jobSteps(job);
-      const jobLaunches = steps.flatMap((step, index) => {
-        const harness = stepLaunch(step, input.harnesses);
-        return harness ? [{ harness, label: stepLabel(step, index), index, step }] : [];
-      });
-      if (jobLaunches.length === 0) continue;
-      launches += jobLaunches.length;
-      findings.references.add(workflow.path);
-      if (resolved.unresolved) {
-        findings.problems.push(
-          `${workflow.path} is a reusable workflow that starts an agent, and no tracked workflow calls it, so the events that start it are unknown`
-        );
-        continue;
-      }
-      const context = {
-        workflow,
-        jobId,
-        job,
-        steps,
-        loop: [...resolved.events].filter((event) => loopEvents.has(event)).sort((left, right) => left.localeCompare(right))
-      };
-      for (const launch of jobLaunches) judgeLaunch(context, launch, input, findings);
+function commandTokens(server) {
+  const command = server.command ?? server.cmd;
+  const parts = Array.isArray(command) ? command : [command];
+  const args = Array.isArray(server.args) ? server.args : [];
+  const tokens = [...parts, ...args].filter((part) => typeof part === "string");
+  const [first = "", ...rest] = tokens;
+  return /\s/.test(first.trim()) && rest.length === 0 ? first.trim().split(/\s+/) : tokens;
+}
+function unpinnedPackage(tokens, launchers) {
+  const command = unwrappedCommand(tokens);
+  const executable = executableName(command[0] ?? "");
+  for (const launcher of launchers) {
+    if (launcher.executable !== executable) continue;
+    const start = 1 + launcher.subcommands.length;
+    const subcommands = command.slice(1, start);
+    if (subcommands.join(" ") !== launcher.subcommands.join(" ")) continue;
+    const name = [executable, ...launcher.subcommands].join(" ");
+    const packages = launchedPackages(command.slice(start), launcher);
+    const unpinned = packages.find((spec) => !isPinned(spec, launcher.ecosystem));
+    return unpinned === void 0 ? null : `an unpinned package through ${name}`;
+  }
+  return null;
+}
+function unwrappedCommand(tokens) {
+  let command = tokens;
+  for (let depth = 0; depth < 4; depth += 1) {
+    const executable = executableName(command[0] ?? "");
+    if (executable === "env") {
+      const next = command.findIndex(
+        (token, index) => index > 0 && !token.startsWith("-") && !token.includes("=")
+      );
+      command = next < 0 ? [] : command.slice(next);
+    } else if (executable === "cmd" && /^\/c$/i.test(command[1] ?? "")) {
+      command = command.slice(2);
+    } else if (/^(?:ba|z)?sh$/.test(executable) && /^-[a-z]*c$/.test(command[1] ?? "")) {
+      command = (command[2] ?? "").trim().replace(/^exec\s+/, "").split(/\s+/);
+    } else {
+      break;
     }
   }
-  return runCapOutcome(launches, findings);
+  return command;
 }
-function runCapOutcome(launches, findings) {
-  const references2 = [...findings.references];
-  if (launches === 0 && findings.problems.length > 0) {
+function executableName(token) {
+  const name = token.split(/[\\/]/).at(-1) ?? token;
+  return name.toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+}
+function launchedPackages(tokens, launcher) {
+  const named = [];
+  let positional = null;
+  for (let index = 0; index < tokens.length && positional === null; index += 1) {
+    const token = tokens[index] ?? "";
+    const [option, inlineValue] = splitOption(token);
+    if (token === "--") {
+      positional = tokens[index + 1] ?? null;
+    } else if (!token.startsWith("-")) {
+      positional = token;
+    } else if (launcher.package_options.includes(option)) {
+      named.push(inlineValue ?? tokens[index + 1] ?? "");
+      if (inlineValue === void 0) index += 1;
+    } else if (launcher.options_with_values.includes(option) && inlineValue === void 0) {
+      index += 1;
+    }
+  }
+  if (named.length > 0) return named;
+  return positional === null ? [] : [positional];
+}
+function splitOption(token) {
+  const equals = token.startsWith("-") ? token.indexOf("=") : -1;
+  return equals < 0 ? [token, void 0] : [token.slice(0, equals), token.slice(equals + 1)];
+}
+function isPinned(spec, ecosystem) {
+  const value = spec.trim();
+  if (/^(?:\.{1,2}(?:[\\/]|$)|\/|~|file:)/.test(value)) return true;
+  if (/^(?:git\+|github:|https?:|ssh:|git@)/i.test(value)) return /[@#][0-9a-f]{40}\b/i.test(value);
+  switch (ecosystem) {
+    case "npm":
+      return /^(?:@[^/\s]+\/)?[^@\s]+@v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(value);
+    case "python":
+      return /^[\w.-]+(?:\[[\w,.\s-]*\])?(?:===?|@)\s*\d[-+.\w]*$/.test(value);
+    case "container":
+      return /@sha256:[0-9a-f]{64}$/i.test(value) || /:v?\d+\.\d+\.\d[\w.-]*$/.test(value);
+  }
+}
+function inlineSecretKeys(server) {
+  const keys = [];
+  for (const [key, value] of Object.entries(server)) {
+    if (variableNameKeys.has(key)) continue;
+    if (commandKeys.has(key)) {
+      keys.push(...argumentSecretKeys(key, commandTokens(server)));
+    } else if (typeof value === "string") {
+      if (isInlineSecret(key, value) || urlCarriesSecret(value)) keys.push(key);
+    } else {
+      keys.push(...nestedSecretKeys(key, asRecord(value) ?? {}));
+    }
+  }
+  return keys;
+}
+function nestedSecretKeys(key, settings) {
+  return Object.entries(settings).filter(
+    ([name, entry]) => typeof entry === "string" && (isInlineSecret(name, entry) || urlCarriesSecret(entry))
+  ).map(([name]) => `${key}.${name}`);
+}
+function argumentSecretKeys(key, tokens) {
+  return tokens.flatMap((token, index) => {
+    const [option, inlineValue] = splitOption(token);
+    if (token.startsWith("-")) {
+      const value = inlineValue ?? tokens[index + 1] ?? "";
+      const literal = inlineValue !== void 0 || !value.startsWith("-");
+      return literal && isInlineSecret(option, value) ? [option] : [];
+    }
+    const assignment = /^([A-Za-z_]\w*)=(.+)$/.exec(token);
+    if (assignment && isInlineSecret(assignment[1] ?? "", assignment[2] ?? "")) {
+      return [assignment[1] ?? key];
+    }
+    return urlCarriesSecret(token) || isLiteral(token) && hasCredentialPrefix(token) ? [key] : [];
+  });
+}
+function hasCredentialPrefix(value) {
+  return looksLikeCredential(value.slice(0, 20)) && !value.includes("/");
+}
+function isInlineSecret(key, value) {
+  if (!isLiteral(value)) return false;
+  const secret = value.replace(/^(?:basic|bearer|token)\s+/i, "");
+  if (secret.length < minSecretLength) return false;
+  return namesSecret(key) || hasCredentialPrefix(secret);
+}
+function namesSecret(key) {
+  const words = key.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z\d]+/).filter(Boolean);
+  const last = words.at(-1) ?? "";
+  if (secretWords.has(last)) return true;
+  return last === "key" && keyQualifiers.has(words.at(-2) ?? "");
+}
+function isLiteral(value) {
+  const text = value.trim();
+  if (text === "") return false;
+  if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^>]+>|\$\(|op:\/\//i.test(text)) return false;
+  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change).*)$/i.test(text);
+}
+function urlCarriesSecret(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  const password = decodeSafely(url.password);
+  if (password.length >= minSecretLength && isLiteral(password)) return true;
+  return [...url.searchParams].some(([name, entry]) => isInlineSecret(name, entry));
+}
+function decodeSafely(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+// src/findings.ts
+function unreadNote({ path, bytes }) {
+  return `${path} (${bytes} bytes) is past the scanner's reading limits, so it was not checked`;
+}
+var detailLimit = 20;
+async function evaluateFindings(rules, read, mergeRules) {
+  return Promise.all(
+    rules.map(async (rule) => findingResult(rule, await observe(rule, read, mergeRules)))
+  );
+}
+function findingResult(rule, observation) {
+  const { id, title, risk, remediation } = rule;
+  const issues = [...new Set(observation.issues)];
+  const base = { id, title, risk, remediation };
+  if (issues.length > 0) {
+    const hidden = issues.length - detailLimit;
     return {
-      status: "unknown",
-      summary: withNotes2(
-        "No agent harness launch was found in the CI configuration this check could read",
-        findings.problems
-      ),
-      references: references2
+      ...base,
+      status: "present",
+      summary: `${issues.length} occurrence(s)`,
+      details: [
+        ...issues.slice(0, detailLimit),
+        ...hidden > 0 ? [`and ${hidden} more occurrence(s)`] : []
+      ],
+      references: [...new Set(observation.references)].sort(
+        (left, right) => left.localeCompare(right)
+      )
     };
   }
-  if (launches === 0) {
-    return {
-      status: "not_met",
-      summary: "No tracked CI workflow starts an agent harness, so the repository shows no run caps; platform evidence can show caps on agent runs started elsewhere",
-      references: references2
-    };
-  }
-  if (findings.gaps.length > 0 || findings.problems.length > 0) {
-    return {
-      status: findings.gaps.length > 0 ? "not_met" : "unknown",
-      summary: withNotes2("Not every CI agent run is capped, decided at its cap and round-gated", [
-        ...findings.gaps,
-        ...findings.problems
-      ]),
-      references: references2,
-      enforcement: "harness-enforced"
-    };
-  }
-  const caveat = findings.unserialised.length > 0 ? `. Runs are not serialised per pull request in ${findings.unserialised.join(", ")}, so two rounds can read the same count` : "";
+  const unresolved = observation.problems.length > 0;
   return {
-    status: "met",
-    summary: `${withNotes2("Every CI agent run is capped and ends in a named decision", findings.met)}${caveat}`,
-    references: references2,
-    enforcement: "harness-enforced"
+    ...base,
+    status: unresolved ? "unknown" : "absent",
+    summary: unresolved ? "The scanner could not tell" : observation.clear,
+    details: observation.problems.slice(0, detailLimit),
+    references: []
   };
 }
-function judgeLaunch(context, launch, input, findings) {
-  const where = `${context.workflow.path} job ${context.jobId}, ${launch.label}`;
-  const caps = runCaps(context.job, launch);
-  if (caps.expression) {
-    findings.problems.push(
-      `${where} sets timeout-minutes from an expression this check does not evaluate`
-    );
-  }
-  if (caps.found.length === 0 && !caps.expression) {
-    findings.gaps.push(`${where} starts ${launch.harness.name} with no turn, time or spend cap`);
-  }
-  const decision = decisionAtCap(context, launch.index, input.decisionTerms);
-  if (!decision) {
-    findings.gaps.push(
-      `${where} has no later step that runs when the agent fails or is cancelled and names a decision`
-    );
-  }
-  const gate = context.loop.length > 0 ? judgeRoundGate(context, launch, input, findings) : null;
-  if (caps.found.length > 0 && decision && (context.loop.length === 0 || gate)) {
-    const rounds = gate ? `, rounds gated by ${gate}` : "";
-    findings.met.push(
-      `${where} caps ${launch.harness.name} by ${caps.found.join(" and ")}${rounds}, and ${decision} names the decision at the cap`
-    );
+async function observe(rule, read, mergeRules) {
+  switch (rule.type) {
+    case "draft_skipped_check":
+      return observeDraftSkips(rule, read, mergeRules);
+    case "guidance_load_limit":
+      return observeGuidanceLimits(rule, read);
+    case "guidance_pointer":
+      return observeGuidancePointers(rule, read);
+    case "tool_server_definitions":
+      return observeToolServers(rule, read);
   }
 }
-function judgeRoundGate(context, launch, input, findings) {
-  const found = roundGate(context, launch, input);
-  if (!found) {
-    findings.gaps.push(
-      `${context.workflow.path} job ${context.jobId}, ${launch.label} runs on ${context.loop.join(", ")} without first reading a round count that stops it at a budget with a named decision`
-    );
-    return null;
-  }
-  for (const path of stepScripts(found.step)) {
-    if (input.scripts.has(path)) findings.references.add(path);
-  }
-  if (!context.workflow.serialised && !("concurrency" in context.job)) {
-    findings.unserialised.push(context.workflow.path);
-  }
-  return found.label;
-}
-function runCaps(job, launch) {
-  const found = [];
-  let expression = false;
-  for (const [owner, value] of [
-    ["job", job["timeout-minutes"]],
-    ["step", launch.step["timeout-minutes"]]
-  ]) {
-    if (typeof value === "number" && value > 0) found.push(`${owner} timeout-minutes ${value}`);
-    if (typeof value === "string" && value.includes("${{")) expression = true;
-  }
-  found.push(...commandCaps(launch));
-  return { found, expression };
-}
-function commandCaps(launch) {
-  const caps = [];
-  const capArguments = launch.harness.cap_arguments;
-  if (actionLaunch(launch.step, [launch.harness])) {
-    const inputs = asRecord2(launch.step.with) ?? {};
-    for (const value of Object.values(inputs)) {
-      if (typeof value !== "string") continue;
-      caps.push(...argumentCaps(value.trim().split(/\s+/u), 0, capArguments));
-    }
-    return [...new Set(caps)];
-  }
-  if (typeof launch.step.run !== "string") return caps;
-  for (const line of joinedLines(launch.step.run)) {
-    const match = launchMatch(line, [launch.harness]);
-    if (!match) continue;
-    const wrapper = match.tokens.slice(0, match.index).findIndex((token) => (token.split("/").pop() ?? token) === "timeout");
-    if (wrapper >= 0 && match.tokens.slice(wrapper + 1, match.index).some((token) => durationToken.test(token))) {
-      caps.push("a timeout wrapper");
-    }
-    caps.push(...argumentCaps(match.tokens, match.index + 1, capArguments));
-  }
-  return [...new Set(caps)];
-}
-function argumentCaps(tokens, from, capArguments) {
-  const caps = [];
-  tokens.slice(from).forEach((token, offset) => {
-    for (const argument of capArguments) {
-      const next = tokens[from + offset + 1];
-      if (token.startsWith(`${argument}=`) && token.length > argument.length + 1) {
-        caps.push(token.replace("=", " "));
-      } else if (token === argument && next !== void 0 && !next.startsWith("-")) {
-        caps.push(`${argument} ${next}`);
-      }
-    }
-  });
-  return caps;
-}
-function decisionAtCap(context, launchIndex, terms) {
-  const step = context.steps.slice(launchIndex + 1).find((candidate) => runsOnFailure(candidate.if) && mentions(stepText(candidate), terms));
-  if (step) return stepLabel(step, context.steps.indexOf(step));
-  for (const [jobId, job] of context.workflow.jobs) {
-    if (!jobNeeds(job).includes(context.jobId) || !runsOnFailure(job.if)) continue;
-    if (jobSteps(job).some((candidate) => mentions(stepText(candidate), terms))) {
-      return `job ${jobId}`;
-    }
-  }
-  return null;
-}
-function runsOnFailure(condition) {
-  return typeof condition === "string" && conditionalRun.test(condition);
-}
-function roundGate(context, launch, input) {
-  const launchCondition = typeof launch.step.if === "string" ? launch.step.if : "";
-  const sameJob = context.steps.slice(0, launch.index).find(
-    (step) => isRoundGate(step, input) && stopsLaunch(
-      step,
-      launchCondition,
-      typeof step.id === "string" ? `steps.${step.id}.` : null,
-      input
-    )
+async function observeDraftSkips(rule, read, mergeRules) {
+  const [declarations2, workflows] = await Promise.all([
+    read.matching(rule.declarations),
+    read.matching(rule.ci_files)
+  ]);
+  const declared = parseMergeRulesContracts(declarations2.files).contracts.flatMap(
+    ({ requiredChecks }) => requiredChecks
   );
-  if (sameJob) return { label: stepLabel(sameJob, context.steps.indexOf(sameJob)), step: sameJob };
-  const jobCondition = typeof context.job.if === "string" ? context.job.if : "";
-  for (const needed of jobNeeds(context.job)) {
-    const gate = jobSteps(context.workflow.jobs.get(needed) ?? {}).find(
-      (step) => isRoundGate(step, input)
-    );
-    if (gate && stopsLaunch(gate, jobCondition, `needs.${needed}.`, input)) {
-      return { label: `job ${needed}`, step: gate };
-    }
-  }
-  return null;
+  const recorded = mergeRules.flatMap(({ required_checks: checks }) => checks);
+  const required = [.../* @__PURE__ */ new Set([...declared, ...recorded])];
+  const report = draftSkippedChecks(workflows.files, required);
+  const undecided = required.length === 0 && report.others.length > 0 ? [
+    `No required checks are declared or recorded, so these jobs could not be judged: ${report.others.join("; ")}`
+  ] : [];
+  return {
+    issues: report.issues,
+    references: report.references,
+    problems: [
+      ...report.problems,
+      ...undecided,
+      ...[...declarations2.unread, ...workflows.unread].map(unreadNote)
+    ],
+    clear: "No workflow job known to produce a required check skips draft pull requests"
+  };
 }
-function isRoundGate(step, input) {
-  if (step.if !== void 0) return false;
-  const continueOnError = step["continue-on-error"];
-  if (continueOnError !== void 0 && continueOnError !== false) return false;
-  const text = gateText(step, input.scripts);
-  return mentions(text, input.roundTerms) && mentions(text, input.decisionTerms);
-}
-function stopsLaunch(gate, condition, reference, input) {
-  if (reference !== null && condition.includes(reference)) return true;
-  return exitsNonZero(gate, input.scripts) && !conditionalRun.test(condition);
-}
-function exitsNonZero(step, scripts) {
-  return nonZeroExit.test(gateText(step, scripts));
-}
-function gateText(step, scripts) {
-  const own = stepText(step);
-  const called = stepScripts(step).flatMap((path) => {
-    const text = scripts.get(path);
-    return text === void 0 ? [] : [text];
-  });
-  return [own, ...called].join("\n");
-}
-function stepText(step) {
-  const inputs = Object.values(asRecord2(step.with) ?? {}).filter(
-    (value) => typeof value === "string"
+async function observeGuidanceLimits(rule, read) {
+  const names = rule.guidance_limits.flatMap(({ file_names: fileNames }) => fileNames);
+  const settingPaths = rule.guidance_limits.flatMap(
+    ({ limit_setting: setting }) => setting ? [setting.path] : []
   );
-  return [typeof step.run === "string" ? step.run : "", ...inputs].join("\n");
+  const [guidance, settings] = await Promise.all([
+    readGuidance(read, names),
+    read.exactly(settingPaths)
+  ]);
+  const unread = guidance.unread.map(({ path, bytes }) => ({ path, bytes, text: "" }));
+  const observation = guidanceOverLimit(
+    rule.guidance_limits,
+    [...guidance.files, ...unread],
+    new Map(settings.files.map(({ path, text }) => [path, text]))
+  );
+  return {
+    ...observation,
+    problems: [...observation.problems, ...settings.unread.map(unreadNote)],
+    clear: "No always-loaded guidance exceeds a load limit declared by an adapter"
+  };
 }
-function stepScripts(step) {
-  if (typeof step.run !== "string") return [];
-  const paths = step.run.split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/g, "")).flatMap((token) => {
-    const path = scriptPath(token);
-    return path ? [path] : [];
-  });
-  return [...new Set(paths)];
-}
-function scriptPath(token) {
-  const path = token.replace(scriptPrefix, "");
-  if (!/^[\w./-]+$/u.test(path)) return null;
-  if (!scriptExtensions.some((extension) => path.endsWith(extension))) return null;
-  const segments = path.split("/");
-  return segments.some((segment) => segment === "" || segment === "." || segment === "..") ? null : path;
-}
-function mentions(text, terms) {
-  return terms.some((term) => termExpression(term).test(text));
-}
-function termExpression(term) {
-  const parts = term.trim().split(/\s+/u).map((part) => part.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`));
-  const separator = String.raw`[\s_-]+`;
-  return new RegExp(String.raw`\b${parts.join(separator)}\b`, "iu");
-}
-function stepLaunch(step, harnesses) {
-  const action = actionLaunch(step, harnesses);
-  if (action) return action;
-  if (typeof step.run !== "string") return null;
-  for (const line of joinedLines(step.run)) {
-    const match = launchMatch(line, harnesses);
-    if (match) return match.harness;
+async function observeGuidancePointers(rule, read) {
+  const names = [
+    ...rule.canonical_guidance,
+    ...rule.guidance_entries.flatMap(({ entry_files: entryFiles }) => entryFiles)
+  ];
+  const guidance = await readGuidance(read, names);
+  const files = new Map(guidance.files.map((file) => [file.path, file]));
+  const problems = guidance.unread.map(unreadNote);
+  const depth = Math.max(...rule.guidance_entries.map((entry) => entry.max_import_depth));
+  let latest = [...files.values()];
+  for (let hop = 0; hop < depth && latest.length > 0; hop += 1) {
+    const targets = new Set(latest.flatMap(importedFilePaths).filter((path) => !files.has(path)));
+    const imported = await read.exactly([...targets]);
+    problems.push(...imported.unread.map(unreadNote));
+    latest = guidanceFiles(imported.files);
+    for (const file of latest) files.set(file.path, file);
   }
-  return null;
+  const observation = proseOnlyPointers(rule.guidance_entries, rule.canonical_guidance, [
+    ...files.values()
+  ]);
+  return {
+    ...observation,
+    problems: [...observation.problems, ...problems],
+    clear: "No harness entry file names canonical guidance without importing it"
+  };
 }
-function joinedLines(run) {
-  return run.replace(/\\\r?\n/gu, " ").split(/\r?\n/u);
+async function readGuidance(read, names) {
+  const { files, unread } = await read.matching(names.map((name) => `**/${name}`));
+  return { files: guidanceFiles(files), unread };
 }
-function stepLabel(step, index) {
-  return typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
+function guidanceFiles(files) {
+  return files.map(({ path, text }) => ({ path, text, bytes: Buffer.byteLength(text) }));
 }
-function jobSteps(job) {
-  if (!Array.isArray(job.steps)) return [];
-  return job.steps.flatMap((step) => {
-    const record2 = asRecord2(step);
-    return record2 ? [record2] : [];
-  });
-}
-function jobNeeds(job) {
-  if (typeof job.needs === "string") return [job.needs];
-  if (Array.isArray(job.needs)) {
-    return job.needs.filter((need) => typeof need === "string");
-  }
-  return [];
-}
-function neededSteps(workflow, job) {
-  return jobNeeds(job).flatMap((needed) => {
-    const neededJob = workflow.jobs.get(needed);
-    return neededJob ? jobSteps(neededJob) : [];
-  });
-}
-function githubWorkflows(providers) {
-  const workflows = [];
+async function observeToolServers(rule, read) {
+  const sources = [];
   const problems = [];
-  for (const file of providers.find(({ id }) => id === "github-actions")?.files ?? []) {
-    const parsed = parseWorkflow(file);
-    if ("problem" in parsed) problems.push(parsed.problem);
-    else workflows.push(parsed.workflow);
+  for (const definition of rule.tool_server_files) {
+    const { files, unread } = await read.matching([definition.pattern]);
+    sources.push(...files.map(({ path, text }) => ({ path, text, definition })));
+    problems.push(...unread.map(unreadNote));
   }
-  return { workflows, problems };
+  const report = inspectToolServers(sources, rule.package_launchers);
+  return {
+    issues: report.issues,
+    references: report.issues.length > 0 ? sources.map(({ path }) => path) : [],
+    problems: [...report.problems, ...problems],
+    clear: `${report.servers} tracked tool-server definition(s), none with an unpinned package or an inline secret`
+  };
 }
-function parseWorkflow(file) {
+
+// src/harness.ts
+import { parse as parse4 } from "yaml";
+var describedPreflights = 4;
+function parseHarnessHooks(harnesses, hookFiles) {
+  const hooks = [];
+  const problems = [];
+  for (const harness of harnesses) {
+    const paths = new Set(harness.hook_files.map(({ path }) => path));
+    for (const file of hookFiles.filter(({ path }) => paths.has(path))) {
+      const parsed = parseHooksJson(harness, file);
+      hooks.push(...parsed.hooks);
+      if (parsed.problem) problems.push({ harness: harness.id, text: parsed.problem });
+    }
+  }
+  return { hooks, problems };
+}
+function parseHooksJson(harness, file) {
+  const unsupported = (detail) => ({
+    hooks: [],
+    problem: `${file.path} has ${detail}, so its ${harness.name} hooks were not read`
+  });
+  let document;
+  try {
+    document = JSON.parse(file.text);
+  } catch {
+    return unsupported("invalid JSON");
+  }
+  const root = asRecord(document);
+  if (!root) return unsupported("a top level that is not an object");
+  if (root.hooks === void 0) return { hooks: [], problem: null };
+  const events = asRecord(root.hooks);
+  if (!events) return unsupported("a hooks value that is not an object");
+  const hooks = [];
+  for (const [event, groups] of Object.entries(events)) {
+    const parsed = parseEventGroups(harness, file.path, event, groups);
+    if (parsed === null) return unsupported(`an unsupported ${event} hook shape`);
+    hooks.push(...parsed);
+  }
+  return { hooks, problem: null };
+}
+function parseEventGroups(harness, file, event, groups) {
+  if (!Array.isArray(groups)) return null;
+  const hooks = [];
+  for (const groupValue of groups) {
+    const group = asRecord(groupValue);
+    if (!group || !Array.isArray(group.hooks)) return null;
+    if (group.matcher !== void 0 && typeof group.matcher !== "string") return null;
+    const commands = handlerCommands(group.hooks);
+    if (commands === null) return null;
+    const matcher = typeof group.matcher === "string" ? group.matcher : null;
+    hooks.push(...commands.map((command) => ({ harness, file, event, matcher, command })));
+  }
+  return hooks;
+}
+function handlerCommands(handlers) {
+  const commands = [];
+  for (const handlerValue of handlers) {
+    const handler = asRecord(handlerValue);
+    if (!handler || typeof handler.type !== "string") return null;
+    if (handler.type !== "command") continue;
+    if (typeof handler.command !== "string") return null;
+    commands.push(handler.command);
+  }
+  return commands;
+}
+function unsupportedHookSyntax(harnesses, files) {
+  return harnesses.flatMap(
+    (harness) => harness.unsupported_hook_files.flatMap(({ path, pattern, reason }) => {
+      const file = files.find((candidate) => candidate.path === path);
+      if (!file || !new RegExp(pattern, "mu").test(file.text)) return [];
+      return [{ harness: harness.id, text: `${path}: ${reason}` }];
+    })
+  );
+}
+function hookCommandScript(harness, command) {
+  const trimmed = command.trim();
+  if (/\|\||&&|[;|&\n`<>]|\$\(/.test(trimmed)) {
+    return {
+      reason: /\|\|/.test(trimmed) ? "replaces or discards the script exit status" : "is compound or redirects output, so the script exit status may not reach the harness"
+    };
+  }
+  const tokens = shellWords(stripProjectDirPrefix(trimmed, harness.project_dir_variables));
+  if (!tokens) return { reason: "has quoting the scanner does not parse" };
+  if (tokens.some((token) => token.includes("$"))) {
+    return { reason: "uses a variable the scanner cannot resolve" };
+  }
+  const interpreter = /^(?:\/(?:usr\/)?bin\/)?(?:ba)?sh$/.test(tokens[0] ?? "");
+  const otherInterpreter = /^(?:python3?|node|tsx|ruby|perl|pwsh|deno|bun)$/.test(tokens[0] ?? "");
+  if (otherInterpreter) {
+    const script2 = (tokens[1] ?? "").replace(/^\.\//, "");
+    return isRepositoryRelativePath(script2) && !script2.startsWith("-") ? { script: script2, shell: false } : { reason: "does not name a script file" };
+  }
+  const path = interpreter ? tokens[1] : tokens[0];
+  if (!path || path.startsWith("-")) return { reason: "does not name a script file" };
+  const script = path.replace(/^\.\//, "");
+  if (!isRepositoryRelativePath(script) || !interpreter && !path.includes("/")) {
+    return { reason: "does not run a repository-relative script" };
+  }
+  return { script, shell: interpreter || /\.(?:ba)?sh$/i.test(script) };
+}
+function stripProjectDirPrefix(command, variables) {
+  let result2 = command;
+  for (const variable of variables) {
+    const prefix = new RegExp(String.raw`^"?\$(?:\{${variable}\}|${variable}\b)"?/`, "u");
+    result2 = result2.split(/\s+/).map((token) => token.replace(/^"(.*)"$/u, "$1").replace(prefix, "")).join(" ");
+  }
+  return result2;
+}
+function shellWords(command) {
+  const words = [];
+  for (const raw of command.split(/\s+/).filter(Boolean)) {
+    const quoted = /^(['"])(.*)\1$/u.exec(raw);
+    const word = quoted ? quoted[2] ?? "" : raw;
+    if (/['"]/.test(word)) return null;
+    words.push(word);
+  }
+  return words;
+}
+function isRepositoryRelativePath(path) {
+  if (path.length === 0 || path.startsWith("/") || path.startsWith("~")) return false;
+  return !path.split(/[\\/]+/).some((segment) => segment === ".." || segment === "");
+}
+function eventContract(hook) {
+  const contract = hook.harness.blocking_events.find(({ event }) => event === hook.event);
+  if (!contract) return null;
+  if (contract.matcher_must_cover_all && !matcherCoversAll(hook.matcher)) return null;
+  return contract;
+}
+function matcherCoversAll(matcher) {
+  return matcher === null || ["", "*", ".*"].includes(matcher.trim());
+}
+function shellScriptBlocking(harness, contract, text) {
+  const script = parseShell(text);
+  if (!script) return { unread: "has shell syntax this check does not read" };
+  const commands = inlinedCommands(script);
+  const exits = shellExits(commands);
+  const code = harness.blocking_exit_code;
+  if (exits.some(({ code: exitCode }) => exitCode === null)) {
+    return { reason: "exits with a computed status the scanner cannot read" };
+  }
+  const nonBlocking = exits.find(({ code: exitCode }) => exitCode !== 0 && exitCode !== code);
+  if (nonBlocking) {
+    return {
+      reason: `exits ${nonBlocking.code}, which ${harness.name} treats as a non-blocking error on ${contract.event}`
+    };
+  }
+  const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
+  if (blockingExits.length === 0) {
+    const decision = contract.json_decisions.find(
+      (candidate) => printsDecision(commands, candidate)
+    );
+    if (decision) return { method: `a structured "${decision.field}": "${decision.value}" output` };
+    const alternatives = contract.json_decisions.length > 0 ? " or a structured decision" : "";
+    return {
+      reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`
+    };
+  }
+  if (harness.exit_requires_stderr_reason && blockingExits.some((exit) => !reasonBefore(commands, exit))) {
+    return {
+      reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`
+    };
+  }
+  return { method: `exit ${code}${harness.exit_requires_stderr_reason ? " with a reason" : ""}` };
+}
+function shellExits(commands) {
+  return commands.flatMap((command, position) => {
+    const [name, status] = command.words;
+    const inProcess = command.before !== "|" && command.after !== "|" && command.after !== "&" && command.blocks.every(({ kind }) => kind !== "subshell");
+    if (name !== "exit" || !inProcess) return [];
+    const code = status !== void 0 && /^\d+$/u.test(status) ? Number(status) : null;
+    return [{ command, position, code }];
+  });
+}
+function printsDecision(commands, { field, value }) {
+  const quoted = new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, "u");
+  const jqObject = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, "u");
+  const variables = new Map(
+    commands.flatMap(({ assignments }) => assignments).map((assignment) => {
+      const split = assignment.indexOf("=");
+      return [assignment.slice(0, split), assignment.slice(split + 1)];
+    }).filter(([, assigned]) => quoted.test(assigned))
+  );
+  return commands.some((command) => {
+    const [name = "", ...rest] = command.words;
+    if (!["echo", "printf", "cat", "jq"].includes(name)) return false;
+    if (outputTarget(command) !== "stdout") return false;
+    const printed = [...rest, ...command.hereDocuments].join(" ").replace(/\$\{?(\w+)\}?/gu, (reference, variable) => {
+      return variables.get(variable) ?? reference;
+    });
+    return (name === "jq" ? jqObject : quoted).test(printed);
+  });
+}
+function reasonBefore(commands, { command, position }) {
+  const conditional = !runsUnconditionally(command);
+  const from = conditional ? listStart(commands, position) : 0;
+  return commands.slice(from, position).some((candidate) => {
+    if (outputTarget(candidate) !== "stderr") return false;
+    if (conditional) return candidate.after === "&&";
+    return runsUnconditionally(candidate) && sharesPath(candidate, command);
+  });
+}
+function listStart(commands, position) {
+  let start = position;
+  while (start > 0 && ["&&", "||"].includes(commands[start]?.before ?? "")) start -= 1;
+  return start;
+}
+function sharesPath(first, second) {
+  if (!first.blocks.every(({ id }, level) => second.blocks[level]?.id === id)) return false;
+  const inFunction = first.blocks.some(({ kind }) => kind === "function");
+  return inFunction || first.blocks.length === second.blocks.length;
+}
+function entryPathGaps(providers, harnesses, preflightScripts) {
+  const results = providers.flatMap(
+    (provider) => provider.files.map((file) => {
+      if (provider.id === "github-actions") {
+        return githubEntryPathGaps(file, harnesses, preflightScripts);
+      }
+      const problem = `${file.path} starts an agent through a CI provider this check does not parse`;
+      const starts = lineLaunches(file.text, harnesses).length > 0;
+      return { gaps: [], problems: starts ? [problem] : [] };
+    })
+  );
+  return {
+    gaps: results.flatMap(({ gaps }) => gaps),
+    problems: results.flatMap(({ problems }) => problems)
+  };
+}
+function githubEntryPathGaps(file, harnesses, preflightScripts) {
   let document;
   try {
     document = parse4(file.text, { maxAliasCount: 50 });
   } catch {
-    return { problem: `${file.path} is not valid YAML` };
+    return { gaps: [], problems: [`${file.path} is not valid YAML`] };
   }
-  const root = asRecord2(document) ?? {};
-  const jobs = /* @__PURE__ */ new Map();
-  for (const [jobId, job] of Object.entries(asRecord2(root.jobs) ?? {})) {
-    const record2 = asRecord2(job);
-    if (record2) jobs.set(jobId, record2);
+  const result2 = { gaps: [], problems: [] };
+  const workflow = asRecord(document) ?? {};
+  for (const [jobId, jobValue] of Object.entries(asRecord(workflow.jobs) ?? {})) {
+    const job = asRecord(jobValue) ?? {};
+    const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
+    const preflights = [];
+    steps.forEach((step, index) => {
+      const [launch] = stepLaunches(step, harnesses);
+      if (launch) {
+        const label = typeof step.name === "string" ? `step "${step.name.trim()}"` : `step ${index + 1}`;
+        const where = `${file.path} job ${jobId}, ${label}`;
+        judgeEntryStep(where, launch.harness.name, step, preflights, result2);
+      }
+      if (githubStepRunsPreflight(step, job, workflow, harnesses, preflightScripts)) {
+        preflights.push(step);
+      }
+    });
+  }
+  return result2;
+}
+function judgeEntryStep(where, harness, step, preflights, result2) {
+  if (preflights.length === 0) {
+    result2.gaps.push(`${where} starts ${harness} without running the preflight first`);
+    return;
+  }
+  const afterFailure = preflights.map((preflight) => conditionAfterFailure(step.if, preflight));
+  if (afterFailure.includes("skipped")) return;
+  if (afterFailure.includes("unknown")) {
+    result2.problems.push(
+      `${where} starts ${harness} under a condition this check cannot evaluate for a failed preflight`
+    );
+  } else {
+    result2.gaps.push(`${where} starts ${harness} even when the preflight fails`);
+  }
+}
+function conditionAfterFailure(condition, failed) {
+  const step = typeof failed.id === "string" ? `steps.${failed.id.toLowerCase()}` : null;
+  const results = new Set(step ? [`${step}.outcome`, `${step}.conclusion`] : []);
+  return evaluateCondition(condition, {
+    outcome: "failure",
+    value: (path) => results.has(path) ? "failure" : void 0
+  });
+}
+function githubStepRunsPreflight(step, job, workflow, harnesses, preflightScripts) {
+  if (step.if !== void 0) return false;
+  if (step["continue-on-error"] !== void 0 && step["continue-on-error"] !== false) return false;
+  const run = githubStepRun(step, job, workflow);
+  if (!run?.script || !run.atRoot) return false;
+  const commands = inlinedCommands(run.script);
+  return commands.some(
+    (command, position) => commandFailsStep(commands, position, run.failFast) && harnesses.some((harness) => {
+      const resolution = hookCommandScript(harness, command.text.replaceAll("\\\n", " "));
+      return "script" in resolution && preflightScripts.has(resolution.script);
+    })
+  );
+}
+function sessionConfirms(session, wired) {
+  return session.project_settings_trusted && wired.some(
+    ({ hook }) => (session.harness === void 0 || session.harness === hook.harness.id) && session.effective_hooks.some(
+      ({ event, command }) => event === hook.event && normalizedCommand(command) === normalizedCommand(hook.command)
+    )
+  );
+}
+function normalizedCommand(command) {
+  return command.trim().replace(/\s+/g, " ");
+}
+function wirePreflights(hooks, scripts, unread) {
+  const wired = [];
+  const notes = [];
+  const unsupported = [];
+  for (const hook of hooks) {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    if (!("script" in resolution)) continue;
+    const where = `${hook.event} hook in ${hook.file} runs ${resolution.script}`;
+    const contract = eventContract(hook);
+    if (!contract) {
+      notes.push(`${where}, but ${hook.harness.name} cannot block work on that hook`);
+      continue;
+    }
+    const text = scripts.get(resolution.script);
+    if (unread.has(resolution.script)) {
+      unsupported.push({ harness: hook.harness.id, text: `${where}, which is too large to read` });
+      continue;
+    }
+    if (text === void 0) {
+      notes.push(`${where}, which is not a tracked file`);
+      continue;
+    }
+    if (!resolution.shell) {
+      unsupported.push({
+        harness: hook.harness.id,
+        text: `${where}, a script language this check does not analyse`
+      });
+      continue;
+    }
+    const blocking = shellScriptBlocking(hook.harness, contract, text);
+    if ("unread" in blocking) {
+      unsupported.push({ harness: hook.harness.id, text: `${where}, which ${blocking.unread}` });
+      continue;
+    }
+    if ("reason" in blocking) {
+      notes.push(`${where}, which ${blocking.reason}`);
+      continue;
+    }
+    wired.push({ hook, script: resolution.script, method: blocking.method });
+  }
+  return { wired, notes, unsupported };
+}
+function neutralisedHookNotes(hooks) {
+  return hooks.flatMap((hook) => {
+    const resolution = hookCommandScript(hook.harness, hook.command);
+    if ("script" in resolution || !/\.(?:ba)?sh\b|scripts?\//u.test(hook.command)) return [];
+    return [`${hook.event} hook in ${hook.file} ${resolution.reason}`];
+  });
+}
+function unreadHookFiles({ harnesses, unread }) {
+  return harnesses.flatMap(
+    ({ id, hook_files: files, unsupported_hook_files: unsupported }) => [...files, ...unsupported].filter(({ path }) => unread?.has(path)).map(({ path }) => ({ harness: id, text: `${path} is too large to read` }))
+  );
+}
+function evaluateHarnessPreflight(input) {
+  const parsed = parseHarnessHooks(input.harnesses, input.hookFiles);
+  const { wired, notes, unsupported } = wirePreflights(
+    parsed.hooks,
+    input.scripts,
+    input.unread ?? /* @__PURE__ */ new Set()
+  );
+  const problems = [
+    ...parsed.problems,
+    ...unreadHookFiles(input),
+    ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles),
+    ...unsupported
+  ];
+  const references2 = [
+    .../* @__PURE__ */ new Set([...input.hookFiles.map(({ path }) => path), ...wired.map(({ script }) => script)])
+  ];
+  if (wired.length === 0) {
+    return {
+      status: problems.length > 0 ? "unknown" : "not_met",
+      summary: withNotes(
+        "No agent-harness hook runs a tracked preflight that can block work before it starts",
+        [...problems.map(({ text }) => text), ...neutralisedHookNotes(parsed.hooks), ...notes]
+      ),
+      references: references2
+    };
+  }
+  const wiredSummary = describeWired(wired);
+  const entry = entryPathGaps(
+    input.providers,
+    input.harnesses,
+    new Set(wired.map(({ script }) => script))
+  );
+  entry.problems.push(...input.unreadEntryPaths ?? []);
+  if (entry.gaps.length > 0 || entry.problems.length > 0) {
+    return {
+      status: entry.gaps.length > 0 ? "not_met" : "unknown",
+      summary: withNotes(`${wiredSummary}, but not every entry path runs it`, [
+        ...entry.gaps,
+        ...entry.problems
+      ]),
+      references: [...references2, ...entry.gaps.map((gap) => gap.split(" job ")[0] ?? gap)],
+      enforcement: "harness-enforced"
+    };
+  }
+  const unjudged = problems.filter(({ harness }) => !wired.some(({ hook }) => hook.harness.id === harness)).map(({ text }) => text);
+  return sessionResult(wired, wiredSummary, references2, unjudged, input);
+}
+function sessionResult(wired, wiredSummary, references2, unjudged, input) {
+  const sessions = input.sessions.filter(
+    ({ expires_at: expiresAt }) => new Date(expiresAt) >= input.now
+  );
+  const failing = sessions.filter((session) => !sessionConfirms(session, wired));
+  if (failing.length > 0) {
+    const paths = [...new Set(failing.map(({ entry_path: path }) => path))].join(", ");
+    return {
+      status: "not_met",
+      summary: `${wiredSummary}, but the agent-collected session evidence for ${paths} shows it was not trusted or did not run`,
+      references: references2,
+      enforcement: "harness-enforced"
+    };
+  }
+  if (unjudged.length > 0) {
+    return {
+      status: "unknown",
+      summary: withNotes(
+        `${wiredSummary}, but the hooks of another harness could not be read`,
+        unjudged
+      ),
+      references: references2,
+      enforcement: "harness-enforced"
+    };
+  }
+  if (sessions.length > 0) {
+    const confirmed = sessions.map(({ entry_path: path, expires_at: expires }) => `${path}, expires ${expires}`).join("; ");
+    return {
+      status: "met",
+      summary: `${wiredSummary}; agent-collected session evidence (${confirmed}) confirms the hook was trusted and ran. Harness-enforced: counts for session-level outcomes only, never as merge-gate or platform enforcement`,
+      references: references2,
+      enforcement: "harness-enforced",
+      confirmed_by: "agent-collected"
+    };
   }
   return {
-    workflow: {
-      path: file.path,
-      on: root.on,
-      triggers: workflowTriggers(root.on),
-      jobs,
-      serialised: root.concurrency !== void 0
-    }
+    status: "unknown",
+    summary: `${wiredSummary}. This is a declared default: committed project hooks take effect only after a local trust step, so it does not score until unexpired agent-collected session evidence confirms the effective hooks`,
+    references: references2,
+    enforcement: "harness-enforced"
   };
 }
-function workflowTriggers(value) {
-  if (typeof value === "string") return /* @__PURE__ */ new Set([value]);
-  if (Array.isArray(value)) {
-    return new Set(value.filter((event) => typeof event === "string"));
-  }
-  return new Set(Object.keys(asRecord2(value) ?? {}));
-}
-function effectiveTriggers(workflows) {
-  const resolved = /* @__PURE__ */ new Map();
-  const resolve5 = (workflow, visiting) => {
-    const known = resolved.get(workflow.path);
-    if (known) return known;
-    const events = new Set([...workflow.triggers].filter((event) => event !== "workflow_call"));
-    let unresolved = false;
-    if (workflow.triggers.has("workflow_call")) {
-      const callers = workflows.filter(
-        (caller) => caller.path !== workflow.path && !visiting.has(caller.path) && [...caller.jobs.values()].some(
-          ({ uses }) => typeof uses === "string" && uses.replace(/^[.$]\//u, "").split("@")[0] === workflow.path
-        )
-      );
-      if (callers.length === 0 && events.size === 0) unresolved = true;
-      for (const caller of callers) {
-        const inherited = resolve5(caller, /* @__PURE__ */ new Set([...visiting, workflow.path]));
-        inherited.events.forEach((event) => events.add(event));
-        unresolved ||= inherited.unresolved;
-      }
-    }
-    const entry = { events, unresolved };
-    resolved.set(workflow.path, entry);
-    return entry;
-  };
-  workflows.forEach((workflow) => resolve5(workflow, /* @__PURE__ */ new Set([workflow.path])));
-  return resolved;
-}
-function unparsedProviderLaunches(input) {
-  return input.providers.filter(({ id }) => id !== "github-actions").flatMap(({ files }) => files).filter(({ text }) => joinedLines(text).some((line) => launchMatch(line, input.harnesses))).map(({ path }) => `${path} starts an agent through a CI provider this check does not parse`);
+function describeWired(wired) {
+  const shown = wired.slice(0, describedPreflights).map(
+    ({ hook, script, method }) => `${hook.harness.name} runs ${script} on ${hook.event} (${hook.file}) and blocks on ${method}`
+  );
+  return shown.join("; ");
 }
 
 // src/ownership.ts
@@ -4371,6 +6380,9 @@ async function coveredPaths(context, patterns) {
   return entries.filter(({ dirent }) => !dirent.isDirectory()).map(({ path }) => path).filter((path) => context.includedPaths === null || context.includedPaths.has(path)).filter((path) => !context.excludedPaths.has(path)).sort();
 }
 async function readSearchableFiles(context, patterns, maxFilesPerPattern, preserveCase = false) {
+  return (await searchableFiles(context, patterns, maxFilesPerPattern, preserveCase)).files;
+}
+async function searchableFiles(context, patterns, maxFilesPerPattern, preserveCase = false) {
   const cache = searchableFileCache.get(context) ?? /* @__PURE__ */ new Map();
   searchableFileCache.set(context, cache);
   const key = JSON.stringify([patterns, maxFilesPerPattern ?? null, preserveCase]);
@@ -4380,43 +6392,68 @@ async function readSearchableFiles(context, patterns, maxFilesPerPattern, preser
   cache.set(key, read);
   return read;
 }
+async function trackedFiles(context, patterns) {
+  if (patterns.length === 0) return { files: [], unread: [] };
+  const { files, tooLarge, overCount } = await searchableFiles(context, patterns, void 0, true);
+  const sizes = await Promise.all(
+    overCount.map(async (path) => {
+      const file = await readableFile(context.metadata.root, path).catch(() => null);
+      return file ? [{ path, bytes: file.size }] : [];
+    })
+  );
+  return { files, unread: [...tooLarge, ...sizes.flat()] };
+}
+function trackedFilesAt(context, paths) {
+  return trackedFiles(
+    context,
+    paths.map((path) => fg2.escapePath(path))
+  );
+}
 function repositoryFileReader(context) {
-  const read = async (patterns) => patterns.length > 0 ? readSearchableFiles(context, patterns, void 0, true) : [];
   return {
-    matching: read,
-    exactly: async (paths) => read(paths.map((path) => fg2.escapePath(path)))
+    matching: async (patterns) => trackedFiles(context, patterns),
+    exactly: async (paths) => trackedFilesAt(context, paths)
   };
 }
 async function readSearchableFilesUncached(context, patterns, maxFilesPerPattern, preserveCase = false) {
   const root = context.metadata.root;
-  const paths = maxFilesPerPattern ? await prioritizedMatches(context, patterns, maxFilesPerPattern) : (await matches(context, patterns)).slice(0, maxContentFiles);
+  const matched = maxFilesPerPattern ? await prioritizedMatches(context, patterns, maxFilesPerPattern) : await matches(context, patterns);
   const files = [];
+  const tooLarge = [];
   const seenCanonicalPaths = /* @__PURE__ */ new Set();
   const readCandidate = (path, remainingBytes) => readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
-  for (const path of paths) {
+  for (const path of matched.slice(0, maxContentFiles)) {
     const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes);
     if (!candidate) continue;
+    if (candidate.text === null) {
+      tooLarge.push({ path, bytes: candidate.size });
+      continue;
+    }
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
   }
-  return files;
+  return { files, tooLarge, overCount: matched.slice(maxContentFiles) };
+}
+async function readableFile(root, path) {
+  const requestedPath = resolve3(root, path);
+  if ((await lstat(requestedPath)).isSymbolicLink()) return null;
+  const canonicalPath = await realpath2(requestedPath);
+  if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep2}`)) return null;
+  const metadata = await stat(canonicalPath);
+  if (!metadata.isFile() || metadata.size === 0) return null;
+  return { canonicalPath, size: metadata.size };
 }
 async function readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes) {
   try {
-    const requestedPath = resolve3(root, path);
-    if ((await lstat(requestedPath)).isSymbolicLink()) return null;
-    const canonicalPath = await realpath2(requestedPath);
-    if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep2}`)) return null;
-    if (seenCanonicalPaths.has(canonicalPath)) return null;
-    const metadata = await stat(canonicalPath);
-    if (!metadata.isFile() || metadata.size === 0 || metadata.size > maxContentFileBytes)
-      return null;
-    if (metadata.size > remainingBytes) return null;
+    const file = await readableFile(root, path);
+    if (!file || seenCanonicalPaths.has(file.canonicalPath)) return null;
+    const { canonicalPath, size } = file;
+    if (size > Math.min(maxContentFileBytes, remainingBytes)) return { size, text: null };
     const rawText = await readFile2(canonicalPath, "utf8");
     if (isGeneratedAssessment(rawText)) return null;
     seenCanonicalPaths.add(canonicalPath);
-    return { size: metadata.size, text: preserveCase ? rawText : rawText.toLowerCase() };
+    return { size, text: preserveCase ? rawText : rawText.toLowerCase() };
   } catch {
     return null;
   }
@@ -4909,7 +6946,7 @@ function recordCiExclusion(sink, reason, location, invocations) {
   sink.exclusions.push({ reason, location: `${sink.path}: ${location}`, invocations });
 }
 function githubPotentialStepInvocations(stepValue, executionGroup) {
-  const step = asRecord3(stepValue);
+  const step = asRecord2(stepValue);
   if (!step || githubCheckoutDisposition(step)) return [];
   const invocations = [];
   if (typeof step.uses === "string") {
@@ -4921,7 +6958,7 @@ function githubPotentialStepInvocations(stepValue, executionGroup) {
   return invocations;
 }
 function githubPotentialJobInvocations(jobValue, executionGroup) {
-  const job = asRecord3(jobValue);
+  const job = asRecord2(jobValue);
   if (!job) return [];
   return asArray(job.steps).flatMap((step) => githubPotentialStepInvocations(step, executionGroup));
 }
@@ -4953,8 +6990,8 @@ async function repositoryCommandBindings(context, tools) {
   );
   if (!packageFile) return { availableCommandPaths, commandSources, packageScripts: /* @__PURE__ */ new Map() };
   try {
-    const document = asRecord3(JSON.parse(packageFile.text));
-    const scripts = asRecord3(document?.scripts);
+    const document = asRecord2(JSON.parse(packageFile.text));
+    const scripts = asRecord2(document?.scripts);
     return {
       availableCommandPaths,
       commandSources,
@@ -4974,7 +7011,7 @@ function normalizeCommandPath(value) {
 }
 function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGithubCiOptions) {
   try {
-    const document = asRecord3(parse5(text, { maxAliasCount: 50 }));
+    const document = asRecord2(parse5(text, { maxAliasCount: 50 }));
     if (!document) return [];
     if (provider === "github-actions") {
       return githubIntegrationInvocations(document, sink, githubOptions);
@@ -4986,7 +7023,7 @@ function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGit
   }
 }
 function githubIntegrationInvocations(document, sink, options = emptyGithubCiOptions) {
-  const jobs = asRecord3(document.jobs);
+  const jobs = asRecord2(document.jobs);
   const potentialWorkflowInvocations = () => Object.entries(jobs ?? {}).flatMap(
     ([name, job]) => githubPotentialJobInvocations(job, `github:${name}`)
   );
@@ -5006,7 +7043,7 @@ function githubIntegrationInvocations(document, sink, options = emptyGithubCiOpt
   );
 }
 function githubJobInvocations(value, parentEvents, workflowDefaults, executionGroup, sink, jobName = executionGroup, options = emptyGithubCiOptions) {
-  const job = asRecord3(value);
+  const job = asRecord2(value);
   if (!job) return [];
   const jobLocation = `job ${jobName}`;
   const excludeJob = (reason) => {
@@ -5030,7 +7067,7 @@ function githubJobInvocations(value, parentEvents, workflowDefaults, executionGr
   const checkoutEvents = /* @__PURE__ */ new Set();
   const priorSteps = /* @__PURE__ */ new Map();
   return steps.flatMap((stepValue, stepIndex) => {
-    const step = asRecord3(stepValue);
+    const step = asRecord2(stepValue);
     if (!step) return [];
     const cacheGuard = githubCacheMissGuard(step.if, priorSteps, options, events);
     const condition = cacheGuard === "qualified" ? { certain: true, events: new Set(events) } : githubConditionEvents(step.if, events);
@@ -5097,7 +7134,7 @@ function githubCheckoutDisposition(step) {
   if (!/^actions\/checkout@[^@\s]+$/i.test(step.uses.trim())) return null;
   if (step.run !== void 0) return "replace";
   if (step.with === void 0) return "target";
-  const inputs = asRecord3(step.with);
+  const inputs = asRecord2(step.with);
   if (!inputs) return "replace";
   if (Object.hasOwn(inputs, "path")) {
     return githubCheckoutPathIsSeparate(inputs.path) ? "preserve" : "replace";
@@ -5114,29 +7151,12 @@ function githubCheckoutPathIsSeparate(value) {
   }
   return !normalized.split(/[\\/]+/).includes("..");
 }
-function githubRunDefaults(value) {
-  if (value === void 0) return { shell: void 0, valid: true, workingDirectory: void 0 };
-  const defaults = asRecord3(value);
-  if (!defaults) return { shell: void 0, valid: false, workingDirectory: void 0 };
-  if (defaults.run === void 0) {
-    return { shell: void 0, valid: true, workingDirectory: void 0 };
-  }
-  const run = asRecord3(defaults.run);
-  return run ? { shell: run.shell, valid: true, workingDirectory: run["working-directory"] } : { shell: void 0, valid: false, workingDirectory: void 0 };
-}
-function mergeGithubRunDefaults(workflow, job) {
-  return {
-    valid: workflow.valid && job.valid,
-    shell: job.shell ?? workflow.shell,
-    workingDirectory: job.workingDirectory ?? workflow.workingDirectory
-  };
-}
 function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, runner, executionGroup, events, excludeCommand) {
-  const step = asRecord3(value);
+  const step = asRecord2(value);
   if (!step || isDisabledCiNode(step)) return [];
   if (step.uses !== void 0 && step.run !== void 0) return [];
   const baseAction = invocationFromField(step, "uses", "action", executionGroup);
-  const actionInputs = asRecord3(step.with);
+  const actionInputs = asRecord2(step.with);
   const action = baseAction && actionInputs ? { ...baseAction, inputs: actionInputs } : baseAction;
   const shell = githubShellSemantics(step.shell ?? defaultShell, runner);
   const atRoot = githubWorkingDirectoryIsRoot(step["working-directory"] ?? defaultWorkingDirectory);
@@ -5156,37 +7176,6 @@ function githubStepInvocations(value, defaultWorkingDirectory, defaultShell, run
     }))
   );
 }
-function githubShellSemantics(value, runner) {
-  if (value === void 0) {
-    return githubRunnerUsesFailFastDefaultShell(runner) ? { failFast: true, supported: true } : { failFast: false, supported: false };
-  }
-  if (typeof value !== "string") return { failFast: false, supported: false };
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, " ");
-  if (["bash", "sh"].includes(normalized)) return { failFast: true, supported: true };
-  if (["bash {0}", "sh {0}"].includes(normalized)) {
-    return { failFast: false, supported: true };
-  }
-  return { failFast: false, supported: false };
-}
-function githubRunnerUsesFailFastDefaultShell(value) {
-  const labels = (Array.isArray(value) ? value : [value]).filter(
-    (label) => typeof label === "string"
-  );
-  if (labels.length === 0 || labels.some((label) => label.includes("${{"))) return false;
-  const normalized = labels.map((label) => label.trim().toLowerCase());
-  if (normalized.some((label) => label.includes("windows"))) return false;
-  return normalized.some(
-    (label) => ["ubuntu", "linux", "macos"].some((operatingSystem) => label.includes(operatingSystem))
-  );
-}
-function githubWorkingDirectoryIsRoot(value) {
-  if (value === void 0) return true;
-  if (typeof value !== "string") return false;
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, "");
-  return [".", "./", "${{github.workspace}}", "$github_workspace", "${github_workspace}"].includes(
-    normalized
-  );
-}
 function invocationFromField(node, field, kind, executionGroup, failFast) {
   const value = node[field];
   return typeof value === "string" ? {
@@ -5200,7 +7189,7 @@ function gitlabIntegrationInvocations(document) {
   if (document.include !== void 0) return [];
   if (document.before_script !== void 0) return [];
   if (!validGitlabWorkflowShape(document.workflow)) return [];
-  const workflow = asRecord3(document.workflow);
+  const workflow = asRecord2(document.workflow);
   const hasWorkflowRules = asArray(workflow?.rules).length > 0;
   const workflowAllowsMergeRequests = hasGitlabMergeRequestRule(workflow?.rules);
   if (hasWorkflowRules && !workflowAllowsMergeRequests) return [];
@@ -5211,12 +7200,12 @@ function gitlabIntegrationInvocations(document) {
 }
 function validGitlabWorkflowShape(value) {
   if (value === void 0) return true;
-  const workflow = asRecord3(value);
+  const workflow = asRecord2(value);
   return workflow !== null && (workflow.rules === void 0 || Array.isArray(workflow.rules));
 }
 function gitlabJobInvocations(name, value, workflowAllowsMergeRequests, globalVariables) {
   if (name.startsWith(".") || gitlabReservedKeys.has(name)) return [];
-  const job = asRecord3(value);
+  const job = asRecord2(value);
   if (!job || isDisabledCiNode(job)) return [];
   if (job.rules !== void 0 && !Array.isArray(job.rules)) return [];
   if (job.before_script !== void 0 || job.extends !== void 0 || job.inherit !== void 0 || job.except !== void 0) {
@@ -5237,8 +7226,8 @@ function isSupportedBlockingGitlabWhen(value) {
   return value === void 0 || typeof value === "string" && ["always", "on_success"].includes(value.toLowerCase());
 }
 function gitlabRepositoryAvailable(globalValue, jobValue) {
-  const globalVariables = asRecord3(globalValue);
-  const jobVariables = asRecord3(jobValue);
+  const globalVariables = asRecord2(globalValue);
+  const jobVariables = asRecord2(jobValue);
   const strategy = effectiveCiVariable(jobVariables, globalVariables, "GIT_STRATEGY");
   const checkout = effectiveCiVariable(jobVariables, globalVariables, "GIT_CHECKOUT");
   if (checkout === false || typeof checkout === "string" && checkout.toLowerCase() === "false") {
@@ -5258,7 +7247,7 @@ function effectiveCiVariable(primary, fallback, name) {
 }
 function hasRiskyGitlabDefaults(value) {
   if (value === void 0) return false;
-  const defaults = asRecord3(value);
+  const defaults = asRecord2(value);
   if (!defaults) return true;
   if (Object.hasOwn(defaults, "allow_failure") && defaults.allow_failure !== false) return true;
   return ["before_script", "except", "only", "rules", "script", "when"].some(
@@ -5286,7 +7275,7 @@ function collectAzureInvocations(node, kind, executionGroup) {
 }
 function azureChildInvocations(value, kind, parentGroup) {
   return asArray(value).flatMap((childValue, index) => {
-    const child = asRecord3(childValue);
+    const child = asRecord2(childValue);
     return child ? collectAzureInvocations(child, kind, `${parentGroup}:${kind}-${index}`) : [];
   });
 }
@@ -5328,11 +7317,11 @@ function azureWorkingDirectoryIsRoot(value) {
 function azureStepsInvocations(value, executionGroup) {
   const steps = asArray(value);
   let repositoryAvailable = !steps.some((stepValue) => {
-    const step = asRecord3(stepValue);
+    const step = asRecord2(stepValue);
     return step !== null && Object.hasOwn(step, "checkout");
   });
   return steps.flatMap((stepValue) => {
-    const step = asRecord3(stepValue);
+    const step = asRecord2(stepValue);
     if (!step) return [];
     const condition = azurePullRequestCondition(step.condition);
     if (Object.hasOwn(step, "checkout")) {
@@ -5351,14 +7340,14 @@ function hasNamedTrigger(value, names) {
   if (Array.isArray(value)) {
     return value.some((entry) => typeof entry === "string" && names.includes(entry.toLowerCase()));
   }
-  const record2 = asRecord3(value);
+  const record2 = asRecord2(value);
   if (!record2) return false;
   if (names.some((name) => Object.hasOwn(record2, name))) return true;
   return Object.hasOwn(record2, "refs") && hasNamedTrigger(record2.refs, names);
 }
 function hasUnconditionallyNamedTrigger(value, names) {
   if (typeof value === "string" || Array.isArray(value)) return hasNamedTrigger(value, names);
-  const record2 = asRecord3(value);
+  const record2 = asRecord2(value);
   if (!record2 || Object.keys(record2).some((key) => key !== "refs")) return false;
   return hasNamedTrigger(record2.refs, names);
 }
@@ -5369,11 +7358,11 @@ function githubIntegrationTriggers(value) {
 }
 function githubTriggerAllowsIntegration(value, name) {
   if (typeof value === "string" || Array.isArray(value)) return hasNamedTrigger(value, [name]);
-  const triggers = asRecord3(value);
+  const triggers = asRecord2(value);
   if (!triggers || !Object.hasOwn(triggers, name)) return false;
   const configuration = triggers[name];
   if (configuration === null || configuration === void 0) return true;
-  const trigger = asRecord3(configuration);
+  const trigger = asRecord2(configuration);
   if (!trigger) return false;
   if (["paths", "paths-ignore"].some((key) => Object.hasOwn(trigger, key))) return false;
   if (trigger.types === void 0) return true;
@@ -5393,7 +7382,7 @@ function githubCacheMissGuard(value, priorSteps, options, events) {
   const prior = priorSteps.get(stepId);
   if (!prior?.unconditional || typeof prior.step.uses !== "string") return "unqualified";
   const identity = actionIdentity(prior.step.uses);
-  const inputs = asRecord3(prior.step.with);
+  const inputs = asRecord2(prior.step.with);
   if (!inputs) return "unqualified";
   const qualifies = options.cacheGuards.filter(
     ({ action, hit_output: hitOutput }) => action.toLowerCase() === identity && hitOutput.toLowerCase() === output.toLowerCase()
@@ -5491,7 +7480,7 @@ function hasGitlabMergeRequestRule(value) {
   return false;
 }
 function gitlabMergeRequestRuleDisposition(value) {
-  const rule = asRecord3(value);
+  const rule = asRecord2(value);
   if (!rule || Object.keys(rule).some((key) => !supportedGitlabRuleKeys.has(key))) {
     return "unsupported";
   }
@@ -5518,10 +7507,10 @@ function hasAzurePullRequestTrigger(value) {
   if (value === false || value === null || value === void 0) return false;
   if (typeof value === "string") return !["none", "false"].includes(value.toLowerCase());
   if (Array.isArray(value)) return value.length > 0;
-  const trigger = asRecord3(value);
+  const trigger = asRecord2(value);
   if (!trigger) return false;
   if (Object.hasOwn(trigger, "paths")) return false;
-  const branches = asRecord3(trigger.branches);
+  const branches = asRecord2(trigger.branches);
   if (!branches) return true;
   const include = stringValues(branches.include).map((branch) => branch.toLowerCase());
   const exclude = stringValues(branches.exclude).map((branch) => branch.toLowerCase());
@@ -5902,13 +7891,13 @@ function braceDelimitedFunctionBlocks(lines, javascript) {
   for (let start = 0; start < lines.length; start += 1) {
     const name = sourceFunctionName(lines[start] ?? "", javascript);
     if (!name) continue;
-    let depth = unquotedBraceDelta2(lines[start] ?? "");
+    let depth = unquotedBraceDelta(lines[start] ?? "");
     if (depth <= 0) {
       blocks.push({ end: start, name, start });
       continue;
     }
     for (let end = start + 1; end < lines.length; end += 1) {
-      depth += unquotedBraceDelta2(lines[end] ?? "");
+      depth += unquotedBraceDelta(lines[end] ?? "");
       if (depth > 0) continue;
       blocks.push({ end, name, start });
       break;
@@ -5935,7 +7924,7 @@ function shellFunctionName(line) {
   const name = declaration.slice(0, parentheses).trim();
   return /^[a-z_][a-z0-9_]*$/i.test(name) ? name : null;
 }
-function unquotedBraceDelta2(line) {
+function unquotedBraceDelta(line) {
   const quoted = sourceQuotedIndices(line);
   let delta = 0;
   for (let index = 0; index < line.length; index += 1) {
@@ -6229,7 +8218,7 @@ function stringValues(value) {
   if (typeof value === "string") return [value];
   return asArray(value).filter((entry) => typeof entry === "string");
 }
-function asRecord3(value) {
+function asRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 function asArray(value) {
@@ -6449,24 +8438,23 @@ async function evaluateHarnessConfig(context, check, supplement) {
       []
     );
   }
-  const read = async (paths) => paths.length === 0 ? [] : readSearchableFiles(
-    context,
-    paths.map((path) => fg2.escapePath(path)),
-    void 0,
-    true
-  );
+  const unreadProviderFiles = [];
   const providers = await Promise.all(
-    check.providers.map(async ({ id, files }) => ({
-      id,
-      files: await readSearchableFiles(context, files, void 0, true)
-    }))
+    check.providers.map(async ({ id, files: patterns }) => {
+      const { files, unread } = await trackedFiles(context, patterns);
+      unreadProviderFiles.push(...unread);
+      return { id, files };
+    })
   );
+  const unreadEntryPaths = unreadProviderFiles.map(unreadNote);
   if (check.facet === "run-caps") {
     const scriptPaths2 = runCapScriptPaths(providers, check.run_cap_harnesses);
+    const scripts2 = await trackedFilesAt(context, scriptPaths2);
     const outcome2 = evaluateRunCaps({
       harnesses: check.run_cap_harnesses,
       providers,
-      scripts: new Map((await read(scriptPaths2)).map(({ path, text }) => [path, text])),
+      scripts: new Map(scripts2.files.map(({ path, text }) => [path, text])),
+      unread: [...unreadEntryPaths, ...scripts2.unread.map(unreadNote)],
       roundTerms: check.round_terms,
       decisionTerms: check.decision_terms
     });
@@ -6475,25 +8463,29 @@ async function evaluateHarnessConfig(context, check, supplement) {
       ...outcome2.enforcement ? { enforcement: outcome2.enforcement } : {}
     };
   }
-  const hookFiles = await read(
+  const hookFiles = await trackedFilesAt(
+    context,
     check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path))
   );
-  const unsupportedFiles = await read(
+  const unsupportedFiles = await trackedFilesAt(
+    context,
     check.harnesses.flatMap(({ unsupported_hook_files: files }) => files.map(({ path }) => path))
   );
-  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles).hooks.flatMap((hook) => {
+  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles.files).hooks.flatMap((hook) => {
     const resolution = hookCommandScript(hook.harness, hook.command);
     return "script" in resolution ? [resolution.script] : [];
   });
-  const scripts = new Map(
-    (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text])
-  );
+  const scripts = await trackedFilesAt(context, [...new Set(scriptPaths)]);
   const outcome = evaluateHarnessPreflight({
     harnesses: check.harnesses,
-    hookFiles,
-    unsupportedFiles,
-    scripts,
+    hookFiles: hookFiles.files,
+    unsupportedFiles: unsupportedFiles.files,
+    scripts: new Map(scripts.files.map(({ path, text }) => [path, text])),
     providers,
+    unread: new Set(
+      [hookFiles, unsupportedFiles, scripts].flatMap(({ unread }) => unread).map(({ path }) => path)
+    ),
+    unreadEntryPaths,
     sessions: supplement.sessions,
     now: supplement.now
   });
@@ -6536,14 +8528,13 @@ async function evaluateCheck(context, check, controlId, supplement) {
 async function readPermissionRuleFiles(context, check) {
   const files = await Promise.all(
     check.permission_harnesses.flatMap(
-      (harness) => harness.rule_files.map(
-        async ({ pattern, format }) => (await readSearchableFiles(context, [pattern], void 0, true)).map(({ path, text }) => ({
-          harness,
-          format,
-          path,
-          text
-        }))
-      )
+      (harness) => harness.rule_files.map(async ({ pattern, format }) => {
+        const matching = await trackedFiles(context, [pattern]);
+        return [
+          ...matching.files.map(({ path, text }) => ({ harness, format, path, text })),
+          ...matching.unread.map(({ path }) => ({ harness, format, path, text: null }))
+        ];
+      })
     )
   );
   return files.flat();
@@ -6735,7 +8726,9 @@ function platformRecordResolution(control, evidence, attestation, agentEvidence)
   const confidence = record2.confirmed_by ?? "none";
   if (record2.status === "not_met") return { confidence, status: "not_met" };
   if (control.evidence.length === 1) return { confidence, status: "met" };
-  return supplementalResolution(attestation, agentEvidence) ?? { confidence: "none", status: "unknown" };
+  const claimed = supplementalResolution(attestation, agentEvidence);
+  if (claimed?.status !== "met") return claimed ?? { confidence: "none", status: "unknown" };
+  return confidence === "attested" ? { confidence, status: "met" } : claimed;
 }
 function resolveControl(control, evidence, attestation, agentEvidence) {
   const recorded = platformRecordResolution(control, evidence, attestation, agentEvidence);
@@ -6788,549 +8781,6 @@ async function evaluateControl(context, control, attestations, agentClaim, now =
     agent_evidence: agentEvidence,
     attestation,
     remediation: control.remediation
-  };
-}
-
-// src/draftchecks.ts
-var pullRequestEvents = ["pull_request", "pull_request_target"];
-var defaultActivityTypes = ["opened", "reopened", "synchronize"];
-var runsRegardlessOfNeeds = /\b(?:always|cancelled|failure)\s*\(\s*\)/;
-function draftSkippedChecks(files, requiredChecks) {
-  const report = { issues: [], others: [], references: [], problems: [] };
-  for (const file of files) {
-    const parsed = parseWorkflow(file);
-    if ("problem" in parsed) {
-      report.problems.push(parsed.problem);
-      continue;
-    }
-    const { workflow } = parsed;
-    if (!pullRequestEvents.some((event) => workflow.triggers.has(event))) continue;
-    addSkippedJobs(report, file.path, workflow, requiredChecks);
-  }
-  return report;
-}
-function addSkippedJobs(report, path, workflow, requiredChecks) {
-  const types = activityTypes(workflow);
-  const restart = types.includes("ready_for_review") ? "" : ", and leaving draft does not start it";
-  for (const [jobId, job] of workflow.jobs) {
-    const reason = skipReason(workflow, jobId, types, /* @__PURE__ */ new Set());
-    if (reason === null) continue;
-    const required = requiredChecks.filter((check) => producesCheck(jobId, job, check));
-    const label = `${path} job "${jobId}" ${reason}${restart}`;
-    if (required.length === 0) {
-      report.others.push(label);
-    } else {
-      report.issues.push(`required check ${required.join(", ")}: ${label}`);
-      report.references.push(path);
-    }
-  }
-}
-function activityTypes(workflow) {
-  const events = asRecord2(workflow.on);
-  const declared = pullRequestEvents.flatMap((event) => {
-    if (!workflow.triggers.has(event)) return [];
-    const types = asRecord2(events?.[event])?.types;
-    if (typeof types === "string") return [types];
-    return Array.isArray(types) ? types.map(String) : defaultActivityTypes;
-  });
-  return [...new Set(declared)];
-}
-function skipReason(workflow, jobId, types, visiting) {
-  if (!types.includes("opened") && !types.includes("synchronize")) {
-    return "does not start when a pull request is opened or updated";
-  }
-  const job = workflow.jobs.get(jobId);
-  if (!job || visiting.has(jobId)) return null;
-  const condition = typeof job.if === "string" ? job.if : "";
-  if (excludesDrafts(condition)) return "skips draft pull requests";
-  if (runsRegardlessOfNeeds.test(condition)) return null;
-  const skipped = jobNeeds(job).find(
-    (needed) => skipReason(workflow, needed, types, /* @__PURE__ */ new Set([...visiting, jobId])) !== null
-  );
-  return skipped === void 0 ? null : `needs job "${skipped}", which skips draft pull requests`;
-}
-function excludesDrafts(condition) {
-  const expression = condition.replace(/\s+/g, " ");
-  const draft = String.raw`github\.event\.pull_request\.draft`;
-  return [
-    String.raw`!\s*\(?\s*${draft}\b`,
-    String.raw`${draft}\s*==\s*'?false\b`,
-    String.raw`${draft}\s*!=\s*'?true\b`,
-    String.raw`\bfalse'?\s*==\s*${draft}\b`
-  ].some((pattern) => new RegExp(pattern).test(expression));
-}
-function producesCheck(jobId, job, check) {
-  const name = typeof job.name === "string" && job.name.trim() !== "" ? job.name.trim() : jobId;
-  const pattern = name.replace(/\$\{\{.*?\}\}/g, "*");
-  return [pattern, `${pattern} (*)`, `${pattern} / *`].some(
-    (candidate) => wildcardMatch(candidate, check)
-  );
-}
-
-// src/guidance.ts
-import { posix } from "path";
-function guidanceOverLimit(limits, files, settings) {
-  const observation = { issues: [], references: [], problems: [] };
-  for (const limit of limits) {
-    const { maximum, problem } = effectiveLimit(limit, settings);
-    if (problem) observation.problems.push(problem);
-    const byDirectory = /* @__PURE__ */ new Map();
-    for (const name of [...limit.file_names].reverse()) {
-      for (const file of files.filter(({ path }) => posix.basename(path) === name)) {
-        byDirectory.set(posix.dirname(file.path), file);
-      }
-    }
-    const chains = [...byDirectory.keys()].map(
-      (directory) => ancestorDirectories(directory).flatMap((ancestor) => byDirectory.get(ancestor) ?? [])
-    ).map((chain) => ({ chain, bytes: chain.reduce((total, { bytes }) => total + bytes, 0) })).filter(({ bytes }) => bytes > maximum);
-    const shortest = chains.filter(
-      ({ chain }) => !chains.some(
-        (other) => other.chain.length < chain.length && other.chain.every((file) => chain.includes(file))
-      )
-    );
-    for (const { chain, bytes } of shortest) {
-      const paths = chain.map(({ path }) => path);
-      observation.issues.push(
-        `${paths.join(" + ")} total ${bytes} bytes, and ${limit.name} loads at most ${maximum}`
-      );
-      observation.references.push(...paths);
-    }
-  }
-  return observation;
-}
-function effectiveLimit(limit, settings) {
-  const setting = limit.limit_setting;
-  const text = setting ? settings.get(setting.path) : void 0;
-  if (!setting || text === void 0) return { maximum: limit.max_bytes, problem: null };
-  const parsed = parseSettings(text, setting.format);
-  if (!parsed) {
-    return {
-      maximum: limit.max_bytes,
-      problem: `${setting.path} was not read, so the ${limit.name} default limit was used`
-    };
-  }
-  const configured = parsed[setting.key];
-  const valid = typeof configured === "number" && Number.isInteger(configured) && configured >= 0;
-  return { maximum: valid ? configured : limit.max_bytes, problem: null };
-}
-function ancestorDirectories(directory) {
-  if (directory === ".") return ["."];
-  const parts = directory.split("/");
-  return [".", ...parts.map((_, index) => parts.slice(0, index + 1).join("/"))];
-}
-function proseOnlyPointers(entries, canonicalGuidance, files) {
-  const observation = { issues: [], references: [], problems: [] };
-  const byPath = new Map(files.map((file) => [file.path, file]));
-  const directories = [...new Set(files.map(({ path }) => posix.dirname(path)))].sort(
-    (left, right) => left.localeCompare(right)
-  );
-  for (const entry of entries) {
-    for (const directory of directories) {
-      const canonical = canonicalGuidance.map((path) => posix.join(directory, path)).filter((path) => byPath.has(path));
-      const present = entry.entry_files.flatMap(
-        (path) => byPath.get(posix.join(directory, path)) ?? []
-      );
-      const loaded = new Set(
-        present.flatMap((file) => [...importedPaths(file, byPath, entry.max_import_depth)])
-      );
-      for (const file of present) {
-        const unloaded = canonical.filter(
-          (path) => path !== file.path && !loaded.has(path) && namesPath(file, path)
-        );
-        for (const path of unloaded) {
-          observation.issues.push(
-            `${file.path} names ${path} without importing it, so ${entry.name} does not load it`
-          );
-          observation.references.push(file.path);
-        }
-      }
-    }
-  }
-  return observation;
-}
-function namesPath(file, target) {
-  const relative2 = posix.relative(posix.dirname(file.path), target);
-  return [relative2, target].some((name) => {
-    let index = file.text.indexOf(name);
-    while (index >= 0) {
-      const before = file.text.slice(0, index).replace(/\.\/$/, "");
-      if (!/[\w./-]$/.test(before)) return true;
-      index = file.text.indexOf(name, index + 1);
-    }
-    return false;
-  });
-}
-function importedFilePaths(file) {
-  return importTargets(file.text).map((target) => posix.normalize(posix.join(posix.dirname(file.path), target))).filter((path) => !path.startsWith("../"));
-}
-function importedPaths(start, files, maxDepth) {
-  const seen = /* @__PURE__ */ new Set();
-  let current = [start];
-  for (let depth = 0; depth < maxDepth && current.length > 0; depth += 1) {
-    const next = [];
-    for (const file of current) {
-      for (const path of importedFilePaths(file)) {
-        if (seen.has(path)) continue;
-        seen.add(path);
-        const imported = files.get(path);
-        if (imported) next.push(imported);
-      }
-    }
-    current = next;
-  }
-  return seen;
-}
-function importTargets(text) {
-  const visible = withoutComments(withoutFences(text)).replace(/(`+)[^`]+\1/g, " ");
-  return [...visible.matchAll(/(?:^|\s)@((?:\\ |[^\s\\])+)/g)].map((match) => withoutTrailingPunctuation((match[1] ?? "").replaceAll(String.raw`\ `, " "))).filter((target) => target !== "" && !target.startsWith("/") && !target.startsWith("~"));
-}
-function withoutComments(text) {
-  const kept = [];
-  let position = 0;
-  while (position < text.length) {
-    const start = text.indexOf("<!--", position);
-    const end = start < 0 ? -1 : text.indexOf("-->", start + 4);
-    if (end < 0) break;
-    kept.push(text.slice(position, start));
-    position = end + 3;
-  }
-  return [...kept, text.slice(position)].join(" ");
-}
-function withoutTrailingPunctuation(target) {
-  let end = target.length;
-  while (end > 0 && "),.:;".includes(target.charAt(end - 1))) end -= 1;
-  return target.slice(0, end);
-}
-function withoutFences(text) {
-  let fence = null;
-  const kept = [];
-  for (const line of text.split(/\r?\n/)) {
-    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence !== null) {
-      if (marker?.startsWith(fence)) fence = null;
-    } else if (marker) {
-      fence = marker;
-    } else {
-      kept.push(line);
-    }
-  }
-  return kept.join("\n");
-}
-
-// src/toolservers.ts
-var commandKeys = /* @__PURE__ */ new Set(["command", "args", "cmd"]);
-var variableNameKeys = /* @__PURE__ */ new Set(["bearer_token_env_var", "env_http_headers", "env_vars"]);
-var secretWords = /* @__PURE__ */ new Set([
-  "apikey",
-  "auth",
-  "authorization",
-  "credential",
-  "credentials",
-  "passwd",
-  "password",
-  "pat",
-  "secret",
-  "token"
-]);
-var keyQualifiers = /* @__PURE__ */ new Set(["access", "api", "auth", "encryption", "private", "secret"]);
-var minSecretLength = 8;
-function inspectToolServers(sources, launchers) {
-  const report = { servers: 0, issues: [], problems: [] };
-  for (const { path, text, definition } of sources) {
-    const settings = parseSettings(text, definition.format);
-    if (!settings) {
-      report.problems.push(`${path} is not valid ${definition.format.toUpperCase()}`);
-      continue;
-    }
-    const servers = asRecord2(settings[definition.servers_key]);
-    for (const [name, value] of Object.entries(servers ?? {})) {
-      const server = asRecord2(value);
-      if (!server) continue;
-      report.servers += 1;
-      const label = `${path} server "${name}"`;
-      const unpinned = unpinnedPackage(commandTokens(server), launchers);
-      if (unpinned) report.issues.push(`${label} runs ${unpinned}`);
-      for (const key of new Set(inlineSecretKeys(server))) {
-        report.issues.push(`${label} carries an inline secret in ${key}`);
-      }
-    }
-  }
-  return report;
-}
-function commandTokens(server) {
-  const command = server.command ?? server.cmd;
-  const parts = Array.isArray(command) ? command : [command];
-  const args = Array.isArray(server.args) ? server.args : [];
-  const tokens = [...parts, ...args].filter((part) => typeof part === "string");
-  const [first = "", ...rest] = tokens;
-  return /\s/.test(first.trim()) && rest.length === 0 ? first.trim().split(/\s+/) : tokens;
-}
-function unpinnedPackage(tokens, launchers) {
-  const command = unwrappedCommand(tokens);
-  const executable = executableName(command[0] ?? "");
-  for (const launcher of launchers) {
-    if (launcher.executable !== executable) continue;
-    const start = 1 + launcher.subcommands.length;
-    const subcommands = command.slice(1, start);
-    if (subcommands.join(" ") !== launcher.subcommands.join(" ")) continue;
-    const name = [executable, ...launcher.subcommands].join(" ");
-    const packages = launchedPackages(command.slice(start), launcher);
-    const unpinned = packages.find((spec) => !isPinned(spec, launcher.ecosystem));
-    return unpinned === void 0 ? null : `an unpinned package through ${name}`;
-  }
-  return null;
-}
-function unwrappedCommand(tokens) {
-  let command = tokens;
-  for (let depth = 0; depth < 4; depth += 1) {
-    const executable = executableName(command[0] ?? "");
-    if (executable === "env") {
-      const next = command.findIndex(
-        (token, index) => index > 0 && !token.startsWith("-") && !token.includes("=")
-      );
-      command = next < 0 ? [] : command.slice(next);
-    } else if (executable === "cmd" && /^\/c$/i.test(command[1] ?? "")) {
-      command = command.slice(2);
-    } else if (/^(?:ba|z)?sh$/.test(executable) && /^-[a-z]*c$/.test(command[1] ?? "")) {
-      command = (command[2] ?? "").trim().replace(/^exec\s+/, "").split(/\s+/);
-    } else {
-      break;
-    }
-  }
-  return command;
-}
-function executableName(token) {
-  const name = token.split(/[\\/]/).at(-1) ?? token;
-  return name.toLowerCase().replace(/\.(?:cmd|exe)$/, "");
-}
-function launchedPackages(tokens, launcher) {
-  const named = [];
-  let positional = null;
-  for (let index = 0; index < tokens.length && positional === null; index += 1) {
-    const token = tokens[index] ?? "";
-    const [option, inlineValue] = splitOption(token);
-    if (token === "--") {
-      positional = tokens[index + 1] ?? null;
-    } else if (!token.startsWith("-")) {
-      positional = token;
-    } else if (launcher.package_options.includes(option)) {
-      named.push(inlineValue ?? tokens[index + 1] ?? "");
-      if (inlineValue === void 0) index += 1;
-    } else if (launcher.options_with_values.includes(option) && inlineValue === void 0) {
-      index += 1;
-    }
-  }
-  if (named.length > 0) return named;
-  return positional === null ? [] : [positional];
-}
-function splitOption(token) {
-  const equals = token.startsWith("-") ? token.indexOf("=") : -1;
-  return equals < 0 ? [token, void 0] : [token.slice(0, equals), token.slice(equals + 1)];
-}
-function isPinned(spec, ecosystem) {
-  const value = spec.trim();
-  if (/^(?:\.{1,2}(?:[\\/]|$)|\/|~|file:)/.test(value)) return true;
-  if (/^(?:git\+|github:|https?:|ssh:|git@)/i.test(value)) return /[@#][0-9a-f]{40}\b/i.test(value);
-  switch (ecosystem) {
-    case "npm":
-      return /^(?:@[^/\s]+\/)?[^@\s]+@v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(value);
-    case "python":
-      return /^[\w.-]+(?:\[[\w,.\s-]*\])?(?:===?|@)\s*\d[-+.\w]*$/.test(value);
-    case "container":
-      return /@sha256:[0-9a-f]{64}$/i.test(value) || /:v?\d+\.\d+\.\d[\w.-]*$/.test(value);
-  }
-}
-function inlineSecretKeys(server) {
-  const keys = [];
-  for (const [key, value] of Object.entries(server)) {
-    if (variableNameKeys.has(key)) continue;
-    if (commandKeys.has(key)) {
-      keys.push(...argumentSecretKeys(key, commandTokens(server)));
-    } else if (typeof value === "string") {
-      if (isInlineSecret(key, value) || urlCarriesSecret(value)) keys.push(key);
-    } else {
-      keys.push(...nestedSecretKeys(key, asRecord2(value) ?? {}));
-    }
-  }
-  return keys;
-}
-function nestedSecretKeys(key, settings) {
-  return Object.entries(settings).filter(([name, entry]) => typeof entry === "string" && isInlineSecret(name, entry)).map(([name]) => `${key}.${name}`);
-}
-function argumentSecretKeys(key, tokens) {
-  return tokens.flatMap((token, index) => {
-    const [option, inlineValue] = splitOption(token);
-    if (token.startsWith("-")) {
-      const value = inlineValue ?? tokens[index + 1] ?? "";
-      const literal = inlineValue !== void 0 || !value.startsWith("-");
-      return literal && isInlineSecret(option, value) ? [option] : [];
-    }
-    const assignment = /^([A-Za-z_]\w*)=(.+)$/.exec(token);
-    if (assignment && isInlineSecret(assignment[1] ?? "", assignment[2] ?? "")) {
-      return [assignment[1] ?? key];
-    }
-    return urlCarriesSecret(token) || isLiteral(token) && hasCredentialPrefix(token) ? [key] : [];
-  });
-}
-function hasCredentialPrefix(value) {
-  return looksLikeCredential(value.slice(0, 20)) && !value.includes("/");
-}
-function isInlineSecret(key, value) {
-  if (!isLiteral(value)) return false;
-  const secret = value.replace(/^(?:basic|bearer|token)\s+/i, "");
-  if (secret.length < minSecretLength) return false;
-  return namesSecret(key) || hasCredentialPrefix(secret);
-}
-function namesSecret(key) {
-  const words = key.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z\d]+/).filter(Boolean);
-  const last = words.at(-1) ?? "";
-  if (secretWords.has(last)) return true;
-  return last === "key" && keyQualifiers.has(words.at(-2) ?? "");
-}
-function isLiteral(value) {
-  const text = value.trim();
-  if (text === "") return false;
-  if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^>]+>|\$\(|op:\/\//i.test(text)) return false;
-  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change).*)$/i.test(text);
-}
-function urlCarriesSecret(value) {
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  const password = decodeSafely(url.password);
-  if (password.length >= minSecretLength && isLiteral(password)) return true;
-  return [...url.searchParams].some(([name, entry]) => isInlineSecret(name, entry));
-}
-function decodeSafely(value) {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
-// src/findings.ts
-var detailLimit = 20;
-async function evaluateFindings(rules, read, mergeRules) {
-  return Promise.all(
-    rules.map(async (rule) => findingResult(rule, await observe(rule, read, mergeRules)))
-  );
-}
-function findingResult(rule, observation) {
-  const { id, title, risk, remediation } = rule;
-  const issues = [...new Set(observation.issues)];
-  const base = { id, title, risk, remediation };
-  if (issues.length > 0) {
-    const hidden = issues.length - detailLimit;
-    return {
-      ...base,
-      status: "present",
-      summary: `${issues.length} occurrence(s)`,
-      details: [
-        ...issues.slice(0, detailLimit),
-        ...hidden > 0 ? [`and ${hidden} more occurrence(s)`] : []
-      ],
-      references: [...new Set(observation.references)].sort(
-        (left, right) => left.localeCompare(right)
-      )
-    };
-  }
-  const unresolved = observation.problems.length > 0;
-  return {
-    ...base,
-    status: unresolved ? "unknown" : "absent",
-    summary: unresolved ? "The scanner could not tell" : observation.clear,
-    details: observation.problems.slice(0, detailLimit),
-    references: []
-  };
-}
-async function observe(rule, read, mergeRules) {
-  switch (rule.type) {
-    case "draft_skipped_check":
-      return observeDraftSkips(rule, read, mergeRules);
-    case "guidance_load_limit":
-      return observeGuidanceLimits(rule, read);
-    case "guidance_pointer":
-      return observeGuidancePointers(rule, read);
-    case "tool_server_definitions":
-      return observeToolServers(rule, read);
-  }
-}
-async function observeDraftSkips(rule, read, mergeRules) {
-  const declared = parseMergeRulesContracts(
-    await read.matching(rule.declarations)
-  ).contracts.flatMap(({ requiredChecks }) => requiredChecks);
-  const recorded = mergeRules.flatMap(({ required_checks: checks }) => checks);
-  const required = [.../* @__PURE__ */ new Set([...declared, ...recorded])];
-  const report = draftSkippedChecks(await read.matching(rule.ci_files), required);
-  const undecided = required.length === 0 && report.others.length > 0 ? [
-    `No required checks are declared or recorded, so these jobs could not be judged: ${report.others.join("; ")}`
-  ] : [];
-  return {
-    issues: report.issues,
-    references: report.references,
-    problems: [...report.problems, ...undecided],
-    clear: "No workflow job known to produce a required check skips draft pull requests"
-  };
-}
-async function observeGuidanceLimits(rule, read) {
-  const names = rule.guidance_limits.flatMap(({ file_names: fileNames }) => fileNames);
-  const settingPaths = rule.guidance_limits.flatMap(
-    ({ limit_setting: setting }) => setting ? [setting.path] : []
-  );
-  const [files, settings] = await Promise.all([
-    readGuidance(read, names),
-    read.exactly(settingPaths)
-  ]);
-  return {
-    ...guidanceOverLimit(
-      rule.guidance_limits,
-      files,
-      new Map(settings.map(({ path, text }) => [path, text]))
-    ),
-    clear: "No always-loaded guidance exceeds a load limit declared by an adapter"
-  };
-}
-async function observeGuidancePointers(rule, read) {
-  const names = [
-    ...rule.canonical_guidance,
-    ...rule.guidance_entries.flatMap(({ entry_files: entryFiles }) => entryFiles)
-  ];
-  const files = new Map((await readGuidance(read, names)).map((file) => [file.path, file]));
-  const depth = Math.max(...rule.guidance_entries.map((entry) => entry.max_import_depth));
-  let unread = [...files.values()];
-  for (let hop = 0; hop < depth && unread.length > 0; hop += 1) {
-    const targets = new Set(unread.flatMap(importedFilePaths).filter((path) => !files.has(path)));
-    unread = guidanceFiles(await read.exactly([...targets]));
-    for (const file of unread) files.set(file.path, file);
-  }
-  return {
-    ...proseOnlyPointers(rule.guidance_entries, rule.canonical_guidance, [...files.values()]),
-    clear: "No harness entry file names canonical guidance without importing it"
-  };
-}
-async function readGuidance(read, names) {
-  return guidanceFiles(await read.matching(names.map((name) => `**/${name}`)));
-}
-function guidanceFiles(files) {
-  return files.map(({ path, text }) => ({ path, text, bytes: Buffer.byteLength(text) }));
-}
-async function observeToolServers(rule, read) {
-  const sources = [];
-  for (const definition of rule.tool_server_files) {
-    for (const { path, text } of await read.matching([definition.pattern])) {
-      sources.push({ path, text, definition });
-    }
-  }
-  const report = inspectToolServers(sources, rule.package_launchers);
-  return {
-    issues: report.issues,
-    references: report.issues.length > 0 ? sources.map(({ path }) => path) : [],
-    problems: report.problems,
-    clear: `${report.servers} tracked tool-server definition(s), none with an unpinned package or an inline secret`
   };
 }
 
@@ -7474,7 +8924,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
         now,
-        { sessions: harnessSessions(options.agentEvidence ?? null), authority, records }
+        { sessions: harnessSessions2(options.agentEvidence ?? null), authority, records }
       )
     )
   );
@@ -7611,7 +9061,7 @@ function isRepositoryOnlyBaseline(controls, authority, records) {
     ({ evidence, status }) => (status === "unknown" || status === "not_met") && evidence.some(({ scope }) => ["platform", "organization", "outcome"].includes(scope))
   );
 }
-function harnessSessions(evidence) {
+function harnessSessions2(evidence) {
   return evidence && "sessions" in evidence ? evidence.sessions : [];
 }
 function collectedAuthority(evidence) {
@@ -7635,10 +9085,11 @@ function activeRecords2(collected, attested, now) {
   const active = (entries) => (entries ?? []).filter(({ expires_at: expiry }) => new Date(expiry) >= now);
   const fromCollector = active(collected);
   const fromOwner = active(attested);
-  const ownerOnly = fromOwner.length > 0 ? "attested" : null;
+  const collectedOnly = fromCollector.length > 0 ? "agent-collected" : null;
   return {
     records: [...fromCollector, ...fromOwner],
-    source: fromCollector.length > 0 ? "agent-collected" : ownerOnly
+    // A result that rests partly on an owner's statement is no stronger than that statement.
+    source: fromOwner.length > 0 ? "attested" : collectedOnly
   };
 }
 function platformRecords(options, now) {
@@ -7685,11 +9136,38 @@ function validateCollectedRecords(records, now) {
     }
   }
 }
+function validateSessions(sessions, now) {
+  for (const session of sessions) {
+    if (looksLikeCredential(session.entry_path)) {
+      throw new Error("A session record must name its entry path, never a credential value");
+    }
+    const label = `The session record for ${session.entry_path}`;
+    if (new Date(session.collected_at) > new Date(session.expires_at)) {
+      throw new Error(`${label} expires before it was collected`);
+    }
+    if (new Date(session.collected_at) > now) {
+      throw new Error(`${label} has a future collection timestamp`);
+    }
+  }
+}
 function recordLabel(record2) {
-  return "branch" in record2 ? `merge-rules record for ${record2.branch}` : `containment record for ${record2.environment}`;
+  if ("branch" in record2) {
+    const name2 = hasTokenPrefix(record2.branch) ? "" : ` for ${record2.branch}`;
+    return `merge-rules record${name2}`;
+  }
+  const name = looksLikeCredential(record2.environment) ? "" : ` for ${record2.environment}`;
+  return `containment record${name}`;
 }
 function refuseCredentials(label, record2) {
-  if ("branch" in record2) return;
+  if ("branch" in record2) {
+    if ([record2.branch, ...record2.required_checks].some(hasTokenPrefix)) {
+      throw new Error(`${label} must name branches and checks, never a credential value`);
+    }
+    return;
+  }
+  if (looksLikeCredential(record2.environment)) {
+    throw new Error(`${label} must name the environment, never a credential value`);
+  }
   const stated = Object.values(record2.components).flatMap(({ enforced_by: name, detail }) => [
     name,
     detail ?? ""
@@ -7774,7 +9252,8 @@ async function validateAgentEvidence(benchmark, catalog, context, evidence, now)
   if (authority) validateCollectedAuthority(benchmark, authority, now);
   const records = collectedRecords(evidence);
   validateCollectedRecords(records, now);
-  if ((Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0 || records.length > 0 || authority !== null) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
+  validateSessions(harnessSessions2(evidence), now);
+  if ((Object.keys(evidence.claims).length > 0 || harnessSessions2(evidence).length > 0 || records.length > 0 || authority !== null) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
     throw new Error(
       "Agent evidence with claims, sessions or records must identify the collector name and version"
     );

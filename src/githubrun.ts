@@ -1,0 +1,127 @@
+import { asRecord } from './records.js';
+import { parseShell, runsUnconditionally, type ShellCommand, type ShellScript } from './shell.js';
+
+/** How a GitHub Actions `run` step executes: its shell, whether failures stop it, and where it runs. */
+
+export interface GitHubRunDefaults {
+  shell: unknown;
+  valid: boolean;
+  workingDirectory: unknown;
+}
+
+export function githubRunDefaults(value: unknown): GitHubRunDefaults {
+  if (value === undefined) return { shell: undefined, valid: true, workingDirectory: undefined };
+  const defaults = asRecord(value);
+  if (!defaults) return { shell: undefined, valid: false, workingDirectory: undefined };
+  if (defaults.run === undefined) {
+    return { shell: undefined, valid: true, workingDirectory: undefined };
+  }
+  const run = asRecord(defaults.run);
+  return run
+    ? { shell: run.shell, valid: true, workingDirectory: run['working-directory'] }
+    : { shell: undefined, valid: false, workingDirectory: undefined };
+}
+
+export function mergeGithubRunDefaults(
+  workflow: GitHubRunDefaults,
+  job: GitHubRunDefaults,
+): GitHubRunDefaults {
+  return {
+    valid: workflow.valid && job.valid,
+    shell: job.shell ?? workflow.shell,
+    workingDirectory: job.workingDirectory ?? workflow.workingDirectory,
+  };
+}
+
+export function githubShellSemantics(
+  value: unknown,
+  runner: unknown,
+): { failFast: boolean; supported: boolean } {
+  if (value === undefined) {
+    return githubRunnerUsesFailFastDefaultShell(runner)
+      ? { failFast: true, supported: true }
+      : { failFast: false, supported: false };
+  }
+  if (typeof value !== 'string') return { failFast: false, supported: false };
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (['bash', 'sh'].includes(normalized)) return { failFast: true, supported: true };
+  if (['bash {0}', 'sh {0}'].includes(normalized)) {
+    return { failFast: false, supported: true };
+  }
+  return { failFast: false, supported: false };
+}
+
+function githubRunnerUsesFailFastDefaultShell(value: unknown): boolean {
+  const labels = (Array.isArray(value) ? value : [value]).filter(
+    (label): label is string => typeof label === 'string',
+  );
+  if (labels.length === 0 || labels.some((label) => label.includes('${{'))) return false;
+  const normalized = labels.map((label) => label.trim().toLowerCase());
+  if (normalized.some((label) => label.includes('windows'))) return false;
+  return normalized.some((label) =>
+    ['ubuntu', 'linux', 'macos'].some((operatingSystem) => label.includes(operatingSystem)),
+  );
+}
+
+export function githubWorkingDirectoryIsRoot(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, '');
+  return ['.', './', '${{github.workspace}}', '$github_workspace', '${github_workspace}'].includes(
+    normalized,
+  );
+}
+
+export interface GithubStepRun {
+  /** Null when the shell or its syntax is not one the scanner reads. */
+  script: ShellScript | null;
+  /** Whether the shell stops at the first failing command. */
+  failFast: boolean;
+  /** Whether it runs at the repository root. */
+  atRoot: boolean;
+}
+
+/** How one step's `run` executes under the job's and workflow's defaults; null without a `run`. */
+export function githubStepRun(
+  step: Record<string, unknown>,
+  job: Record<string, unknown>,
+  workflow: Record<string, unknown>,
+): GithubStepRun | null {
+  if (typeof step.run !== 'string') return null;
+  const defaults = mergeGithubRunDefaults(
+    githubRunDefaults(workflow.defaults),
+    githubRunDefaults(job.defaults),
+  );
+  const shell = githubShellSemantics(step.shell ?? defaults.shell, job['runs-on']);
+  const readable = shell.supported && defaults.valid;
+  return {
+    script: readable ? parseShell(step.run) : null,
+    failFast: shell.failFast,
+    atRoot: githubWorkingDirectoryIsRoot(step['working-directory'] ?? defaults.workingDirectory),
+  };
+}
+
+/** Whether a script stops at the first failing command once it reaches this position. */
+export function failFastAt(commands: ShellCommand[], position: number, initial: boolean): boolean {
+  let failFast = initial;
+  for (const { words } of commands.slice(0, position)) {
+    if (words[0] !== 'set') continue;
+    for (const [index, option] of words.entries()) {
+      const names = words[index + 1] === 'errexit' && /^[-+][a-z]*o$/u.test(option);
+      if (names || /^[-+][a-z]*e/u.test(option)) failFast = option.startsWith('-');
+    }
+  }
+  return failFast;
+}
+
+/** Whether this command always runs and the script fails when it does. */
+export function commandFailsStep(
+  commands: ShellCommand[],
+  position: number,
+  failFast: boolean,
+): boolean {
+  const command = commands[position];
+  if (!command || command.blocks.length > 0 || command.negated || command.condition) return false;
+  if (!runsUnconditionally(command) || command.after !== ';') return false;
+  return position === commands.length - 1 || failFastAt(commands, position, failFast);
+}

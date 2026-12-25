@@ -125,6 +125,11 @@ describe('merge rules compared with the declared contract', () => {
       'never succeeded',
     ],
     [
+      'a drift check dated in the future',
+      { drift_check: { enabled: true, last_success: '2026-12-26T12:00:00Z' } },
+      'dated in the future',
+    ],
+    [
       'a stale drift check',
       { drift_check: { enabled: true, last_success: '2026-12-01T12:00:00Z' } },
       '24 day(s) ago, outside its 7-day window',

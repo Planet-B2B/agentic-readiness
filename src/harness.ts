@@ -1,5 +1,16 @@
 import { parse } from 'yaml';
+import { evaluateCondition } from './conditions.js';
+import { commandFailsStep, githubStepRun } from './githubrun.js';
+import { lineLaunches, stepLaunches } from './launches.js';
+import { asRecord, withNotes } from './records.js';
 import type { CheckStatus, Harness, HarnessBlockingEvent, HarnessSession } from './schema.js';
+import {
+  inlinedCommands,
+  outputTarget,
+  parseShell,
+  runsUnconditionally,
+  type ShellCommand,
+} from './shell.js';
 
 /**
  * Read-only structural analysis for the `harness_config` evidence type. Nothing here executes a
@@ -32,6 +43,9 @@ export interface HarnessPreflightInput {
   unsupportedFiles: HarnessFile[];
   scripts: Map<string, string>;
   providers: HarnessProviderFiles[];
+  /** Tracked hook files and scripts too large to read, and notes about such CI files. */
+  unread?: Set<string>;
+  unreadEntryPaths?: string[];
   sessions: HarnessSession[];
   now: Date;
 }
@@ -52,20 +66,26 @@ interface WiredPreflight {
 
 type ScriptResolution = { script: string; shell: boolean } | { reason: string };
 
-const noteLimit = 4;
+/** Something the scanner could not read about one harness. */
+interface HarnessProblem {
+  harness: string;
+  text: string;
+}
+
+const describedPreflights = 4;
 
 export function parseHarnessHooks(
   harnesses: Harness[],
   hookFiles: HarnessFile[],
-): { hooks: HarnessHook[]; problems: string[] } {
+): { hooks: HarnessHook[]; problems: HarnessProblem[] } {
   const hooks: HarnessHook[] = [];
-  const problems: string[] = [];
+  const problems: HarnessProblem[] = [];
   for (const harness of harnesses) {
     const paths = new Set(harness.hook_files.map(({ path }) => path));
     for (const file of hookFiles.filter(({ path }) => paths.has(path))) {
       const parsed = parseHooksJson(harness, file);
       hooks.push(...parsed.hooks);
-      if (parsed.problem) problems.push(parsed.problem);
+      if (parsed.problem) problems.push({ harness: harness.id, text: parsed.problem });
     }
   }
   return { hooks, problems };
@@ -132,12 +152,12 @@ function handlerCommands(handlers: unknown[]): string[] | null {
   return commands;
 }
 
-export function unsupportedHookSyntax(harnesses: Harness[], files: HarnessFile[]): string[] {
+function unsupportedHookSyntax(harnesses: Harness[], files: HarnessFile[]): HarnessProblem[] {
   return harnesses.flatMap((harness) =>
     harness.unsupported_hook_files.flatMap(({ path, pattern, reason }) => {
       const file = files.find((candidate) => candidate.path === path);
       if (!file || !new RegExp(pattern, 'mu').test(file.text)) return [];
-      return [`${path}: ${reason}`];
+      return [{ harness: harness.id, text: `${path}: ${reason}` }];
     }),
   );
 }
@@ -214,18 +234,24 @@ function matcherCoversAll(matcher: string | null): boolean {
 }
 
 interface ShellExit {
-  line: number;
+  command: ShellCommand;
+  position: number;
+  /** Null for a computed status. */
   code: number | null;
 }
+
+type BlockingResult = { method: string } | { reason: string } | { unread: string };
 
 /** Reads a shell preflight's failure paths against one harness event's blocking contract. */
 export function shellScriptBlocking(
   harness: Harness,
   contract: HarnessBlockingEvent,
   text: string,
-): { method: string } | { reason: string } {
-  const lines = executableShellLines(text);
-  const exits = shellExits(lines);
+): BlockingResult {
+  const script = parseShell(text);
+  if (!script) return { unread: 'has shell syntax this check does not read' };
+  const commands = inlinedCommands(script);
+  const exits = shellExits(commands);
   const code = harness.blocking_exit_code;
   if (exits.some(({ code: exitCode }) => exitCode === null)) {
     return { reason: 'exits with a computed status the scanner cannot read' };
@@ -237,265 +263,224 @@ export function shellScriptBlocking(
     };
   }
   const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
-  const decision = contract.json_decisions.find(({ field, value }) =>
-    new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, 'u').test(text),
-  );
   if (blockingExits.length === 0) {
+    const decision = contract.json_decisions.find((candidate) =>
+      printsDecision(commands, candidate),
+    );
     if (decision) return { method: `a structured "${decision.field}": "${decision.value}" output` };
     const alternatives = contract.json_decisions.length > 0 ? ' or a structured decision' : '';
     return {
       reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`,
     };
   }
-  if (harness.exit_requires_stderr_reason) {
-    const blocks = shellFunctionBlocks(lines);
-    if (blockingExits.some((exit) => !stderrReasonBefore(lines, blocks, exit.line))) {
-      return {
-        reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`,
-      };
-    }
+  if (
+    harness.exit_requires_stderr_reason &&
+    blockingExits.some((exit) => !reasonBefore(commands, exit))
+  ) {
+    return {
+      reason: `exits ${code} without writing a reason to stderr, which ${harness.name} does not block on`,
+    };
   }
   return { method: `exit ${code}${harness.exit_requires_stderr_reason ? ' with a reason' : ''}` };
 }
 
-function executableShellLines(text: string): string[] {
-  return text.split(/\r?\n/).map((line) => {
-    if (/^\s*#/.test(line)) return '';
-    const comment = /\s#.*$/.exec(line);
-    if (comment && !/['"]/.test(line.slice(0, comment.index))) return line.slice(0, comment.index);
-    return line;
+/** The `exit` commands that end the script itself, not a subshell or part of a pipeline. */
+function shellExits(commands: ShellCommand[]): ShellExit[] {
+  return commands.flatMap((command, position) => {
+    const [name, status] = command.words;
+    const inProcess =
+      command.before !== '|' &&
+      command.after !== '|' &&
+      command.after !== '&' &&
+      command.blocks.every(({ kind }) => kind !== 'subshell');
+    if (name !== 'exit' || !inProcess) return [];
+    const code = status !== undefined && /^\d+$/u.test(status) ? Number(status) : null;
+    return [{ command, position, code }];
   });
 }
 
-function shellExits(lines: string[]): ShellExit[] {
-  const exits: ShellExit[] = [];
-  lines.forEach((line, index) => {
-    for (const match of line.matchAll(
-      /(?:^|[\s;&|{(])exit(?:\s+([^\s;&|)}]+))?(?=$|[\s;&|)}])/gu,
-    )) {
-      const value = match[1];
-      if (value === undefined) {
-        exits.push({ line: index, code: null });
-      } else {
-        exits.push({ line: index, code: /^\d+$/.test(value) ? Number(value) : null });
-      }
-    }
-  });
-  return exits;
-}
-
-interface ShellFunctionBlock {
-  start: number;
-  end: number;
-}
-
-function shellFunctionBlocks(lines: string[]): ShellFunctionBlock[] {
-  const blocks: ShellFunctionBlock[] = [];
-  lines.forEach((line, start) => {
-    if (!/^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*(?:\(\s*\)\s*)?\{/.test(line)) return;
-    if (!/\(\s*\)|^\s*function\s/.test(line)) return;
-    let depth = 0;
-    for (let end = start; end < lines.length; end += 1) {
-      depth += unquotedBraceDelta(lines[end] ?? '');
-      if (depth <= 0) {
-        blocks.push({ start, end });
-        return;
-      }
-    }
-  });
-  return blocks;
-}
-
-function unquotedBraceDelta(line: string): number {
-  const unquoted = line.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '');
-  return (unquoted.match(/\{/g)?.length ?? 0) - (unquoted.match(/\}/g)?.length ?? 0);
-}
-
-const stderrWrite = /(?:^|[^0-9&])>&2(?!\d)|\b1>&2|>\s*\/dev\/stderr\b/u;
-
-function stderrReasonBefore(
-  lines: string[],
-  blocks: ShellFunctionBlock[],
-  exitLine: number,
+/** Whether a command the script can reach prints the decision to the harness on standard output. */
+function printsDecision(
+  commands: ShellCommand[],
+  { field, value }: HarnessBlockingEvent['json_decisions'][number],
 ): boolean {
-  const line = lines[exitLine] ?? '';
-  const exitIndex = line.search(/(?:^|[\s;&|{(])exit\b/u);
-  if (stderrWrite.test(line.slice(0, Math.max(exitIndex, 0)))) return true;
-  const block = blocks.find(({ start, end }) => start <= exitLine && exitLine <= end);
-  if (!block) return false;
-  return lines.slice(block.start, exitLine).some((candidate) => stderrWrite.test(candidate));
+  const quoted = new RegExp(String.raw`\\?"${field}\\?"\s*:\s*\\?"${value}\\?"`, 'u');
+  const jqObject = new RegExp(String.raw`(?:"${field}"|\b${field})\s*:\s*"${value}"`, 'u');
+  const variables = new Map(
+    commands
+      .flatMap(({ assignments }) => assignments)
+      .map((assignment) => {
+        const split = assignment.indexOf('=');
+        return [assignment.slice(0, split), assignment.slice(split + 1)] as const;
+      })
+      .filter(([, assigned]) => quoted.test(assigned)),
+  );
+  return commands.some((command) => {
+    const [name = '', ...rest] = command.words;
+    if (!['echo', 'printf', 'cat', 'jq'].includes(name)) return false;
+    if (outputTarget(command) !== 'stdout') return false;
+    const printed = [...rest, ...command.hereDocuments]
+      .join(' ')
+      .replace(/\$\{?(\w+)\}?/gu, (reference, variable: string) => {
+        return variables.get(variable) ?? reference;
+      });
+    return (name === 'jq' ? jqObject : quoted).test(printed);
+  });
 }
 
-/** CI steps that start an agent without first running a wired preflight in the same job. */
-export function entryPathGaps(
+/** Whether a command that always runs before this exit writes a reason to standard error. */
+function reasonBefore(commands: ShellCommand[], { command, position }: ShellExit): boolean {
+  const conditional = !runsUnconditionally(command);
+  const from = conditional ? listStart(commands, position) : 0;
+  return commands.slice(from, position).some((candidate) => {
+    if (outputTarget(candidate) !== 'stderr') return false;
+    if (conditional) return candidate.after === '&&';
+    return runsUnconditionally(candidate) && sharesPath(candidate, command);
+  });
+}
+
+/** The first command of the `&&` and `||` list that the command at this position belongs to. */
+function listStart(commands: ShellCommand[], position: number): number {
+  let start = position;
+  while (start > 0 && ['&&', '||'].includes(commands[start]?.before ?? '')) start -= 1;
+  return start;
+}
+
+/** Whether both commands run in one block, or in one function on the way to the second command. */
+function sharesPath(first: ShellCommand, second: ShellCommand): boolean {
+  if (!first.blocks.every(({ id }, level) => second.blocks[level]?.id === id)) return false;
+  const inFunction = first.blocks.some(({ kind }) => kind === 'function');
+  return inFunction || first.blocks.length === second.blocks.length;
+}
+
+/** CI steps that start an agent without a wired preflight that stops them in the same job. */
+function entryPathGaps(
   providers: HarnessProviderFiles[],
   harnesses: Harness[],
   preflightScripts: Set<string>,
-): { gaps: string[]; problems: string[] } {
-  const gaps: string[] = [];
-  const problems: string[] = [];
-  for (const provider of providers) {
-    for (const file of provider.files) {
+): EntryPathResult {
+  const results = providers.flatMap((provider) =>
+    provider.files.map((file): EntryPathResult => {
       if (provider.id === 'github-actions') {
-        const result = githubEntryPathGaps(file, harnesses, preflightScripts);
-        gaps.push(...result.gaps);
-        if (result.problem) problems.push(result.problem);
-      } else if (file.text.split(/\r?\n/).some((line) => launchMatch(line, harnesses))) {
-        problems.push(
-          `${file.path} starts an agent through a CI provider this check does not parse`,
-        );
+        return githubEntryPathGaps(file, harnesses, preflightScripts);
       }
-    }
-  }
-  return { gaps, problems };
+      const problem = `${file.path} starts an agent through a CI provider this check does not parse`;
+      const starts = lineLaunches(file.text, harnesses).length > 0;
+      return { gaps: [], problems: starts ? [problem] : [] };
+    }),
+  );
+  return {
+    gaps: results.flatMap(({ gaps }) => gaps),
+    problems: results.flatMap(({ problems }) => problems),
+  };
+}
+
+interface EntryPathResult {
+  gaps: string[];
+  problems: string[];
 }
 
 function githubEntryPathGaps(
   file: HarnessFile,
   harnesses: Harness[],
   preflightScripts: Set<string>,
-): { gaps: string[]; problem: string | null } {
+): EntryPathResult {
   let document: unknown;
   try {
     document = parse(file.text, { maxAliasCount: 50 });
   } catch {
-    return { gaps: [], problem: `${file.path} is not valid YAML` };
+    return { gaps: [], problems: [`${file.path} is not valid YAML`] };
   }
-  const jobs = asRecord(asRecord(document)?.jobs);
-  if (!jobs) return { gaps: [], problem: null };
-  const gaps = Object.entries(jobs).flatMap(([jobId, job]) =>
-    githubJobGaps(`${file.path} job ${jobId}`, job, harnesses, preflightScripts),
-  );
-  return { gaps, problem: null };
+  const result: EntryPathResult = { gaps: [], problems: [] };
+  const workflow = asRecord(document) ?? {};
+  for (const [jobId, jobValue] of Object.entries(asRecord(workflow.jobs) ?? {})) {
+    const job = asRecord(jobValue) ?? {};
+    const steps = Array.isArray(job.steps) ? job.steps.map((step) => asRecord(step) ?? {}) : [];
+    const preflights: Record<string, unknown>[] = [];
+    steps.forEach((step, index) => {
+      const [launch] = stepLaunches(step, harnesses);
+      if (launch) {
+        const label =
+          typeof step.name === 'string' ? `step "${step.name.trim()}"` : `step ${index + 1}`;
+        const where = `${file.path} job ${jobId}, ${label}`;
+        judgeEntryStep(where, launch.harness.name, step, preflights, result);
+      }
+      if (githubStepRunsPreflight(step, job, workflow, harnesses, preflightScripts)) {
+        preflights.push(step);
+      }
+    });
+  }
+  return result;
 }
 
-function githubJobGaps(
-  location: string,
-  jobValue: unknown,
-  harnesses: Harness[],
-  preflightScripts: Set<string>,
-): string[] {
-  const steps = Array.isArray(asRecord(jobValue)?.steps)
-    ? (asRecord(jobValue)?.steps as unknown[])
-    : [];
-  let preflightRan = false;
-  const gaps: string[] = [];
-  steps.forEach((stepValue, index) => {
-    const step = asRecord(stepValue);
-    if (!step) return;
-    const label =
-      typeof step.name === 'string' ? `step "${step.name.trim()}"` : `step ${index + 1}`;
-    const launched = githubStepLaunch(step, harnesses);
-    if (launched && !preflightRan) {
-      gaps.push(
-        `${location}, ${label} starts ${launched.name} without running the preflight first`,
-      );
-    }
-    if (githubStepRunsPreflight(step, harnesses, preflightScripts)) preflightRan = true;
+/** Records why a step that starts an agent is not stopped when an earlier preflight step fails. */
+function judgeEntryStep(
+  where: string,
+  harness: string,
+  step: Record<string, unknown>,
+  preflights: Record<string, unknown>[],
+  result: EntryPathResult,
+): void {
+  if (preflights.length === 0) {
+    result.gaps.push(`${where} starts ${harness} without running the preflight first`);
+    return;
+  }
+  const afterFailure = preflights.map((preflight) => conditionAfterFailure(step.if, preflight));
+  if (afterFailure.includes('skipped')) return;
+  if (afterFailure.includes('unknown')) {
+    result.problems.push(
+      `${where} starts ${harness} under a condition this check cannot evaluate for a failed preflight`,
+    );
+  } else {
+    result.gaps.push(`${where} starts ${harness} even when the preflight fails`);
+  }
+}
+
+function conditionAfterFailure(condition: unknown, failed: Record<string, unknown>) {
+  const step = typeof failed.id === 'string' ? `steps.${failed.id.toLowerCase()}` : null;
+  const results = new Set(step ? [`${step}.outcome`, `${step}.conclusion`] : []);
+  return evaluateCondition(condition, {
+    outcome: 'failure',
+    value: (path) => (results.has(path) ? 'failure' : undefined),
   });
-  return gaps;
 }
 
-/** Anything a CI step can start: a harness adapter entry with its launchers. */
-export interface Launchable {
-  name: string;
-  launchers: Harness['launchers'];
-}
-
-/** A command line that starts a harness, with the line's tokens and the executable's position. */
-export interface LaunchMatch<Entry extends Launchable> {
-  harness: Entry;
-  tokens: string[];
-  index: number;
-}
-
-export function githubStepLaunch<Entry extends Launchable>(
-  step: Record<string, unknown>,
-  harnesses: Entry[],
-): Entry | null {
-  const action = actionLaunch(step, harnesses);
-  if (action) return action;
-  if (typeof step.run !== 'string') return null;
-  for (const line of step.run.split(/\r?\n/)) {
-    const match = launchMatch(line, harnesses);
-    if (match) return match.harness;
-  }
-  return null;
-}
-
-/** The harness a step's `uses` action starts, if an adapter names that action. */
-export function actionLaunch<Entry extends Launchable>(
-  step: Record<string, unknown>,
-  harnesses: Entry[],
-): Entry | null {
-  if (typeof step.uses !== 'string') return null;
-  const identity = step.uses.split('@')[0]?.toLowerCase() ?? '';
-  return (
-    harnesses.find(({ launchers }) =>
-      launchers.some(({ actions }) => actions.some((action) => action.toLowerCase() === identity)),
-    ) ?? null
-  );
-}
-
-export function launchMatch<Entry extends Launchable>(
-  line: string,
-  harnesses: Entry[],
-): LaunchMatch<Entry> | null {
-  const tokens = line
-    .trim()
-    .split(/\s+/)
-    .map((token) => token.replace(/^['"]|['"]$/g, ''));
-  for (const harness of harnesses) {
-    for (const { executables, arguments: launchArguments } of harness.launchers) {
-      const index = tokens.findIndex((token, position) => {
-        const executable = token.split('/').pop() ?? token;
-        if (!executables.includes(executable)) return false;
-        if (launchArguments.length === 0) return true;
-        return tokens.slice(position + 1).some((argument) => launchArguments.includes(argument));
-      });
-      if (index >= 0) return { harness, tokens, index };
-    }
-  }
-  return null;
-}
-
+/** Whether a step always runs a wired preflight and fails when that preflight fails. */
 function githubStepRunsPreflight(
   step: Record<string, unknown>,
+  job: Record<string, unknown>,
+  workflow: Record<string, unknown>,
   harnesses: Harness[],
   preflightScripts: Set<string>,
 ): boolean {
-  if (typeof step.run !== 'string' || step.if !== undefined) return false;
+  if (step.if !== undefined) return false;
   if (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false) return false;
-  return step.run.split(/\r?\n/).some((line) =>
-    harnesses.some((harness) => {
-      const resolution = hookCommandScript(harness, line);
-      return 'script' in resolution && preflightScripts.has(resolution.script);
-    }),
+  const run = githubStepRun(step, job, workflow);
+  if (!run?.script || !run.atRoot) return false;
+  const commands = inlinedCommands(run.script);
+  return commands.some(
+    (command, position) =>
+      commandFailsStep(commands, position, run.failFast) &&
+      harnesses.some((harness) => {
+        const resolution = hookCommandScript(harness, command.text.replaceAll('\\\n', ' '));
+        return 'script' in resolution && preflightScripts.has(resolution.script);
+      }),
   );
 }
 
-type SessionDisposition = 'confirmed' | 'not-observed' | 'none';
-
-function sessionDisposition(
-  wired: WiredPreflight[],
-  sessions: HarnessSession[],
-  now: Date,
-): { disposition: SessionDisposition; session: HarnessSession | null } {
-  const active = sessions.filter(({ expires_at: expiresAt }) => new Date(expiresAt) >= now);
-  if (active.length === 0) return { disposition: 'none', session: null };
-  for (const session of active) {
-    if (!session.project_settings_trusted) continue;
-    const confirmed = wired.some(
+/** Whether a session trusted the project settings and ran a wired hook of its harness. */
+function sessionConfirms(session: HarnessSession, wired: WiredPreflight[]): boolean {
+  return (
+    session.project_settings_trusted &&
+    wired.some(
       ({ hook }) =>
         (session.harness === undefined || session.harness === hook.harness.id) &&
         session.effective_hooks.some(
           ({ event, command }) =>
             event === hook.event && normalizedCommand(command) === normalizedCommand(hook.command),
         ),
-    );
-    if (confirmed) return { disposition: 'confirmed', session };
-  }
-  return { disposition: 'not-observed', session: active[0] ?? null };
+    )
+  );
 }
 
 function normalizedCommand(command: string): string {
@@ -505,10 +490,11 @@ function normalizedCommand(command: string): string {
 function wirePreflights(
   hooks: HarnessHook[],
   scripts: Map<string, string>,
-): { wired: WiredPreflight[]; notes: string[]; unsupported: string[] } {
+  unread: Set<string>,
+): { wired: WiredPreflight[]; notes: string[]; unsupported: HarnessProblem[] } {
   const wired: WiredPreflight[] = [];
   const notes: string[] = [];
-  const unsupported: string[] = [];
+  const unsupported: HarnessProblem[] = [];
   for (const hook of hooks) {
     const resolution = hookCommandScript(hook.harness, hook.command);
     if (!('script' in resolution)) continue;
@@ -519,15 +505,26 @@ function wirePreflights(
       continue;
     }
     const text = scripts.get(resolution.script);
+    if (unread.has(resolution.script)) {
+      unsupported.push({ harness: hook.harness.id, text: `${where}, which is too large to read` });
+      continue;
+    }
     if (text === undefined) {
       notes.push(`${where}, which is not a tracked file`);
       continue;
     }
     if (!resolution.shell) {
-      unsupported.push(`${where}, a script language this check does not analyse`);
+      unsupported.push({
+        harness: hook.harness.id,
+        text: `${where}, a script language this check does not analyse`,
+      });
       continue;
     }
     const blocking = shellScriptBlocking(hook.harness, contract, text);
+    if ('unread' in blocking) {
+      unsupported.push({ harness: hook.harness.id, text: `${where}, which ${blocking.unread}` });
+      continue;
+    }
     if ('reason' in blocking) {
       notes.push(`${where}, which ${blocking.reason}`);
       continue;
@@ -545,29 +542,37 @@ function neutralisedHookNotes(hooks: HarnessHook[]): string[] {
   });
 }
 
+function unreadHookFiles({ harnesses, unread }: HarnessPreflightInput): HarnessProblem[] {
+  return harnesses.flatMap(({ id, hook_files: files, unsupported_hook_files: unsupported }) =>
+    [...files, ...unsupported]
+      .filter(({ path }) => unread?.has(path))
+      .map(({ path }) => ({ harness: id, text: `${path} is too large to read` })),
+  );
+}
+
 /** Judges ENV-006's harness side: a blocking preflight on every entry path, confirmed by a session. */
 export function evaluateHarnessPreflight(input: HarnessPreflightInput): HarnessPreflightResult {
   const parsed = parseHarnessHooks(input.harnesses, input.hookFiles);
+  const { wired, notes, unsupported } = wirePreflights(
+    parsed.hooks,
+    input.scripts,
+    input.unread ?? new Set(),
+  );
   const problems = [
     ...parsed.problems,
+    ...unreadHookFiles(input),
     ...unsupportedHookSyntax(input.harnesses, input.unsupportedFiles),
+    ...unsupported,
   ];
-  const { wired, notes, unsupported } = wirePreflights(parsed.hooks, input.scripts);
   const references = [
     ...new Set([...input.hookFiles.map(({ path }) => path), ...wired.map(({ script }) => script)]),
   ];
-  const explanation = [
-    ...problems,
-    ...unsupported,
-    ...neutralisedHookNotes(parsed.hooks),
-    ...notes,
-  ];
   if (wired.length === 0) {
     return {
-      status: problems.length > 0 || unsupported.length > 0 ? 'unknown' : 'not_met',
+      status: problems.length > 0 ? 'unknown' : 'not_met',
       summary: withNotes(
         'No agent-harness hook runs a tracked preflight that can block work before it starts',
-        explanation,
+        [...problems.map(({ text }) => text), ...neutralisedHookNotes(parsed.hooks), ...notes],
       ),
       references,
     };
@@ -578,6 +583,7 @@ export function evaluateHarnessPreflight(input: HarnessPreflightInput): HarnessP
     input.harnesses,
     new Set(wired.map(({ script }) => script)),
   );
+  entry.problems.push(...(input.unreadEntryPaths ?? []));
   if (entry.gaps.length > 0 || entry.problems.length > 0) {
     return {
       status: entry.gaps.length > 0 ? 'not_met' : 'unknown',
@@ -589,33 +595,54 @@ export function evaluateHarnessPreflight(input: HarnessPreflightInput): HarnessP
       enforcement: 'harness-enforced',
     };
   }
-  return sessionResult(wired, wiredSummary, references, input);
+  // Another harness's preflight says nothing about a harness whose own hooks could not be read.
+  const unjudged = problems
+    .filter(({ harness }) => !wired.some(({ hook }) => hook.harness.id === harness))
+    .map(({ text }) => text);
+  return sessionResult(wired, wiredSummary, references, unjudged, input);
 }
 
 function sessionResult(
   wired: WiredPreflight[],
   wiredSummary: string,
   references: string[],
+  unjudged: string[],
   input: HarnessPreflightInput,
 ): HarnessPreflightResult {
-  const { disposition, session } = sessionDisposition(wired, input.sessions, input.now);
-  const boundary =
-    'Harness-enforced: counts for session-level outcomes only, never as merge-gate or platform enforcement';
-  if (disposition === 'confirmed' && session) {
+  const sessions = input.sessions.filter(
+    ({ expires_at: expiresAt }) => new Date(expiresAt) >= input.now,
+  );
+  const failing = sessions.filter((session) => !sessionConfirms(session, wired));
+  if (failing.length > 0) {
+    const paths = [...new Set(failing.map(({ entry_path: path }) => path))].join(', ');
+    return {
+      status: 'not_met',
+      summary: `${wiredSummary}, but the agent-collected session evidence for ${paths} shows it was not trusted or did not run`,
+      references,
+      enforcement: 'harness-enforced',
+    };
+  }
+  if (unjudged.length > 0) {
+    return {
+      status: 'unknown',
+      summary: withNotes(
+        `${wiredSummary}, but the hooks of another harness could not be read`,
+        unjudged,
+      ),
+      references,
+      enforcement: 'harness-enforced',
+    };
+  }
+  if (sessions.length > 0) {
+    const confirmed = sessions
+      .map(({ entry_path: path, expires_at: expires }) => `${path}, expires ${expires}`)
+      .join('; ');
     return {
       status: 'met',
-      summary: `${wiredSummary}; agent-collected session evidence (${session.entry_path}, expires ${session.expires_at}) confirms the hook was trusted and ran. ${boundary}`,
+      summary: `${wiredSummary}; agent-collected session evidence (${confirmed}) confirms the hook was trusted and ran. Harness-enforced: counts for session-level outcomes only, never as merge-gate or platform enforcement`,
       references,
       enforcement: 'harness-enforced',
       confirmed_by: 'agent-collected',
-    };
-  }
-  if (disposition === 'not-observed') {
-    return {
-      status: 'not_met',
-      summary: `${wiredSummary}, but the agent-collected session evidence shows it was not trusted or did not run`,
-      references,
-      enforcement: 'harness-enforced',
     };
   }
   return {
@@ -628,23 +655,10 @@ function sessionResult(
 
 function describeWired(wired: WiredPreflight[]): string {
   const shown = wired
-    .slice(0, noteLimit)
+    .slice(0, describedPreflights)
     .map(
       ({ hook, script, method }) =>
         `${hook.harness.name} runs ${script} on ${hook.event} (${hook.file}) and blocks on ${method}`,
     );
   return shown.join('; ');
-}
-
-export function withNotes(lead: string, notes: string[]): string {
-  if (notes.length === 0) return lead;
-  const shown = notes.slice(0, noteLimit);
-  const more = notes.length > noteLimit ? `; and ${notes.length - noteLimit} more` : '';
-  return `${lead}: ${shown.join('; ')}${more}`;
-}
-
-export function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }

@@ -6,8 +6,15 @@ import { z } from 'zod';
 
 import { evaluateAuthority, type AuthorityInput, type PermissionRuleFile } from './authority.js';
 import { evaluateContainment } from './containment.js';
-import type { FileReader } from './findings.js';
+import { unreadNote, type FileReader, type TrackedFiles, type UnreadFile } from './findings.js';
 import { evaluateMergeRules } from './mergerules.js';
+import {
+  githubRunDefaults,
+  githubShellSemantics,
+  githubWorkingDirectoryIsRoot,
+  mergeGithubRunDefaults,
+  type GitHubRunDefaults,
+} from './githubrun.js';
 import { evaluateHarnessPreflight, hookCommandScript, parseHarnessHooks } from './harness.js';
 import { evaluateRunCaps, runCapScriptPaths } from './runcaps.js';
 import { ownershipCoverage, ownershipEntries } from './ownership.js';
@@ -109,10 +116,19 @@ const packageManagerDirectToolCommands = new Map([
   ['yarn', new Set(['install'])],
 ]);
 const matchCache = new WeakMap<RepositoryContext, Map<string, Promise<string[]>>>();
-const searchableFileCache = new WeakMap<
-  RepositoryContext,
-  Map<string, Promise<Array<{ path: string; text: string }>>>
->();
+interface SearchableFile {
+  path: string;
+  text: string;
+}
+
+interface SearchableFiles {
+  files: SearchableFile[];
+  tooLarge: UnreadFile[];
+  /** Paths past the limit on the number of files. */
+  overCount: string[];
+}
+
+const searchableFileCache = new WeakMap<RepositoryContext, Map<string, Promise<SearchableFiles>>>();
 
 async function matches(context: RepositoryContext, patterns: string[]): Promise<string[]> {
   const cache = matchCache.get(context) ?? new Map<string, Promise<string[]>>();
@@ -270,10 +286,17 @@ async function readSearchableFiles(
   patterns: string[],
   maxFilesPerPattern?: number,
   preserveCase = false,
-): Promise<Array<{ path: string; text: string }>> {
-  const cache =
-    searchableFileCache.get(context) ??
-    new Map<string, Promise<Array<{ path: string; text: string }>>>();
+): Promise<SearchableFile[]> {
+  return (await searchableFiles(context, patterns, maxFilesPerPattern, preserveCase)).files;
+}
+
+async function searchableFiles(
+  context: RepositoryContext,
+  patterns: string[],
+  maxFilesPerPattern?: number,
+  preserveCase = false,
+): Promise<SearchableFiles> {
+  const cache = searchableFileCache.get(context) ?? new Map<string, Promise<SearchableFiles>>();
   searchableFileCache.set(context, cache);
   const key = JSON.stringify([patterns, maxFilesPerPattern ?? null, preserveCase]);
   const cached = cache.get(key);
@@ -283,13 +306,31 @@ async function readSearchableFiles(
   return read;
 }
 
+/** Files with their letter case, and the matching ones a size or count limit left unread. */
+async function trackedFiles(context: RepositoryContext, patterns: string[]): Promise<TrackedFiles> {
+  if (patterns.length === 0) return { files: [], unread: [] };
+  const { files, tooLarge, overCount } = await searchableFiles(context, patterns, undefined, true);
+  const sizes = await Promise.all(
+    overCount.map(async (path) => {
+      const file = await readableFile(context.metadata.root, path).catch(() => null);
+      return file ? [{ path, bytes: file.size }] : [];
+    }),
+  );
+  return { files, unread: [...tooLarge, ...sizes.flat()] };
+}
+
+function trackedFilesAt(context: RepositoryContext, paths: string[]): Promise<TrackedFiles> {
+  return trackedFiles(
+    context,
+    paths.map((path) => fg.escapePath(path)),
+  );
+}
+
 /** File access for report-only findings, under the same limits as scored evidence. */
 export function repositoryFileReader(context: RepositoryContext): FileReader {
-  const read = async (patterns: string[]) =>
-    patterns.length > 0 ? readSearchableFiles(context, patterns, undefined, true) : [];
   return {
-    matching: read,
-    exactly: async (paths) => read(paths.map((path) => fg.escapePath(path))),
+    matching: async (patterns) => trackedFiles(context, patterns),
+    exactly: async (paths) => trackedFilesAt(context, paths),
   };
 }
 
@@ -298,47 +339,62 @@ async function readSearchableFilesUncached(
   patterns: string[],
   maxFilesPerPattern?: number,
   preserveCase = false,
-): Promise<Array<{ path: string; text: string }>> {
+): Promise<SearchableFiles> {
   const root = context.metadata.root;
-  const paths = maxFilesPerPattern
+  const matched = maxFilesPerPattern
     ? await prioritizedMatches(context, patterns, maxFilesPerPattern)
-    : (await matches(context, patterns)).slice(0, maxContentFiles);
-  const files: Array<{ path: string; text: string }> = [];
+    : await matches(context, patterns);
+  const files: SearchableFile[] = [];
+  const tooLarge: UnreadFile[] = [];
   const seenCanonicalPaths = new Set<string>();
   const readCandidate = (path: string, remainingBytes: number) =>
     readSearchableFile(root, path, preserveCase, seenCanonicalPaths, remainingBytes);
   let totalBytes = 0;
-  for (const path of paths) {
+  for (const path of matched.slice(0, maxContentFiles)) {
     // Sequential on purpose: the shared byte budget and duplicate-path set depend on earlier reads.
     const candidate = await readCandidate(path, maxContentTotalBytes - totalBytes); // NOSONAR
     if (!candidate) continue;
+    if (candidate.text === null) {
+      tooLarge.push({ path, bytes: candidate.size });
+      continue;
+    }
     totalBytes += candidate.size;
     files.push({ path, text: candidate.text });
   }
-  return files;
+  return { files, tooLarge, overCount: matched.slice(maxContentFiles) };
 }
 
+/** A regular, non-empty file inside the root; null for links and for anything else. */
+async function readableFile(
+  root: string,
+  path: string,
+): Promise<{ canonicalPath: string; size: number } | null> {
+  const requestedPath = resolve(root, path);
+  if ((await lstat(requestedPath)).isSymbolicLink()) return null;
+  const canonicalPath = await realpath(requestedPath);
+  if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep}`)) return null;
+  const metadata = await stat(canonicalPath);
+  if (!metadata.isFile() || metadata.size === 0) return null;
+  return { canonicalPath, size: metadata.size };
+}
+
+/** The text is null when a size limit keeps the file from being read. */
 async function readSearchableFile(
   root: string,
   path: string,
   preserveCase: boolean,
   seenCanonicalPaths: Set<string>,
   remainingBytes: number,
-): Promise<{ size: number; text: string } | null> {
+): Promise<{ size: number; text: string | null } | null> {
   try {
-    const requestedPath = resolve(root, path);
-    if ((await lstat(requestedPath)).isSymbolicLink()) return null;
-    const canonicalPath = await realpath(requestedPath);
-    if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep}`)) return null;
-    if (seenCanonicalPaths.has(canonicalPath)) return null;
-    const metadata = await stat(canonicalPath);
-    if (!metadata.isFile() || metadata.size === 0 || metadata.size > maxContentFileBytes)
-      return null;
-    if (metadata.size > remainingBytes) return null;
+    const file = await readableFile(root, path);
+    if (!file || seenCanonicalPaths.has(file.canonicalPath)) return null;
+    const { canonicalPath, size } = file;
+    if (size > Math.min(maxContentFileBytes, remainingBytes)) return { size, text: null };
     const rawText = await readFile(canonicalPath, 'utf8');
     if (isGeneratedAssessment(rawText)) return null;
     seenCanonicalPaths.add(canonicalPath);
-    return { size: metadata.size, text: preserveCase ? rawText : rawText.toLowerCase() };
+    return { size, text: preserveCase ? rawText : rawText.toLowerCase() };
   } catch {
     // Races, unreadable files, and binary content are unavailable evidence.
     return null;
@@ -1335,36 +1391,6 @@ function githubCheckoutPathIsSeparate(value: unknown): boolean {
   return !normalized.split(/[\\/]+/).includes('..');
 }
 
-interface GitHubRunDefaults {
-  shell: unknown;
-  valid: boolean;
-  workingDirectory: unknown;
-}
-
-function githubRunDefaults(value: unknown): GitHubRunDefaults {
-  if (value === undefined) return { shell: undefined, valid: true, workingDirectory: undefined };
-  const defaults = asRecord(value);
-  if (!defaults) return { shell: undefined, valid: false, workingDirectory: undefined };
-  if (defaults.run === undefined) {
-    return { shell: undefined, valid: true, workingDirectory: undefined };
-  }
-  const run = asRecord(defaults.run);
-  return run
-    ? { shell: run.shell, valid: true, workingDirectory: run['working-directory'] }
-    : { shell: undefined, valid: false, workingDirectory: undefined };
-}
-
-function mergeGithubRunDefaults(
-  workflow: GitHubRunDefaults,
-  job: GitHubRunDefaults,
-): GitHubRunDefaults {
-  return {
-    valid: workflow.valid && job.valid,
-    shell: job.shell ?? workflow.shell,
-    workingDirectory: job.workingDirectory ?? workflow.workingDirectory,
-  };
-}
-
 function githubStepInvocations(
   value: unknown,
   defaultWorkingDirectory: unknown,
@@ -1399,45 +1425,6 @@ function githubStepInvocations(
       ...invocation,
       executionGroup: `${executionGroup}:event-${event}`,
     })),
-  );
-}
-
-function githubShellSemantics(
-  value: unknown,
-  runner: unknown,
-): { failFast: boolean; supported: boolean } {
-  if (value === undefined) {
-    return githubRunnerUsesFailFastDefaultShell(runner)
-      ? { failFast: true, supported: true }
-      : { failFast: false, supported: false };
-  }
-  if (typeof value !== 'string') return { failFast: false, supported: false };
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (['bash', 'sh'].includes(normalized)) return { failFast: true, supported: true };
-  if (['bash {0}', 'sh {0}'].includes(normalized)) {
-    return { failFast: false, supported: true };
-  }
-  return { failFast: false, supported: false };
-}
-
-function githubRunnerUsesFailFastDefaultShell(value: unknown): boolean {
-  const labels = (Array.isArray(value) ? value : [value]).filter(
-    (label): label is string => typeof label === 'string',
-  );
-  if (labels.length === 0 || labels.some((label) => label.includes('${{'))) return false;
-  const normalized = labels.map((label) => label.trim().toLowerCase());
-  if (normalized.some((label) => label.includes('windows'))) return false;
-  return normalized.some((label) =>
-    ['ubuntu', 'linux', 'macos'].some((operatingSystem) => label.includes(operatingSystem)),
-  );
-}
-
-function githubWorkingDirectoryIsRoot(value: unknown): boolean {
-  if (value === undefined) return true;
-  if (typeof value !== 'string') return false;
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, '');
-  return ['.', './', '${{github.workspace}}', '$github_workspace', '${github_workspace}'].includes(
-    normalized,
   );
 }
 
@@ -3232,27 +3219,23 @@ async function evaluateHarnessConfig(
       [],
     );
   }
-  const read = async (paths: string[]) =>
-    paths.length === 0
-      ? []
-      : readSearchableFiles(
-          context,
-          paths.map((path) => fg.escapePath(path)),
-          undefined,
-          true,
-        );
+  const unreadProviderFiles: UnreadFile[] = [];
   const providers = await Promise.all(
-    check.providers.map(async ({ id, files }) => ({
-      id,
-      files: await readSearchableFiles(context, files, undefined, true),
-    })),
+    check.providers.map(async ({ id, files: patterns }) => {
+      const { files, unread } = await trackedFiles(context, patterns);
+      unreadProviderFiles.push(...unread);
+      return { id, files };
+    }),
   );
+  const unreadEntryPaths = unreadProviderFiles.map(unreadNote);
   if (check.facet === 'run-caps') {
     const scriptPaths = runCapScriptPaths(providers, check.run_cap_harnesses);
+    const scripts = await trackedFilesAt(context, scriptPaths);
     const outcome = evaluateRunCaps({
       harnesses: check.run_cap_harnesses,
       providers,
-      scripts: new Map((await read(scriptPaths)).map(({ path, text }) => [path, text])),
+      scripts: new Map(scripts.files.map(({ path, text }) => [path, text])),
+      unread: [...unreadEntryPaths, ...scripts.unread.map(unreadNote)],
       roundTerms: check.round_terms,
       decisionTerms: check.decision_terms,
     });
@@ -3261,25 +3244,31 @@ async function evaluateHarnessConfig(
       ...(outcome.enforcement ? { enforcement: outcome.enforcement } : {}),
     };
   }
-  const hookFiles = await read(
+  const hookFiles = await trackedFilesAt(
+    context,
     check.harnesses.flatMap(({ hook_files: files }) => files.map(({ path }) => path)),
   );
-  const unsupportedFiles = await read(
+  const unsupportedFiles = await trackedFilesAt(
+    context,
     check.harnesses.flatMap(({ unsupported_hook_files: files }) => files.map(({ path }) => path)),
   );
-  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles).hooks.flatMap((hook) => {
+  const scriptPaths = parseHarnessHooks(check.harnesses, hookFiles.files).hooks.flatMap((hook) => {
     const resolution = hookCommandScript(hook.harness, hook.command);
     return 'script' in resolution ? [resolution.script] : [];
   });
-  const scripts = new Map(
-    (await read([...new Set(scriptPaths)])).map(({ path, text }) => [path, text]),
-  );
+  const scripts = await trackedFilesAt(context, [...new Set(scriptPaths)]);
   const outcome = evaluateHarnessPreflight({
     harnesses: check.harnesses,
-    hookFiles,
-    unsupportedFiles,
-    scripts,
+    hookFiles: hookFiles.files,
+    unsupportedFiles: unsupportedFiles.files,
+    scripts: new Map(scripts.files.map(({ path, text }) => [path, text])),
     providers,
+    unread: new Set(
+      [hookFiles, unsupportedFiles, scripts]
+        .flatMap(({ unread }) => unread)
+        .map(({ path }) => path),
+    ),
+    unreadEntryPaths,
     sessions: supplement.sessions,
     now: supplement.now,
   });
@@ -3338,14 +3327,13 @@ async function readPermissionRuleFiles(
 ): Promise<PermissionRuleFile[]> {
   const files = await Promise.all(
     check.permission_harnesses.flatMap((harness) =>
-      harness.rule_files.map(async ({ pattern, format }) =>
-        (await readSearchableFiles(context, [pattern], undefined, true)).map(({ path, text }) => ({
-          harness,
-          format,
-          path,
-          text,
-        })),
-      ),
+      harness.rule_files.map(async ({ pattern, format }) => {
+        const matching = await trackedFiles(context, [pattern]);
+        return [
+          ...matching.files.map(({ path, text }) => ({ harness, format, path, text })),
+          ...matching.unread.map(({ path }) => ({ harness, format, path, text: null })),
+        ];
+      }),
     ),
   );
   return files.flat();
@@ -3643,9 +3631,10 @@ function platformRecordResolution(
   const confidence = record.confirmed_by ?? 'none';
   if (record.status === 'not_met') return { confidence, status: 'not_met' };
   if (control.evidence.length === 1) return { confidence, status: 'met' };
-  return (
-    supplementalResolution(attestation, agentEvidence) ?? { confidence: 'none', status: 'unknown' }
-  );
+  const claimed = supplementalResolution(attestation, agentEvidence);
+  if (claimed?.status !== 'met') return claimed ?? { confidence: 'none', status: 'unknown' };
+  // The control passes on the record and the claim together, so it is attested if either one is.
+  return confidence === 'attested' ? { confidence, status: 'met' } : claimed;
 }
 
 function resolveControl(

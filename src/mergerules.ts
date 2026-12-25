@@ -1,6 +1,7 @@
 import { parse } from 'yaml';
 
-import { asRecord, withNotes, type HarnessFile } from './harness.js';
+import type { HarnessFile } from './harness.js';
+import { asRecord, withNotes } from './records.js';
 import type { CheckStatus, MergeRulesRecord } from './schema.js';
 
 /**
@@ -167,6 +168,7 @@ function driftCheckFailures(
   if (!drift?.enabled) return ['the drift check is not enabled'];
   if (drift.last_success === null) return ['the drift check has never succeeded'];
   const age = now.getTime() - new Date(drift.last_success).getTime();
+  if (age < 0) return ['the drift check has a last success dated in the future'];
   if (age <= contract.freshnessDays * dayMilliseconds) return [];
   return [
     `the drift check last succeeded ${Math.floor(age / dayMilliseconds)} day(s) ago, outside its ${contract.freshnessDays}-day window`,

@@ -374,6 +374,7 @@ extensions:
           - executables: [claude]
             arguments: [-p, --print]
           - actions: [anthropics/claude-code-action]
+            argument_inputs: [claude_args]
         cap_arguments: [--max-turns, --max-budget-usd]
       - id: codex
         name: Codex
