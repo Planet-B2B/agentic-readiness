@@ -135,9 +135,13 @@ function executableName(token: string): string {
   return name.toLowerCase().replace(/\.(?:cmd|exe)$/, '');
 }
 
-/** Packages named by an option, or else the first positional argument. */
+/**
+ * Packages named by an option, or else the first positional argument, and those that an option adds
+ * beside it.
+ */
 function launchedPackages(tokens: string[], launcher: PackageLauncher): string[] {
   const named: string[] = [];
+  const extra: string[] = [];
   let positional: string | null = null;
   for (let index = 0; index < tokens.length && positional === null; index += 1) {
     const token = tokens[index] ?? '';
@@ -149,12 +153,15 @@ function launchedPackages(tokens: string[], launcher: PackageLauncher): string[]
     } else if (launcher.package_options.includes(option)) {
       named.push(inlineValue ?? tokens[index + 1] ?? '');
       if (inlineValue === undefined) index += 1;
+    } else if (launcher.extra_package_options.includes(option)) {
+      extra.push(...(inlineValue ?? tokens[index + 1] ?? '').split(','));
+      if (inlineValue === undefined) index += 1;
     } else if (launcher.options_with_values.includes(option) && inlineValue === undefined) {
       index += 1;
     }
   }
-  if (named.length > 0) return named;
-  return positional === null ? [] : [positional];
+  if (named.length === 0 && positional !== null) named.push(positional);
+  return [...named, ...extra];
 }
 
 function splitOption(token: string): [string, string | undefined] {

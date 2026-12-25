@@ -561,6 +561,8 @@ const PackageLauncherSchema = z
     executable: z.string().regex(/^[^\s/]+$/),
     subcommands: z.array(z.string().min(1)).default([]),
     package_options: z.array(z.string().regex(/^-/)).default([]),
+    /** Options that name packages installed beside the one that runs. */
+    extra_package_options: z.array(z.string().regex(/^-/)).default([]),
     options_with_values: z.array(z.string().regex(/^-/)).default([]),
     ecosystem: z.enum(['npm', 'python', 'container']),
   })

@@ -16,8 +16,8 @@ interface Wrapper {
 export interface WrappedCommand {
   /** The position of the command that runs in the end, or of the wrapper this check stopped at. */
   index: number;
-  /** Whether a `timeout` in front of it ends it after a fixed time. */
-  timeLimited: boolean;
+  /** The minutes after which a `timeout` in front of it ends it, or null without a fixed limit. */
+  timeLimit: number | null;
   /** Whether it stopped at a wrapper because it does not know that wrapper's arguments. */
   stopped: boolean;
 }
@@ -126,7 +126,7 @@ export function wrappedCommand(
   words: string[],
   follows: (name: string) => boolean = () => true,
 ): WrappedCommand {
-  const found: WrappedCommand = { index: 0, timeLimited: false, stopped: false };
+  const found: WrappedCommand = { index: 0, timeLimit: null, stopped: false };
   for (;;) {
     const name = baseName(words[found.index] ?? '');
     const wrapper = follows(name) ? commandWrappers.get(name) : undefined;
@@ -134,7 +134,7 @@ export function wrappedCommand(
     const next = afterWrapper(words, found.index + 1, wrapper);
     if (next === null || next.index >= words.length) return { ...found, stopped: true };
     found.index = next.index;
-    found.timeLimited ||= next.timeLimited;
+    found.timeLimit = shorterLimit(found.timeLimit, next.timeLimit);
   }
 }
 
@@ -142,7 +142,7 @@ function afterWrapper(
   words: string[],
   from: number,
   wrapper: Wrapper,
-): Pick<WrappedCommand, 'index' | 'timeLimited'> | null {
+): Pick<WrappedCommand, 'index' | 'timeLimit'> | null {
   const options = new Map<string, string>();
   let index = afterOptions(words, from, wrapper, options);
   if (index !== null && wrapper.subcommands) {
@@ -155,22 +155,35 @@ function afterWrapper(
   if (index === null) return null;
   const duration = words[index] ?? '';
   // Without a duration `timeout` fails, so it limits nothing.
-  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimited: false };
-  return { index: index + 1, timeLimited: endsAfter(duration, options) };
+  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimit: null };
+  return { index: index + 1, timeLimit: endsAfter(duration, options) };
 }
 
 /** Signals that end a command which does not handle them. Signal 0 only asks whether it runs. */
 const endingSignals = /^(?:(?:SIG)?(?:HUP|INT|QUIT|ABRT|KILL|TERM)|1|2|3|6|9|15)$/iu;
 
-/** Whether `timeout` ends the command: a duration of zero switches a limit off. */
-function endsAfter(duration: string, options: Map<string, string>): boolean {
+/** The minutes after which `timeout` ends the command: a duration of zero switches a limit off. */
+function endsAfter(duration: string, options: Map<string, string>): number | null {
   const signal = options.get('-s') ?? options.get('--signal') ?? 'TERM';
-  const killAfter = options.get('-k') ?? options.get('--kill-after') ?? '0';
-  return isPositive(duration) && (endingSignals.test(signal) || isPositive(killAfter));
+  const limit = minutes(duration);
+  if (limit === null || endingSignals.test(signal)) return limit;
+  const killAfter = minutes(options.get('-k') ?? options.get('--kill-after') ?? '0');
+  return killAfter === null ? null : limit + killAfter;
 }
 
-function isPositive(duration: string): boolean {
-  return /^\d+(?:\.\d+)?[smhd]?$/u.test(duration) && Number.parseFloat(duration) > 0;
+const unitMinutes: Record<string, number> = { s: 1 / 60, m: 1, h: 60, d: 1440 };
+
+/** A positive `timeout` duration in minutes; anything else is no limit the scanner can tell. */
+function minutes(duration: string): number | null {
+  const [, amount = '', unit = 's'] = /^(\d+(?:\.\d+)?)([smhd])?$/u.exec(duration) ?? [];
+  const length = Number.parseFloat(amount) * (unitMinutes[unit] ?? 0);
+  return length > 0 ? length : null;
+}
+
+/** The limit that ends a command first; null is no limit. */
+export function shorterLimit(first: number | null, second: number | null): number | null {
+  if (first === null || second === null) return first ?? second;
+  return Math.min(first, second);
 }
 
 /**

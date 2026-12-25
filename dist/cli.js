@@ -424,6 +424,8 @@ var PackageLauncherSchema = z.object({
   executable: z.string().regex(/^[^\s/]+$/),
   subcommands: z.array(z.string().min(1)).default([]),
   package_options: z.array(z.string().regex(/^-/)).default([]),
+  /** Options that name packages installed beside the one that runs. */
+  extra_package_options: z.array(z.string().regex(/^-/)).default([]),
   options_with_values: z.array(z.string().regex(/^-/)).default([]),
   ecosystem: z.enum(["npm", "python", "container"])
 }).strict();
@@ -2052,7 +2054,7 @@ function harnessDenials(entry, commands, sessions, now, rules) {
 }
 function harnessSessions(harness, sessions, now) {
   return sessions.filter(
-    (session) => new Date(session.expires_at) >= now && (session.harness === void 0 || session.harness === harness) && (session.effective_permission_rules !== void 0 || !session.project_settings_trusted)
+    (session) => new Date(session.expires_at) >= now && (session.harness === void 0 || session.harness === harness)
   );
 }
 function listsRule(session, rule) {
@@ -3122,7 +3124,7 @@ function baseName(word) {
   return word.split("/").at(-1) ?? word;
 }
 function wrappedCommand(words, follows = () => true) {
-  const found = { index: 0, timeLimited: false, stopped: false };
+  const found = { index: 0, timeLimit: null, stopped: false };
   for (; ; ) {
     const name = baseName(words[found.index] ?? "");
     const wrapper = follows(name) ? commandWrappers.get(name) : void 0;
@@ -3130,7 +3132,7 @@ function wrappedCommand(words, follows = () => true) {
     const next = afterWrapper(words, found.index + 1, wrapper);
     if (next === null || next.index >= words.length) return { ...found, stopped: true };
     found.index = next.index;
-    found.timeLimited ||= next.timeLimited;
+    found.timeLimit = shorterLimit(found.timeLimit, next.timeLimit);
   }
 }
 function afterWrapper(words, from, wrapper) {
@@ -3145,17 +3147,26 @@ function afterWrapper(words, from, wrapper) {
   }
   if (index === null) return null;
   const duration = words[index] ?? "";
-  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimited: false };
-  return { index: index + 1, timeLimited: endsAfter(duration, options) };
+  if (!wrapper.duration || !/(?:^\.?\d)|\$/u.test(duration)) return { index, timeLimit: null };
+  return { index: index + 1, timeLimit: endsAfter(duration, options) };
 }
 var endingSignals = /^(?:(?:SIG)?(?:HUP|INT|QUIT|ABRT|KILL|TERM)|1|2|3|6|9|15)$/iu;
 function endsAfter(duration, options) {
   const signal = options.get("-s") ?? options.get("--signal") ?? "TERM";
-  const killAfter = options.get("-k") ?? options.get("--kill-after") ?? "0";
-  return isPositive(duration) && (endingSignals.test(signal) || isPositive(killAfter));
+  const limit = minutes(duration);
+  if (limit === null || endingSignals.test(signal)) return limit;
+  const killAfter = minutes(options.get("-k") ?? options.get("--kill-after") ?? "0");
+  return killAfter === null ? null : limit + killAfter;
 }
-function isPositive(duration) {
-  return /^\d+(?:\.\d+)?[smhd]?$/u.test(duration) && Number.parseFloat(duration) > 0;
+var unitMinutes = { s: 1 / 60, m: 1, h: 60, d: 1440 };
+function minutes(duration) {
+  const [, amount = "", unit = "s"] = /^(\d+(?:\.\d+)?)([smhd])?$/u.exec(duration) ?? [];
+  const length = Number.parseFloat(amount) * (unitMinutes[unit] ?? 0);
+  return length > 0 ? length : null;
+}
+function shorterLimit(first, second) {
+  if (first === null || second === null) return first ?? second;
+  return Math.min(first, second);
 }
 function afterOptions(words, from, { flags = [], values = [], assignments = false }, options) {
   let index = from;
@@ -3187,6 +3198,13 @@ var UnsupportedShell = class extends Error {
 };
 var printers = /* @__PURE__ */ new Set(["echo", "printf"]);
 var inlineShells = /^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u;
+var literalMarks = { $: "\uE000", "`": "\uE001" };
+function markLiterals(text) {
+  return text.replace(/[$`]/gu, (character) => literalMarks[character] ?? character);
+}
+function plainText(template) {
+  return template.replaceAll("\uE000", "$").replaceAll("\uE001", "`");
+}
 var maxNestedScripts = 8;
 var assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
 var operators = ["&&", "||", ";;&", ";;", ";&", "|&", ";", "&", "|", "(", ")", "\n"];
@@ -3222,13 +3240,14 @@ function isDeclaration({ words }) {
   return declarations.has(words[0] ?? "");
 }
 function variableChanges(command) {
-  const [name = "", ...rest] = command.words;
+  const { words, assignments } = command.templates;
+  const [name = "", ...rest] = words;
   const filled = name === "printf" && rest[0] === "-v" ? rest.slice(1, 2) : rest;
   if (["mapfile", "read", "readarray", "unset"].includes(name) || filled !== rest) {
     return filled.filter((word) => /^\w+$/u.test(word)).map((variable) => ({ name: variable, value: null, append: false }));
   }
   const declared = isDeclaration(command) ? rest : [];
-  return (command.words.length === 0 ? command.assignments : declared).flatMap((assignment) => {
+  return (words.length === 0 ? assignments : declared).flatMap((assignment) => {
     const [, variable, append, value = ""] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
     return variable === void 0 ? [] : [{ name: variable, value, append: append !== "" }];
   });
@@ -3340,13 +3359,14 @@ var Lexer = class {
     if (target.value === "" && !target.quoted) throw new UnsupportedShell();
     const token = {
       type: "redirect",
-      redirect: { operator: match[0], target: target.value },
+      redirect: { operator: match[0], target: plainText(target.value) },
       body: match[0].endsWith("<<<") ? target.value : null,
       start,
       end: this.index
     };
     if (/<<-?$/u.test(match[0]) && !match[0].endsWith("<<<")) {
-      this.pendingBodies.push({ token, delimiter: target.value });
+      const { value, quoted } = target;
+      this.pendingBodies.push({ token, delimiter: plainText(value), quoted });
     }
     this.found.push(token);
     return true;
@@ -3379,7 +3399,7 @@ var Lexer = class {
     return true;
   }
   readBodies() {
-    for (const { token, delimiter } of this.pendingBodies.splice(0)) {
+    for (const { token, delimiter, quoted } of this.pendingBodies.splice(0)) {
       const lines = [];
       for (; ; ) {
         if (this.index >= this.text.length) throw new UnsupportedShell();
@@ -3391,7 +3411,8 @@ var Lexer = class {
         if (stripped === delimiter) break;
         lines.push(stripped);
       }
-      token.body = lines.join("\n");
+      const body = lines.join("\n");
+      token.body = quoted ? markLiterals(body) : body.replace(/\\([$`])/gu, (_match, escaped) => markLiterals(escaped));
     }
   }
   finishTest(word) {
@@ -3423,7 +3444,7 @@ var Lexer = class {
   }
   wordPart(word, character) {
     if (character === "'") {
-      word.value += this.until("'", this.index + 1);
+      word.value += markLiterals(this.until("'", this.index + 1));
       word.quoted = true;
     } else if (character === '"') {
       this.index += 1;
@@ -3431,11 +3452,11 @@ var Lexer = class {
       this.doubleQuoted(word);
     } else if (character === "\\") {
       const escaped = this.text[this.index + 1] ?? "";
-      if (escaped !== "\n") word.value += escaped;
+      if (escaped !== "\n") word.value += markLiterals(escaped);
       word.quoted = true;
       this.index += 2;
     } else if (character === "$" && this.text[this.index + 1] === "'") {
-      word.value += this.ansiString();
+      word.value += markLiterals(this.ansiString());
       word.quoted = true;
     } else if (character === "<" || character === ">") {
       word.value += character;
@@ -3455,7 +3476,8 @@ var Lexer = class {
       }
       if (character === "\\") {
         const escaped = this.text[this.index + 1] ?? "";
-        if (escaped !== "\n") word.value += /["\\$`]/u.test(escaped) ? escaped : `\\${escaped}`;
+        const special = /["\\$`]/u.test(escaped);
+        if (escaped !== "\n") word.value += special ? markLiterals(escaped) : `\\${escaped}`;
         this.index += 2;
       } else {
         this.expansionOrCharacter(word, character);
@@ -3823,11 +3845,18 @@ var StructureReader = class {
     const from = words.findIndex((word) => !assignmentPattern.test(word.value));
     const split = from < 0 ? words.length : from;
     const bodies = redirects.flatMap(({ body }) => body === null ? [] : [body]);
-    const own = words.slice(split).map(({ value }) => value);
+    const values = words.map(({ value }) => value);
+    const templates = {
+      words: values.slice(split),
+      assignments: values.slice(0, split),
+      hereDocuments: bodies
+    };
+    const own = templates.words.map(plainText);
+    const hereDocuments = bodies.map(plainText);
     return {
       words: own,
-      assignments: words.slice(0, split).map(({ value }) => value),
-      text: [this.source.slice(start, end), ...bodies].join("\n"),
+      assignments: templates.assignments.map(plainText),
+      text: [this.source.slice(start, end), ...hereDocuments].join("\n"),
       line: this.source.slice(0, start).split("\n").length - 1,
       before: this.connector,
       after: ";",
@@ -3837,7 +3866,8 @@ var StructureReader = class {
       ),
       continued: false,
       redirects: redirects.map(({ redirect }) => redirect),
-      hereDocuments: bodies,
+      hereDocuments,
+      templates,
       blocks: this.blocks(),
       nested: this.nestedScripts(words, own),
       live: true
@@ -3885,23 +3915,52 @@ function markUnreachable(commands) {
   for (const command of commands) {
     if (command.blocks.some(({ dead }) => dead)) command.live = false;
   }
-  commands.forEach((command, index) => {
-    if (!command.live || !endsBlock(command)) return;
-    const chain = command.blocks.map(({ id }) => id);
-    for (const later of commands.slice(index + 1)) {
-      if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
-    }
-  });
+  let exiting = /* @__PURE__ */ new Set();
+  let known = -1;
+  while (known !== exiting.size) {
+    known = exiting.size;
+    commands.forEach((command, index) => {
+      if (!command.live || !endsBlock(command, exiting)) return;
+      const chain = command.blocks.map(({ id }) => id);
+      for (const later of commands.slice(index + 1)) {
+        if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
+      }
+    });
+    exiting = exitingFunctions(commands, exiting);
+  }
   const called = calledFunctions(commands);
   for (const command of commands) {
     const name = enclosingFunction(command);
     if (name !== null && !called.has(name)) command.live = false;
   }
 }
-function endsBlock(command) {
-  const [name] = command.words;
-  const ends = name === "exit" || name === "return" || name === "exec" && command.words.length > 1;
-  return ends && runsUnconditionally(command);
+function endsBlock(command, exiting) {
+  return (command.words[0] === "return" || endsScript(command, exiting)) && runsUnconditionally(command);
+}
+function endsScript({ words }, exiting) {
+  const [name = ""] = words;
+  return name === "exit" || name === "exec" && words.length > 1 || exiting.has(name);
+}
+function exitingFunctions(commands, known) {
+  const definitions = /* @__PURE__ */ new Map();
+  for (const command of commands) {
+    const block = command.blocks.filter(({ kind }) => kind === "function").at(-1);
+    if (!block?.name) continue;
+    const definition = definitions.get(block.id) ?? {
+      name: block.name,
+      exits: false,
+      returns: false
+    };
+    definitions.set(block.id, definition);
+    if (!command.live) continue;
+    definition.returns ||= command.words[0] === "return" && !definition.exits;
+    const direct = command.blocks.at(-1) === block && runsUnconditionally(command);
+    definition.exits ||= direct && !definition.returns && endsScript(command, known);
+  }
+  const all = [...definitions.values()];
+  return new Set(
+    all.map(({ name }) => name).filter((name) => all.every((other) => other.name !== name || other.exits))
+  );
 }
 function enclosingFunction({ blocks }) {
   return blocks.filter(({ kind }) => kind === "function").at(-1)?.name ?? null;
@@ -4098,29 +4157,29 @@ function stepLaunches(step, harnesses) {
   const action = actionLaunch(step, harnesses);
   if (action) {
     return [
-      { harness: action, words: null, index: 0, timeLimited: false, readable: true, command: null }
+      { harness: action, words: null, index: 0, timeLimit: null, readable: true, command: null }
     ];
   }
   return typeof step.run === "string" ? commandLaunches(step.run, harnesses) : [];
 }
 function commandLaunches(text, harnesses) {
   const script = parseShell(text);
-  return script ? scriptLaunches(script, harnesses, false) : lineLaunches(text, harnesses);
+  return script ? scriptLaunches(script, harnesses, null) : lineLaunches(text, harnesses);
 }
 function lineLaunches(text, harnesses) {
   return joinedLines(text).flatMap((line) => {
     const words = line.trim().split(/\s+/u).map((token) => token.replace(/^['"]|['"]$/gu, ""));
     const match = launchPosition(words, harnesses);
-    return match ? [{ ...match, words, timeLimited: false, readable: false, command: null }] : [];
+    return match ? [{ ...match, words, timeLimit: null, readable: false, command: null }] : [];
   });
 }
-function scriptLaunches(script, harnesses, timeLimited) {
+function scriptLaunches(script, harnesses, timeLimit) {
   return script.commands.filter(({ live }) => live).flatMap((command) => {
     const run = wrappedCommand(command.words);
-    const inside = timeLimited || run.timeLimited;
+    const inside = shorterLimit(timeLimit, run.timeLimit);
     const own = ownLaunch(command, run.index, harnesses, inside);
     const nested = command.nested.flatMap((inner) => {
-      const limited2 = inner.substitution ? timeLimited : inside;
+      const limited2 = inner.substitution ? timeLimit : inside;
       const known = inner.substitution === true || runsInlineScript(command.words[run.index]);
       return scriptLaunches(inner, harnesses, limited2).map((launch) => ({
         ...launch,
@@ -4136,11 +4195,11 @@ function passesFailureOn(command, inner, launch) {
   const last = inner.commands.at(-1);
   return last !== void 0 && last.text === launch && !last.negated && last.blocks.length === 0;
 }
-function ownLaunch({ words, text }, run, harnesses, timeLimited) {
+function ownLaunch({ words, text }, run, harnesses, timeLimit) {
   if (printers.has(baseName(words[run] ?? ""))) return null;
   const match = launchPosition(words, harnesses);
   if (!match) return null;
-  return { ...match, words, timeLimited, readable: match.index === run, command: text };
+  return { ...match, words, timeLimit, readable: match.index === run, command: text };
 }
 function runsInlineScript(word = "") {
   return word === "eval" || inlineShells.test(baseName(word));
@@ -4249,8 +4308,9 @@ function namesDecisionAt(commands, position, variables, step) {
   if (isDeclaration(command)) return false;
   const known = new Map(variables);
   for (const earlier of commands.slice(0, position)) assign(earlier, known, "runs");
-  const text = [...command.words, ...command.hereDocuments].join(" ");
-  return step.namesDecision(expandVariables(text, known));
+  const { words, hereDocuments } = command.templates;
+  const text = expandVariables([...words, ...hereDocuments].join(" "), known);
+  return step.namesDecision(plainText(text));
 }
 var Walk = class {
   constructor(commands, decision, variables, step, failFast, called) {
@@ -4375,7 +4435,7 @@ var Walk = class {
   write(position, relation2) {
     const command = this.commandAt(position);
     const source = command.words[0] === "tee" ? this.commands[position - 1] : command;
-    const text = source ? printedText(source) : null;
+    const text = source ? printedText({ ...source, ...source.templates }) : null;
     if (text === null) {
       this.opaque = true;
       return;
@@ -4389,7 +4449,7 @@ var Walk = class {
         continue;
       }
       const value = output.slice(split + 1);
-      const fixed = /[$`]/u.test(value) ? null : value;
+      const fixed = /[$`]/u.test(value) ? null : plainText(value);
       const certain = relation2 === "runs" && this.possibleExits.size === 0;
       this.outputs.set(name, certain || this.outputs.get(name) === fixed ? fixed : null);
     }
@@ -4630,14 +4690,21 @@ function runCaps(job, launch) {
     if (typeof value === "number" && value > 0) found.push(`${owner} timeout-minutes ${value}`);
     if (typeof value === "string" && value.includes("${{")) expression = true;
   }
-  if (launch.readable) found.push(...launchCaps(launch));
-  const endsStep = found.some((cap) => !cap.startsWith("job "));
+  const ownCaps = launch.readable ? argumentCapsOf(launch) : [];
+  const timeLimit = launch.readable ? launch.timeLimit : null;
+  if (timeLimit !== null) found.push("a timeout wrapper");
+  found.push(...ownCaps);
+  const jobLimit = positiveNumber(job["timeout-minutes"]) ?? Infinity;
+  const stepLimit = positiveNumber(launch.step["timeout-minutes"]) ?? Infinity;
+  const endsStep = ownCaps.length > 0 || Math.min(stepLimit, timeLimit ?? Infinity) < jobLimit;
   return { found, expression, endsStep };
 }
-function launchCaps({ harness, words, index, timeLimited, step }) {
-  if (words === null) return [...new Set(actionCaps(harness, step))];
-  const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
-  return [.../* @__PURE__ */ new Set([...timeLimited ? ["a timeout wrapper"] : [], ...caps])];
+function positiveNumber(value) {
+  return typeof value === "number" && value > 0 ? value : null;
+}
+function argumentCapsOf({ harness, words, index, step }) {
+  const caps = words === null ? actionCaps(harness, step) : argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
+  return [...new Set(caps)];
 }
 function actionCaps(harness, step) {
   const inputs = new Map(
@@ -4693,7 +4760,7 @@ function decisionSteps(context, launch, caps, terms) {
 function cappedRuns(context, launch, caps) {
   const failed = { job: "failure", outcome: "failure", conclusion: "failure" };
   const cancelled = { job: "cancelled", outcome: "cancelled", conclusion: "cancelled" };
-  if (!caps.endsStep) return [[failed], [cancelled]];
+  if (!caps.endsStep) return [[failed, cancelled]];
   const allowed = { job: "success", outcome: "failure", conclusion: "success" };
   const hidden = { job: "success", outcome: "success", conclusion: "success" };
   const continueOnError = launch.step["continue-on-error"] ?? false;
@@ -4782,7 +4849,7 @@ function gateStepResults(step, job, workflow, input) {
   ].join("\n");
   if (!mentions(text, input.roundTerms) || !mentions(text, input.decisionTerms)) return null;
   const run = githubStepRun(step, job, workflow.document);
-  if (!run?.script) return unreadGate;
+  if (!run?.script || !run.atRoot) return unreadGate;
   const variables = new Map(
     Object.entries(asRecord(step.env) ?? {}).flatMap(
       ([name, value]) => typeof value === "string" && !value.includes("${{") ? [[name, value]] : []
@@ -5032,8 +5099,8 @@ function conditionOnDrafts(condition, starts, skippedJob) {
     if (onDraft === "unknown" && otherwise === "unknown") return [readsDraft ? "unknown" : "runs"];
     return [onDraft];
   });
-  if (results.length === 0 || results.includes("runs")) return "runs";
-  return results.includes("unknown") ? "unknown" : "skipped";
+  if (results.includes("skipped")) return "skipped";
+  return results.includes("unknown") ? "unknown" : "runs";
 }
 function producesCheck(jobId, job, check) {
   const name = typeof job.name === "string" && job.name.trim() !== "" ? job.name.trim() : jobId;
@@ -5444,6 +5511,7 @@ function executableName(token) {
 }
 function launchedPackages(tokens, launcher) {
   const named = [];
+  const extra = [];
   let positional = null;
   for (let index = 0; index < tokens.length && positional === null; index += 1) {
     const token = tokens[index] ?? "";
@@ -5455,12 +5523,15 @@ function launchedPackages(tokens, launcher) {
     } else if (launcher.package_options.includes(option)) {
       named.push(inlineValue ?? tokens[index + 1] ?? "");
       if (inlineValue === void 0) index += 1;
+    } else if (launcher.extra_package_options.includes(option)) {
+      extra.push(...(inlineValue ?? tokens[index + 1] ?? "").split(","));
+      if (inlineValue === void 0) index += 1;
     } else if (launcher.options_with_values.includes(option) && inlineValue === void 0) {
       index += 1;
     }
   }
-  if (named.length > 0) return named;
-  return positional === null ? [] : [positional];
+  if (named.length === 0 && positional !== null) named.push(positional);
+  return [...named, ...extra];
 }
 function splitOption(token) {
   const equals = token.startsWith("-") ? token.indexOf("=") : -1;
@@ -5719,6 +5790,33 @@ var silentCommands = /* @__PURE__ */ new Set([
   "test",
   "true"
 ]);
+var quietCommands = /* @__PURE__ */ new Set([
+  ...silentCommands,
+  "break",
+  "chmod",
+  "continue",
+  "cp",
+  "kill",
+  "let",
+  "ln",
+  "mapfile",
+  "mkdir",
+  "mv",
+  "read",
+  "readarray",
+  "return",
+  "rm",
+  "rmdir",
+  "shift",
+  "shopt",
+  "sleep",
+  "touch",
+  "trap",
+  "typeset",
+  "umask",
+  "unset",
+  "wait"
+]);
 var computed = /[$`]/u;
 var variableReference = /\$(?:\{(\w+)\}|(\w+))/gu;
 var maxCombinations = 16;
@@ -5743,11 +5841,20 @@ function decisionOutput(commands, decision, event) {
 function printsMore(commands, position) {
   const { blocks } = commands[position] ?? { blocks: [] };
   return commands.some((other, index) => {
-    if (outputTarget(other) !== "stdout" || !printedText(other)?.trim()) return false;
+    if (outputTarget(other) !== "stdout" || printsNothing(other)) return false;
     if (index < position) return relation(commands, index, position) === "certain";
     const sameBlock = other.blocks.length === blocks.length && other.blocks.every(({ id }, level) => id === blocks[level]?.id);
     return index > position && sameBlock && runsUnconditionally(other);
   });
+}
+function printsNothing(command) {
+  const [name = "", ...rest] = command.words;
+  if (quietCommands.has(name) || name.startsWith("[[") || name.startsWith("((")) return true;
+  if (/^(?:[efz]?grep|rg)$/u.test(name) && rest.some((word) => /^-\w*q|^--quiet$/u.test(word))) {
+    return true;
+  }
+  if (name === "git" && rest.includes("--quiet")) return true;
+  return printedText(command)?.trim() === "";
 }
 function printedDecision(command, { path, value, event_path: eventPath }, event) {
   const text = printedText(command);
@@ -5812,11 +5919,11 @@ function expandedCommands(commands, position) {
   const command = commands[position];
   if (!command) return [];
   const values = valuesBefore(commands, position);
-  const text = [...command.words, ...command.hereDocuments].join("\n");
-  return combinations(text, values).map((known) => ({
+  const { words, hereDocuments } = command.templates;
+  return combinations([...words, ...hereDocuments].join("\n"), values).map((known) => ({
     ...command,
-    words: command.words.map((word) => expandVariables(word, known)),
-    hereDocuments: command.hereDocuments.map((body) => expandVariables(body, known))
+    words: words.map((word) => plainText(expandVariables(word, known))),
+    hereDocuments: hereDocuments.map((body) => plainText(expandVariables(body, known)))
   }));
 }
 function valuesBefore(commands, position) {

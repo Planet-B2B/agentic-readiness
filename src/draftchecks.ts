@@ -123,8 +123,10 @@ function draftSkip(
 
 /**
  * What a condition does on every start of the workflow for a draft pull request, optionally after a
- * needed job was skipped. A start that skips the job for other pull requests too says nothing about
- * drafts, and an undecided condition counts as running when it reads nothing that drafts change.
+ * needed job was skipped. One start that skips drafts is enough, because its skipped check stands
+ * for the commit that started it. A start that skips the job for other pull requests too says
+ * nothing about drafts, and an undecided condition counts as running when it reads nothing that
+ * drafts change.
  */
 function conditionOnDrafts(
   condition: unknown,
@@ -158,8 +160,8 @@ function conditionOnDrafts(
     if (onDraft === 'unknown' && otherwise === 'unknown') return [readsDraft ? 'unknown' : 'runs'];
     return [onDraft];
   });
-  if (results.length === 0 || results.includes('runs')) return 'runs';
-  return results.includes('unknown') ? 'unknown' : 'skipped';
+  if (results.includes('skipped')) return 'skipped';
+  return results.includes('unknown') ? 'unknown' : 'runs';
 }
 
 /** A matrix job adds its values in brackets, and a reusable workflow adds the called job's name. */

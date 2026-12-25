@@ -5104,6 +5104,59 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       ['set-in-another-branch', 'not_met', ['if $ok; then p=$block; else echo "$p"; fi']],
       ['set-in-a-subshell', 'not_met', ['(payload=$block)', 'echo "$payload"']],
       ['after-other-output', 'unknown', ['echo "Checking"', 'echo "$block"']],
+      ['after-a-command-that-may-print', 'unknown', ['command -v bash', 'echo "$block"']],
+      ['before-a-command-that-may-print', 'unknown', ['echo "$block"', 'node --version']],
+      [
+        'among-commands-that-print-nothing',
+        'met',
+        [
+          'mkdir -p logs',
+          '[[ -f .ok ]] && exit 0',
+          'grep -q strict .npmrc',
+          'command -v node >/dev/null',
+          'node --version >&2',
+          'echo "$block"',
+        ],
+      ],
+      ['behind-a-literal-reference', 'not_met', ["echo '$block'"]],
+      ['behind-an-escaped-reference', 'not_met', ['echo "\\$block"']],
+      [
+        'with-its-value-from-a-variable',
+        'met',
+        ['verdict=block', 'echo "{\\"decision\\":\\"$verdict\\"}"'],
+      ],
+      [
+        'with-a-literal-reference-as-its-value',
+        'unknown',
+        ['verdict=block', 'echo \'{"decision":"$verdict"}\''],
+      ],
+      ['in-a-literal-here-document', 'not_met', ["cat <<'END'", '$block', 'END']],
+      ['in-a-here-document', 'met', ['cat <<END', '$block', 'END']],
+      [
+        'after-a-function-that-exits',
+        'not_met',
+        ['finish() { exit 0; }', 'finish', 'echo "$block"'],
+      ],
+      [
+        'after-a-function-that-exits-through-another',
+        'not_met',
+        ['leave() { exit 0; }', 'finish() { leave; }', 'finish', 'echo "$block"'],
+      ],
+      [
+        'after-a-function-that-returns',
+        'met',
+        ['check() { return 0; exit 0; }', 'check', 'echo "$block"'],
+      ],
+      [
+        'after-a-function-that-may-return-first',
+        'met',
+        ['check() { test -f .ok && return 0; exit 0; }', 'check', 'echo "$block"'],
+      ],
+      [
+        'after-a-function-that-exits-in-a-subshell',
+        'met',
+        ['finish() { exit 0; }', '(finish)', 'echo "$block"'],
+      ],
     ] as const
   ).map(([id, status, lines]) =>
     v05PreflightScriptCase(`decision-${id}`, status, [
@@ -5412,6 +5465,16 @@ const v05AuthorityEdgeCases: CalibrationCase[] = [
       v05PlatformRecord(v05MergePermitted),
       v05PermissionSession(['Bash(gh pr merge *)']),
       v05PermissionSession([], { entry_path: 'scheduled run' }),
+    ],
+  ),
+  v05AuthorityCase(
+    'one-session-that-recorded-no-rules',
+    { '.claude/settings.json': v05Permissions({ deny: ['Bash(gh pr merge *)'] }) },
+    'unknown',
+    [
+      v05PlatformRecord(v05MergePermitted),
+      v05PermissionSession(['Bash(gh pr merge *)']),
+      v05SessionRecord({ entry_path: 'scheduled run' }),
     ],
   ),
   v05AuthorityCase(
@@ -5787,6 +5850,60 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
     v05RunCapWorkflow('[workflow_dispatch]', v05AgentJob(v05Codex, { timeout: '30' })),
     'met',
     'job timeout-minutes 30',
+  ),
+  ...(
+    [
+      ['job-timeout-with-a-decision-on-failure', 'unknown', '30', '', '', 'failure()'],
+      ['job-timeout-with-a-decision-that-always-runs', 'met', '30', '', '', 'always()'],
+      ['step-timeout-before-the-job-timeout', 'met', '30', '15', '', 'failure()'],
+      ['step-timeout-after-the-job-timeout', 'unknown', '30', '60', '', 'failure()'],
+      ['step-timeout-equal-to-the-job-timeout', 'unknown', '30', '30', '', 'failure()'],
+      ['timeout-wrapper-before-the-job-timeout', 'met', '30', '', 'timeout 900 ', 'failure()'],
+      ['timeout-wrapper-after-the-job-timeout', 'unknown', '30', '', 'timeout 1h ', 'failure()'],
+      [
+        'timeout-wrapper-that-kills-after-the-job-timeout',
+        'unknown',
+        '30',
+        '',
+        'timeout -s USR1 -k 10m 25m ',
+        'failure()',
+      ],
+    ] as const
+  ).map(([id, status, job, step, wrapper, condition]) =>
+    v05RunCap(
+      id,
+      v05RunCapWorkflow(
+        '[workflow_dispatch]',
+        v05AgentJob(
+          [
+            '      - name: Agent',
+            `        run: ${wrapper}codex exec "Fix the failing build"`,
+            ...(step === '' ? [] : [`        timeout-minutes: ${step}`]),
+          ],
+          {
+            timeout: job,
+            after: [
+              '      - name: Hand off',
+              `        if: ${condition}`,
+              '        run: gh pr edit "$PR" --add-label needs-human',
+            ],
+          },
+        ),
+      ),
+      status,
+    ),
+  ),
+  v05RunCap(
+    'round-gate-in-another-directory',
+    v05RunCapWorkflow(
+      '[issue_comment]',
+      v05AgentJob(
+        [...v05Claude(' --max-turns 20'), "        if: steps.rounds.outputs.over_budget != 'true'"],
+        { before: v05Gate(['        working-directory: tools']) },
+      ),
+    ),
+    'unknown',
+    'cannot tell whether step "Count rounds" stops it',
   ),
   v05RunCap(
     'timeout-wrapper',

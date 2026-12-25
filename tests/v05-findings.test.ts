@@ -86,6 +86,12 @@ describe('draft-skipped required checks', () => {
     expect(draftSkippedChecks(files, ['lint']).issues).toHaveLength(1);
   });
 
+  it('reports a job that runs when a pull request opens but skips later draft commits', () => {
+    const condition = "github.event.action == 'opened' || github.event.pull_request.draft == false";
+    const files = jobs(`  lint:\n    if: ${condition}\n    steps: [{ run: npm run lint }]\n`);
+    expect(draftSkippedChecks(files, ['lint']).issues).toHaveLength(1);
+  });
+
   it('does not report a job that no pull request starts', () => {
     const files = jobs(
       "  publish:\n    if: github.event_name == 'push'\n    steps: [{ run: npm publish }]\n",
@@ -288,6 +294,7 @@ describe('tool-server definitions', () => {
       executable: 'npx',
       subcommands: [],
       package_options: ['-p', '--package'],
+      extra_package_options: [],
       options_with_values: ['--registry'],
       ecosystem: 'npm',
     },
@@ -295,6 +302,7 @@ describe('tool-server definitions', () => {
       executable: 'uv',
       subcommands: ['tool', 'run'],
       package_options: ['--from'],
+      extra_package_options: ['--with'],
       options_with_values: ['--python'],
       ecosystem: 'python',
     },
@@ -302,6 +310,7 @@ describe('tool-server definitions', () => {
       executable: 'docker',
       subcommands: ['run'],
       package_options: [],
+      extra_package_options: [],
       options_with_values: ['-e', '--name'],
       ecosystem: 'container',
     },
@@ -338,6 +347,9 @@ describe('tool-server definitions', () => {
     ['npm later in a shell command', 'bash', ['-lc', 'cd tools && npx server']],
     ['python without a version', 'uv', ['tool', 'run', '--python', '3.12', 'server']],
     ['python with a range', 'uv', ['tool', 'run', '--from', 'server>=1.0', 'start']],
+    ['a plugin beside the server', 'uv', ['tool', 'run', '--with', 'plugin', 'server==1.4.0']],
+    ['one of several plugins', 'uv', ['tool', 'run', '--with=a==1.0,b', 'server==1.4.0']],
+    ['a server beside a plugin', 'uv', ['tool', 'run', '--with', 'plugin==2.0', 'server']],
     ['a container without a tag', 'docker', ['run', '-i', '-e', 'MODE', 'example/server']],
     ['a container with a moving tag', '/usr/bin/docker', ['run', 'example/server:1']],
     ['a branch of a repository', 'npx', ['github:example/server#main']],
@@ -351,6 +363,11 @@ describe('tool-server definitions', () => {
     ['an exact npm version', 'npx', ['-y', '@example/server@1.2.3']],
     ['an exact version in an option', 'npx', ['-p', 'server@1.2.3', 'start-server']],
     ['an exact python version', 'uv', ['tool', 'run', '--from', 'server==1.4.0', 'start']],
+    [
+      'an exact plugin version',
+      'uv',
+      ['tool', 'run', '--with', 'plugin==2.0', '--from', 'server==1.4.0', 'start'],
+    ],
     ['a container digest', 'docker', ['run', '--name', 'server', `example/server@${digest}`]],
     ['a full container version', 'docker', ['run', 'example/server:1.2.3']],
     ['a commit', 'npx', [`github:example/server#${'b'.repeat(40)}`]],

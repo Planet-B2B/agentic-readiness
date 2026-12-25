@@ -31,11 +31,13 @@ finding_extensions:
       - executable: uvx
         ecosystem: python
         package_options: [--from]
+        extra_package_options: [--with]
         options_with_values:
           &uv_options [
             -p,
             --python,
-            --with,
+            --with-editable,
+            --with-requirements,
             --index,
             --index-url,
             --extra-index-url,
@@ -46,6 +48,7 @@ finding_extensions:
         subcommands: [tool, run]
         ecosystem: python
         package_options: [--from]
+        extra_package_options: [--with]
         options_with_values: *uv_options
       - executable: pipx
         subcommands: [run]

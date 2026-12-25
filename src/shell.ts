@@ -45,6 +45,8 @@ export interface ShellCommand {
   /** In the order they apply, starting with those of the enclosing compound commands. */
   redirects: ShellRedirect[];
   hereDocuments: string[];
+  /** The same texts with a mark for each `$` and backtick that quoting makes literal. */
+  templates: { words: string[]; assignments: string[]; hereDocuments: string[] };
   /** Enclosing blocks, outermost first. */
   blocks: ShellBlock[];
   /** Scripts in command substitutions, and strings given to `sh -c` or `eval`. */
@@ -80,6 +82,18 @@ class UnsupportedShell extends Error {}
 export const printers = new Set(['echo', 'printf']);
 /** Commands that run the string after `-c` as a script. */
 export const inlineShells = /^(?:(?:ba|da|z|k)?sh|su|runuser|script|flock)$/u;
+
+/** Stand in for a `$` and a backtick that quotes or a backslash keep the shell from expanding. */
+const literalMarks: Record<string, string> = { $: '\u{E000}', '`': '\u{E001}' };
+
+function markLiterals(text: string): string {
+  return text.replace(/[$`]/gu, (character) => literalMarks[character] ?? character);
+}
+
+/** Turns the marks of literal characters back into the characters. */
+export function plainText(template: string): string {
+  return template.replaceAll('\u{E000}', '$').replaceAll('\u{E001}', '`');
+}
 
 const maxNestedScripts = 8;
 const assignmentPattern = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/u;
@@ -141,9 +155,10 @@ export interface VariableChange {
   append: boolean;
 }
 
-/** The variables a command sets for the commands after it. */
+/** The variables a command sets for the commands after it, with their values as templates. */
 export function variableChanges(command: ShellCommand): VariableChange[] {
-  const [name = '', ...rest] = command.words;
+  const { words, assignments } = command.templates;
+  const [name = '', ...rest] = words;
   const filled = name === 'printf' && rest[0] === '-v' ? rest.slice(1, 2) : rest;
   if (['mapfile', 'read', 'readarray', 'unset'].includes(name) || filled !== rest) {
     return filled
@@ -152,13 +167,16 @@ export function variableChanges(command: ShellCommand): VariableChange[] {
   }
   // Assignments in front of a command hold for that command only.
   const declared = isDeclaration(command) ? rest : [];
-  return (command.words.length === 0 ? command.assignments : declared).flatMap((assignment) => {
+  return (words.length === 0 ? assignments : declared).flatMap((assignment) => {
     const [, variable, append, value = ''] = /^(\w+)(\+?)=([\s\S]*)$/u.exec(assignment) ?? [];
     return variable === undefined ? [] : [{ name: variable, value, append: append !== '' }];
   });
 }
 
-/** Replaces references to variables with a known value; the others stay as written. */
+/**
+ * Replaces references to variables with a known value; the others stay as written. In a template,
+ * the marked literal characters are no references.
+ */
 export function expandVariables(
   text: string,
   variables: ReadonlyMap<string, string | null>,
@@ -245,7 +263,11 @@ export function quotedWords(text: string): string[] | null {
 class Lexer {
   private index = 0;
   private readonly found: LexToken[] = [];
-  private readonly pendingBodies: Array<{ token: RedirectToken; delimiter: string }> = [];
+  private readonly pendingBodies: Array<{
+    token: RedirectToken;
+    delimiter: string;
+    quoted: boolean;
+  }> = [];
 
   constructor(private readonly text: string) {}
 
@@ -286,13 +308,14 @@ class Lexer {
     if (target.value === '' && !target.quoted) throw new UnsupportedShell();
     const token: RedirectToken = {
       type: 'redirect',
-      redirect: { operator: match[0], target: target.value },
+      redirect: { operator: match[0], target: plainText(target.value) },
       body: match[0].endsWith('<<<') ? target.value : null,
       start,
       end: this.index,
     };
     if (/<<-?$/u.test(match[0]) && !match[0].endsWith('<<<')) {
-      this.pendingBodies.push({ token, delimiter: target.value });
+      const { value, quoted } = target;
+      this.pendingBodies.push({ token, delimiter: plainText(value), quoted });
     }
     this.found.push(token);
     return true;
@@ -328,7 +351,7 @@ class Lexer {
   }
 
   private readBodies(): void {
-    for (const { token, delimiter } of this.pendingBodies.splice(0)) {
+    for (const { token, delimiter, quoted } of this.pendingBodies.splice(0)) {
       const lines: string[] = [];
       for (;;) {
         if (this.index >= this.text.length) throw new UnsupportedShell();
@@ -340,7 +363,11 @@ class Lexer {
         if (stripped === delimiter) break;
         lines.push(stripped);
       }
-      token.body = lines.join('\n');
+      const body = lines.join('\n');
+      // A quoted delimiter switches every expansion off; otherwise a backslash does so for one.
+      token.body = quoted
+        ? markLiterals(body)
+        : body.replace(/\\([$`])/gu, (_match, escaped: string) => markLiterals(escaped));
     }
   }
 
@@ -375,7 +402,7 @@ class Lexer {
 
   private wordPart(word: WordToken, character: string): void {
     if (character === "'") {
-      word.value += this.until("'", this.index + 1);
+      word.value += markLiterals(this.until("'", this.index + 1));
       word.quoted = true;
     } else if (character === '"') {
       this.index += 1;
@@ -383,11 +410,11 @@ class Lexer {
       this.doubleQuoted(word);
     } else if (character === '\\') {
       const escaped = this.text[this.index + 1] ?? '';
-      if (escaped !== '\n') word.value += escaped;
+      if (escaped !== '\n') word.value += markLiterals(escaped);
       word.quoted = true;
       this.index += 2;
     } else if (character === '$' && this.text[this.index + 1] === "'") {
-      word.value += this.ansiString();
+      word.value += markLiterals(this.ansiString());
       word.quoted = true;
     } else if (character === '<' || character === '>') {
       word.value += character;
@@ -408,7 +435,8 @@ class Lexer {
       }
       if (character === '\\') {
         const escaped = this.text[this.index + 1] ?? '';
-        if (escaped !== '\n') word.value += /["\\$`]/u.test(escaped) ? escaped : `\\${escaped}`;
+        const special = /["\\$`]/u.test(escaped);
+        if (escaped !== '\n') word.value += special ? markLiterals(escaped) : `\\${escaped}`;
         this.index += 2;
       } else {
         this.expansionOrCharacter(word, character);
@@ -844,11 +872,18 @@ class StructureReader {
     const from = words.findIndex((word) => !assignmentPattern.test(word.value));
     const split = from < 0 ? words.length : from;
     const bodies = redirects.flatMap(({ body }) => (body === null ? [] : [body]));
-    const own = words.slice(split).map(({ value }) => value);
+    const values = words.map(({ value }) => value);
+    const templates = {
+      words: values.slice(split),
+      assignments: values.slice(0, split),
+      hereDocuments: bodies,
+    };
+    const own = templates.words.map(plainText);
+    const hereDocuments = bodies.map(plainText);
     return {
       words: own,
-      assignments: words.slice(0, split).map(({ value }) => value),
-      text: [this.source.slice(start, end), ...bodies].join('\n'),
+      assignments: templates.assignments.map(plainText),
+      text: [this.source.slice(start, end), ...hereDocuments].join('\n'),
       line: this.source.slice(0, start).split('\n').length - 1,
       before: this.connector,
       after: ';',
@@ -858,7 +893,8 @@ class StructureReader {
       ),
       continued: false,
       redirects: redirects.map(({ redirect }) => redirect),
-      hereDocuments: bodies,
+      hereDocuments,
+      templates,
       blocks: this.blocks(),
       nested: this.nestedScripts(words, own),
       live: true,
@@ -921,13 +957,19 @@ function markUnreachable(commands: ShellCommand[]): void {
   for (const command of commands) {
     if (command.blocks.some(({ dead }) => dead)) command.live = false;
   }
-  commands.forEach((command, index) => {
-    if (!command.live || !endsBlock(command)) return;
-    const chain = command.blocks.map(({ id }) => id);
-    for (const later of commands.slice(index + 1)) {
-      if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
-    }
-  });
+  let exiting = new Set<string>();
+  let known = -1;
+  while (known !== exiting.size) {
+    known = exiting.size;
+    commands.forEach((command, index) => {
+      if (!command.live || !endsBlock(command, exiting)) return;
+      const chain = command.blocks.map(({ id }) => id);
+      for (const later of commands.slice(index + 1)) {
+        if (chain.every((id, level) => later.blocks[level]?.id === id)) later.live = false;
+      }
+    });
+    exiting = exitingFunctions(commands, exiting);
+  }
   const called = calledFunctions(commands);
   for (const command of commands) {
     const name = enclosingFunction(command);
@@ -935,11 +977,42 @@ function markUnreachable(commands: ShellCommand[]): void {
   }
 }
 
-function endsBlock(command: ShellCommand): boolean {
-  const [name] = command.words;
-  const ends =
-    name === 'exit' || name === 'return' || (name === 'exec' && command.words.length > 1);
-  return ends && runsUnconditionally(command);
+function endsBlock(command: ShellCommand, exiting: ReadonlySet<string>): boolean {
+  return (
+    (command.words[0] === 'return' || endsScript(command, exiting)) && runsUnconditionally(command)
+  );
+}
+
+/** Whether a command ends the whole script: by itself, or as a call to a function that does. */
+function endsScript({ words }: ShellCommand, exiting: ReadonlySet<string>): boolean {
+  const [name = ''] = words;
+  return name === 'exit' || (name === 'exec' && words.length > 1) || exiting.has(name);
+}
+
+/** The functions that end the script whenever they are called, in every definition of the name. */
+function exitingFunctions(commands: ShellCommand[], known: ReadonlySet<string>): Set<string> {
+  const definitions = new Map<number, { name: string; exits: boolean; returns: boolean }>();
+  for (const command of commands) {
+    const block = command.blocks.filter(({ kind }) => kind === 'function').at(-1);
+    if (!block?.name) continue;
+    const definition = definitions.get(block.id) ?? {
+      name: block.name,
+      exits: false,
+      returns: false,
+    };
+    definitions.set(block.id, definition);
+    if (!command.live) continue;
+    // A `return` that may run first leaves the function without ending the script.
+    definition.returns ||= command.words[0] === 'return' && !definition.exits;
+    const direct = command.blocks.at(-1) === block && runsUnconditionally(command);
+    definition.exits ||= direct && !definition.returns && endsScript(command, known);
+  }
+  const all = [...definitions.values()];
+  return new Set(
+    all
+      .map(({ name }) => name)
+      .filter((name) => all.every((other) => other.name !== name || other.exits)),
+  );
 }
 
 function enclosingFunction({ blocks }: ShellCommand): string | null {

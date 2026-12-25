@@ -285,15 +285,14 @@ function harnessDenials(
 }
 
 /**
- * The unexpired sessions that say something about a harness's permission rules: those that recorded
- * the rules in effect, and those that never trusted the project settings the rules come from.
+ * The unexpired sessions of a harness. One that did not record the rules in effect confirms no
+ * denial, so it stays in the count and leaves the question open.
  */
 function harnessSessions(harness: string, sessions: HarnessSession[], now: Date): HarnessSession[] {
   return sessions.filter(
     (session) =>
       new Date(session.expires_at) >= now &&
-      (session.harness === undefined || session.harness === harness) &&
-      (session.effective_permission_rules !== undefined || !session.project_settings_trusted),
+      (session.harness === undefined || session.harness === harness),
   );
 }
 

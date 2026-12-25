@@ -6,7 +6,7 @@ import {
   type ShellCommand,
   type ShellScript,
 } from './shell.js';
-import { baseName, wrappedCommand } from './wrappers.js';
+import { baseName, shorterLimit, wrappedCommand } from './wrappers.js';
 
 /** Finds the commands and CI actions that start an agent harness without a person watching. */
 
@@ -22,8 +22,8 @@ export interface AgentLaunch<Entry extends Launchable> {
   words: string[] | null;
   /** The position of the harness executable in `words`. */
   index: number;
-  /** Whether a `timeout` around the launch ends it after a fixed time. */
-  timeLimited: boolean;
+  /** The minutes after which a `timeout` around the launch ends it, or null without a fixed limit. */
+  timeLimit: number | null;
   /** False when the words are only a guess, or may be data for a command this check does not know. */
   readable: boolean;
   /** The text of the step's own command that runs the launch, or null when that is not known. */
@@ -38,7 +38,7 @@ export function stepLaunches<Entry extends Launchable>(
   const action = actionLaunch(step, harnesses);
   if (action) {
     return [
-      { harness: action, words: null, index: 0, timeLimited: false, readable: true, command: null },
+      { harness: action, words: null, index: 0, timeLimit: null, readable: true, command: null },
     ];
   }
   return typeof step.run === 'string' ? commandLaunches(step.run, harnesses) : [];
@@ -49,7 +49,7 @@ function commandLaunches<Entry extends Launchable>(
   harnesses: Entry[],
 ): AgentLaunch<Entry>[] {
   const script = parseShell(text);
-  return script ? scriptLaunches(script, harnesses, false) : lineLaunches(text, harnesses);
+  return script ? scriptLaunches(script, harnesses, null) : lineLaunches(text, harnesses);
 }
 
 /** Launches found line by line, for text whose structure is not read: better one too many. */
@@ -63,24 +63,24 @@ export function lineLaunches<Entry extends Launchable>(
       .split(/\s+/u)
       .map((token) => token.replace(/^['"]|['"]$/gu, ''));
     const match = launchPosition(words, harnesses);
-    return match ? [{ ...match, words, timeLimited: false, readable: false, command: null }] : [];
+    return match ? [{ ...match, words, timeLimit: null, readable: false, command: null }] : [];
   });
 }
 
 function scriptLaunches<Entry extends Launchable>(
   script: ShellScript,
   harnesses: Entry[],
-  timeLimited: boolean,
+  timeLimit: number | null,
 ): AgentLaunch<Entry>[] {
   return script.commands
     .filter(({ live }) => live)
     .flatMap((command) => {
       const run = wrappedCommand(command.words);
-      const inside = timeLimited || run.timeLimited;
+      const inside = shorterLimit(timeLimit, run.timeLimit);
       const own = ownLaunch(command, run.index, harnesses, inside);
       const nested = command.nested.flatMap((inner) => {
         // A substitution runs before the command that uses it, so only `sh -c` strings are wrapped.
-        const limited = inner.substitution ? timeLimited : inside;
+        const limited = inner.substitution ? timeLimit : inside;
         const known = inner.substitution === true || runsInlineScript(command.words[run.index]);
         return scriptLaunches(inner, harnesses, limited).map((launch) => ({
           ...launch,
@@ -109,12 +109,12 @@ function ownLaunch<Entry extends Launchable>(
   { words, text }: ShellCommand,
   run: number,
   harnesses: Entry[],
-  timeLimited: boolean,
+  timeLimit: number | null,
 ): AgentLaunch<Entry> | null {
   if (printers.has(baseName(words[run] ?? ''))) return null;
   const match = launchPosition(words, harnesses);
   if (!match) return null;
-  return { ...match, words, timeLimited, readable: match.index === run, command: text };
+  return { ...match, words, timeLimit, readable: match.index === run, command: text };
 }
 
 function runsInlineScript(word = ''): boolean {

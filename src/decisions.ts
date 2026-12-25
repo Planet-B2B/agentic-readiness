@@ -4,6 +4,7 @@ import {
   expandVariables,
   listStart,
   outputTarget,
+  plainText,
   printedText,
   runsUnconditionally,
   type ShellCommand,
@@ -36,6 +37,35 @@ export const silentCommands = new Set([
   'true',
 ]);
 
+/** More commands that print nothing on standard output, at least in the way scripts use them. */
+const quietCommands = new Set([
+  ...silentCommands,
+  'break',
+  'chmod',
+  'continue',
+  'cp',
+  'kill',
+  'let',
+  'ln',
+  'mapfile',
+  'mkdir',
+  'mv',
+  'read',
+  'readarray',
+  'return',
+  'rm',
+  'rmdir',
+  'shift',
+  'shopt',
+  'sleep',
+  'touch',
+  'trap',
+  'typeset',
+  'umask',
+  'unset',
+  'wait',
+]);
+
 /** A value the scanner could not work out, because the script computes it. */
 const computed = /[$`]/u;
 const variableReference = /\$(?:\{(\w+)\}|(\w+))/gu;
@@ -66,17 +96,31 @@ export function decisionOutput(
   return outputs.includes('unclear') ? 'unclear' : 'absent';
 }
 
-/** Whether other output surely surrounds what this command prints, so that it is no JSON object. */
+/**
+ * Whether another command that surely runs may print around what this command prints, so that the
+ * output may be no JSON object. A command whose output the scanner cannot tell counts as printing.
+ */
 function printsMore(commands: ShellCommand[], position: number): boolean {
   const { blocks } = commands[position] ?? { blocks: [] };
   return commands.some((other, index) => {
-    if (outputTarget(other) !== 'stdout' || !printedText(other)?.trim()) return false;
+    if (outputTarget(other) !== 'stdout' || printsNothing(other)) return false;
     if (index < position) return relation(commands, index, position) === 'certain';
     const sameBlock =
       other.blocks.length === blocks.length &&
       other.blocks.every(({ id }, level) => id === blocks[level]?.id);
     return index > position && sameBlock && runsUnconditionally(other);
   });
+}
+
+function printsNothing(command: ShellCommand): boolean {
+  const [name = '', ...rest] = command.words;
+  // A whole `[[ ... ]]` or `(( ... ))` test is one word.
+  if (quietCommands.has(name) || name.startsWith('[[') || name.startsWith('((')) return true;
+  if (/^(?:[efz]?grep|rg)$/u.test(name) && rest.some((word) => /^-\w*q|^--quiet$/u.test(word))) {
+    return true;
+  }
+  if (name === 'git' && rest.includes('--quiet')) return true;
+  return printedText(command)?.trim() === '';
 }
 
 function printedDecision(
@@ -163,11 +207,11 @@ function expandedCommands(commands: ShellCommand[], position: number): ShellComm
   const command = commands[position];
   if (!command) return [];
   const values = valuesBefore(commands, position);
-  const text = [...command.words, ...command.hereDocuments].join('\n');
-  return combinations(text, values).map((known) => ({
+  const { words, hereDocuments } = command.templates;
+  return combinations([...words, ...hereDocuments].join('\n'), values).map((known) => ({
     ...command,
-    words: command.words.map((word) => expandVariables(word, known)),
-    hereDocuments: command.hereDocuments.map((body) => expandVariables(body, known)),
+    words: words.map((word) => plainText(expandVariables(word, known))),
+    hereDocuments: hereDocuments.map((body) => plainText(expandVariables(body, known))),
   }));
 }
 

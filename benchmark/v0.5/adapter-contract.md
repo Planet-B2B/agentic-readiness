@@ -58,11 +58,13 @@ agent-harness settings and CI workflows structurally and executes nothing. Its f
 A hook counts only when its command runs one repository-relative, tracked script with no compound
 operators, redirection or unresolved variables. The collector reads the commands a shell script can
 reach: comments, functions nothing calls, branches that never run and code after the script has ended
-do not count, and an `exit` in a subshell, pipeline or background list does not end the script. A shell
+do not count, an `exit` in a called function ends the script, and one in a subshell, pipeline or
+background list does not. A shell
 script blocks when every non-zero `exit` uses the blocking code or, without such an exit, when it prints
 a structured decision the event accepts to standard output: one valid JSON object from `echo`,
 `printf`, a here-document or `jq -n`, with the blocking value at the declared path. A variable counts
-with the value it holds when the output is printed. A decision in any other form, beside other output or
+with the value it holds when the output is printed, and not where quotes or a backslash keep its name
+literal. A decision in any other form, beside the output of another command or one that may print, or
 passed on through a pipe is `unknown`. Where the harness requires a reason, a command that always runs
 before the exit must print it to stderr; a redirect without output is not a reason. Computed exit
 statuses, other script languages and shell syntax the collector does not read fail closed as
@@ -144,7 +146,9 @@ Each launch of an agent through a launcher needs three things, also when one ste
 2. A decision at the cap: a later step in the same job, or a job that `needs` it, whose command or
    inputs contain a decision term outside comments, and whose `if` runs it once the cap has ended the
    agent. A cap on the step or the launch ends as a failure, so `if: failure()` or `if: always()` runs
-   and `if: cancelled()` does not; a job timeout may end either way. A pipe, a `|| true` or
+   and `if: cancelled()` does not. A job timeout may end either way, so a decision after it needs
+   `if: always()` or `if: failure() || cancelled()`; a step timeout or a `timeout` wrapper that is no
+   shorter than the job's counts as the job timeout. A pipe, a `|| true` or
    `continue-on-error` can hide that failure from `failure()`. When the collector cannot tell whether
    the step runs, the result is `unknown`.
    Prefer a step timeout shorter than the job's: it ends only that step, while the platform may stop
@@ -154,7 +158,7 @@ Each launch of an agent through a launcher needs three things, also when one ste
    `pull_request_review_comment`, `workflow_run`): an earlier step without a condition or
    `continue-on-error`, in the same job or a job it `needs`, whose command or the tracked script it
    runs contains a round term and a decision term, and which stops the launch. Printing or listing the
-   script does not run it. The collector follows
+   script does not run it, and a step with another `working-directory` is not followed. The collector follows
    the shell script from the command that names the decision to the end of the step, and evaluates the
    launch's conditions with the exit status and step outputs it finds there. The gate counts only when
    the launch is skipped at the budget: because the step failed, or because the launch's `if` reads an
@@ -195,8 +199,9 @@ The benchmark declares each finding once with its risk and remediation. An adapt
 facts it needs through `finding_extensions`, keyed by `finding_id`:
 
 - `declarations` and `ci_files` for `draft-skipped-required-check`. Only GitHub Actions workflows
-  are parsed. A job counts as skipping drafts when its condition excludes them, when it needs a job
-  that does, or when the workflow does not start on an opened or updated pull request.
+  are parsed. A job counts as skipping drafts when its condition excludes them on any start of the
+  workflow, when it needs a job that does, or when the workflow does not start on an opened or updated
+  pull request.
 - `guidance_limits` for `guidance-over-load-limit`: the guidance file names in one directory (first
   match wins), the byte limit for the chain from the repository root down, and the tracked setting
   that changes it.
@@ -204,8 +209,9 @@ facts it needs through `finding_extensions`, keyed by `finding_id`:
   its import syntax and the import depth it follows. Imports inside code spans, fenced blocks and
   comments do not count.
 - `tool_server_files` and `package_launchers` for `tool-server-unpinned-or-inline-secret`: where
-  tool servers are defined, and which commands download and run a package. A pin is an exact
-  version, a digest or a commit. References to environment variables or prompts are not secrets. Where
+  tool servers are defined, and which commands download and run a package. `package_options` name the
+  package that runs, and `extra_package_options` those installed beside it; both need a pin. A pin is an
+  exact version, a digest or a commit. References to environment variables or prompts are not secrets. Where
   the collector cannot follow a wrapper to the command it runs, the finding is never called clear.
 
 A finding whose adapters supply nothing to read is a catalog error, so a finding can never look

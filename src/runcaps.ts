@@ -301,7 +301,7 @@ interface Caps {
   found: string[];
   /** A timeout comes from an expression this check does not evaluate. */
   expression: boolean;
-  /** The step's own timeout or the launch command stops the run, and not only a job timeout. */
+  /** The step's own timeout or the launch command stops the run before a job timeout does. */
   endsStep: boolean;
 }
 
@@ -315,16 +315,28 @@ function runCaps(job: Record<string, unknown>, launch: Launch): Caps {
     if (typeof value === 'number' && value > 0) found.push(`${owner} timeout-minutes ${value}`);
     if (typeof value === 'string' && value.includes('${{')) expression = true;
   }
-  if (launch.readable) found.push(...launchCaps(launch));
-  const endsStep = found.some((cap) => !cap.startsWith('job '));
+  const ownCaps = launch.readable ? argumentCapsOf(launch) : [];
+  const timeLimit = launch.readable ? launch.timeLimit : null;
+  if (timeLimit !== null) found.push('a timeout wrapper');
+  found.push(...ownCaps);
+  // A time limit that is no shorter than the job's never ends the step, because the job goes first.
+  const jobLimit = positiveNumber(job['timeout-minutes']) ?? Infinity;
+  const stepLimit = positiveNumber(launch.step['timeout-minutes']) ?? Infinity;
+  const endsStep = ownCaps.length > 0 || Math.min(stepLimit, timeLimit ?? Infinity) < jobLimit;
   return { found, expression, endsStep };
 }
 
-/** Caps the launch itself carries: a `timeout` wrapper or a harness cap argument. */
-function launchCaps({ harness, words, index, timeLimited, step }: Launch): string[] {
-  if (words === null) return [...new Set(actionCaps(harness, step))];
-  const caps = argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
-  return [...new Set([...(timeLimited ? ['a timeout wrapper'] : []), ...caps])];
+function positiveNumber(value: unknown): number | null {
+  return typeof value === 'number' && value > 0 ? value : null;
+}
+
+/** The harness cap arguments a launch carries. */
+function argumentCapsOf({ harness, words, index, step }: Launch): string[] {
+  const caps =
+    words === null
+      ? actionCaps(harness, step)
+      : argumentCaps(optionWords(words, index + 1), harness.cap_arguments);
+  return [...new Set(caps)];
 }
 
 /** Cap arguments in the action inputs that the adapter says are passed on as arguments. */
@@ -401,13 +413,14 @@ function decisionSteps(
 }
 
 /**
- * Every way each cap can leave the job. A job timeout counts as a failure or as a cancellation; a
- * cap on the launch fails its step, unless the script or `continue-on-error` hides that.
+ * Every way each cap can leave the job. A job timeout alone ends as a failure or a cancellation,
+ * and the scanner cannot tell which; a cap on the launch fails its step, unless the script or
+ * `continue-on-error` hides that.
  */
 function cappedRuns(context: JobContext, launch: Launch, caps: Caps): CappedRun[][] {
   const failed: CappedRun = { job: 'failure', outcome: 'failure', conclusion: 'failure' };
   const cancelled: CappedRun = { job: 'cancelled', outcome: 'cancelled', conclusion: 'cancelled' };
-  if (!caps.endsStep) return [[failed], [cancelled]];
+  if (!caps.endsStep) return [[failed, cancelled]];
   const allowed: CappedRun = { job: 'success', outcome: 'failure', conclusion: 'success' };
   const hidden: CappedRun = { job: 'success', outcome: 'success', conclusion: 'success' };
   const continueOnError = launch.step['continue-on-error'] ?? false;
@@ -538,7 +551,8 @@ function gateStepResults(
   ].join('\n');
   if (!mentions(text, input.roundTerms) || !mentions(text, input.decisionTerms)) return null;
   const run = githubStepRun(step, job, workflow.document);
-  if (!run?.script) return unreadGate;
+  // A step that starts elsewhere does not run the tracked script its command seems to name.
+  if (!run?.script || !run.atRoot) return unreadGate;
   const variables = new Map(
     Object.entries(asRecord(step.env) ?? {}).flatMap(([name, value]) =>
       typeof value === 'string' && !value.includes('${{') ? [[name, value] as const] : [],

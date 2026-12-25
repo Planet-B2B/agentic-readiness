@@ -6,6 +6,7 @@ import {
   inlineShells,
   isDeclaration,
   parseShell,
+  plainText,
   printedText,
   printers,
   type ShellCommand,
@@ -160,8 +161,9 @@ function namesDecisionAt(
   if (isDeclaration(command)) return false;
   const known = new Map(variables);
   for (const earlier of commands.slice(0, position)) assign(earlier, known, 'runs');
-  const text = [...command.words, ...command.hereDocuments].join(' ');
-  return step.namesDecision(expandVariables(text, known));
+  const { words, hereDocuments } = command.templates;
+  const text = expandVariables([...words, ...hereDocuments].join(' '), known);
+  return step.namesDecision(plainText(text));
 }
 
 /** One pass over a script's commands along the path that reaches the decision. */
@@ -304,7 +306,7 @@ class Walk {
   private write(position: number, relation: Relation): void {
     const command = this.commandAt(position);
     const source = command.words[0] === 'tee' ? this.commands[position - 1] : command;
-    const text = source ? printedText(source) : null;
+    const text = source ? printedText({ ...source, ...source.templates }) : null;
     if (text === null) {
       this.opaque = true;
       return;
@@ -318,7 +320,7 @@ class Walk {
         continue;
       }
       const value = output.slice(split + 1);
-      const fixed = /[$`]/u.test(value) ? null : value;
+      const fixed = /[$`]/u.test(value) ? null : plainText(value);
       const certain = relation === 'runs' && this.possibleExits.size === 0;
       this.outputs.set(name, certain || this.outputs.get(name) === fixed ? fixed : null);
     }
