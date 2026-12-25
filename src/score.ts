@@ -66,8 +66,14 @@ function dimensionScore(controls: ControlResult[], dimension: DimensionId): Leve
   return score;
 }
 
+/** Hook and permission settings score only once a session record confirms they were in effect. */
+function scoresFromTrackedFiles(check: Control['evidence'][number]): boolean {
+  const needsSession = check.type === 'harness_config' && check.facet !== 'run-caps';
+  return check.scope === 'repository' && !needsSession;
+}
+
 function isRepositoryDetectable(control: Control): boolean {
-  const repositoryChecks = control.evidence.filter(({ scope }) => scope === 'repository');
+  const repositoryChecks = control.evidence.filter(scoresFromTrackedFiles);
   return control.evidence_mode === 'any'
     ? repositoryChecks.length > 0
     : repositoryChecks.length === control.evidence.length;

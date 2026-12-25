@@ -3936,7 +3936,212 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
       validateCatalog(benchmark, controls);
     }).toThrow(/harness_config evidence type introduced in v0\.5/);
   });
+
+  it('refuses every other v0.5 rule in a historical benchmark version', async () => {
+    const v05 = await loadBenchmark(v05Root);
+    const evidenceOf = (id: string) => v05.controls.find((control) => control.id === id)?.evidence;
+    const refusals: Array<[string, RegExp, (catalog: typeof v05) => void]> = [
+      [
+        'findings',
+        /report-only findings/,
+        ({ benchmark }) => {
+          benchmark.findings = v05.benchmark.findings;
+        },
+      ],
+      [
+        'method',
+        /requires a trend method/,
+        ({ controls }) => {
+          for (const control of controls) if (control.level === 4) control.requires_method = true;
+        },
+      ],
+      ...(['ADRB-GOV-003', 'ADRB-SEC-007', 'ADRB-GOV-005', 'ADRB-CTX-002'] as const).map(
+        (id): [string, RegExp, (catalog: typeof v05) => void] => [
+          id,
+          /introduced in v0\.5, which would change benchmark 0\.4\.0/,
+          ({ controls }) => {
+            const control = controls.find(({ evidence }) => evidence.length === 1);
+            const evidence = evidenceOf(id);
+            if (!control || !evidence) throw new Error(`missing evidence for ${id}`);
+            control.evidence = evidence;
+          },
+        ],
+      ),
+    ];
+    for (const [name, message, change] of refusals) {
+      const catalog = await loadBenchmark(v04Root);
+      change(catalog);
+      expect(() => {
+        validateCatalog(catalog.benchmark, catalog.controls);
+      }, name).toThrow(message);
+    }
+  });
+
+  it('refuses findings that no adapter supplies and record checks a claim could replace', async () => {
+    const withoutAdapter = await loadBenchmark(v05Root);
+    for (const finding of withoutAdapter.benchmark.findings ?? []) finding.tool_server_files = [];
+    expect(() => {
+      validateCatalog(withoutAdapter.benchmark, withoutAdapter.controls);
+    }).toThrow(/has no tool_server_files; add an adapter/);
+    const claimable = await loadBenchmark(v05Root);
+    const governance = claimable.controls.find(({ id }) => id === 'ADRB-GOV-003');
+    if (!governance) throw new Error('missing ADRB-GOV-003');
+    governance.evidence_mode = 'any';
+    expect(() => {
+      validateCatalog(claimable.benchmark, claimable.controls);
+    }).toThrow(/ADRB-GOV-003 must combine one platform record check/);
+  });
+
+  it('counts a Level 4 trend only when its claim cites the measurement method', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const levelFour = controls.filter(({ level }) => level === 4);
+    expect(levelFour.every(({ requires_method: required }) => required === true)).toBe(true);
+    const repository = await gitFixture({ 'README.md': '# Fixture\n' });
+    const trend = async (claim: Record<string, unknown>) => {
+      const report = await assess(repository, benchmark, controls, 'pr-creation', {
+        now: new Date(v05DefaultAssessedAt),
+        agentEvidence: v05EvidenceBundle(repository, { claims: { 'ADRB-TST-004': claim } }),
+      });
+      return controlStatus(report, 'ADRB-TST-004');
+    };
+    const claim = {
+      status: 'met',
+      scope: 'outcome',
+      summary: 'Escaped defects and flaky checks are trended every month',
+      references: [`${v05CorpusReference}/trends`],
+      collected_at: '2026-12-13T08:00:00Z',
+      expires_at: '2027-01-13T08:00:00Z',
+    };
+    const method = {
+      reference: 'https://example.invalid/acme/repository/docs/quality-trends',
+      denominator: 'Every pull request merged in the month',
+      exclusions: 'Dependency updates opened by automation',
+      failure_classes: 'Product defect, flaky check, environment failure',
+      unclassified_results: 'Counted as failures until someone classifies them',
+      corrections: 'Published with a date beside the original value',
+      trial_count: 3,
+      grader: 'Checks in the pipeline, sampled by a maintainer',
+      infrastructure_failures: 'Reported separately and left out of the rate',
+    };
+    try {
+      const unmeasured = await trend(claim);
+      expect(unmeasured?.status).toBe('unknown');
+      expect(unmeasured?.evidence[0]?.summary).toContain('cites no measurement method');
+      expect((await trend({ ...claim, method }))?.status).toBe('met');
+      expect((await trend({ ...claim, status: 'not_met' }))?.status).toBe('not_met');
+      await expect(trend({ ...claim, method: { ...method, trial_count: 0 } })).rejects.toThrow();
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('judges platform records before claims and refuses unusable ones', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const repository = await gitFixture({
+      '.agentic/merge-rules.yaml':
+        'branch: main\nrequired_checks: [verify]\nrequired_approvals: 1\ndrift_check:\n  freshness_days: 7\n',
+    });
+    const provenance = {
+      references: [v05CorpusReference],
+      collected_at: '2026-12-13T08:00:00Z',
+      expires_at: '2027-01-13T08:00:00Z',
+    };
+    const rules = {
+      branch: 'main',
+      required_checks: ['verify'],
+      required_approvals: 1,
+      drift_check: { enabled: true, last_success: '2026-12-13T06:00:00Z' },
+      ...provenance,
+    };
+    const contained = {
+      state: 'contained',
+      enforcement: 'hosted-environment',
+      enforced_by: 'hosted environment',
+    };
+    const containment = {
+      environment: 'hosted agents',
+      components: {
+        filesystem_scope: contained,
+        network_egress: contained,
+        credential_placement: contained,
+      },
+      ...provenance,
+    };
+    const claim = {
+      status: 'met',
+      scope: 'platform',
+      summary: 'The branch is protected and bypasses are recorded',
+      ...provenance,
+    };
+    const run = (contents: Record<string, unknown>) =>
+      assess(repository, benchmark, controls, 'pr-creation', {
+        now: new Date(v05DefaultAssessedAt),
+        agentEvidence: v05EvidenceBundle(repository, contents),
+      });
+    const governance = async (contents: Record<string, unknown>) =>
+      controlStatus(await run(contents), 'ADRB-GOV-003')?.status;
+    try {
+      const claims = { 'ADRB-GOV-003': claim };
+      expect(await governance({ claims, merge_rules: [rules] })).toBe('met');
+      expect(await governance({ merge_rules: [rules] })).toBe('unknown');
+      expect(await governance({ claims })).toBe('unknown');
+      expect(await governance({ claims, merge_rules: [{ ...rules, required_checks: [] }] })).toBe(
+        'not_met',
+      );
+      const expired = { ...rules, expires_at: '2026-12-13T09:00:00Z' };
+      expect(await governance({ claims, merge_rules: [expired] })).toBe('unknown');
+
+      const report = await run({ containment: [containment] });
+      expect(controlStatus(report, 'ADRB-SEC-007')).toMatchObject({
+        status: 'met',
+        confidence: 'agent-collected',
+      });
+      // ENV-006 needs a session record, so v0.5 lowers the Environment ceiling from 3 to 2.
+      expect(report.score.repository?.ceiling).toBe(22);
+      const open = { ...contained, state: 'open' };
+      const failing = await run({
+        containment: [
+          { ...containment, components: { ...containment.components, network_egress: open } },
+        ],
+      });
+      expect(toMarkdown(failing)).toContain('not_met (agent-collected record)');
+      expect(toMarkdown(failing)).toContain('## Report-only findings');
+
+      const leaked = {
+        ...containment,
+        components: {
+          ...containment.components,
+          credential_placement: { ...contained, detail: `ghp_${'a'.repeat(36)}` },
+        },
+      };
+      await expect(run({ containment: [leaked] })).rejects.toThrow(/never carry a credential/);
+      const future = { ...rules, collected_at: '2026-12-20T08:00:00Z' };
+      await expect(run({ merge_rules: [future] })).rejects.toThrow(/future collection timestamp/);
+      const unresolved = { ...rules, references: ['TODO: link the rules'] };
+      await expect(run({ merge_rules: [unresolved] })).rejects.toThrow(/unresolved TODO/);
+    } finally {
+      await rm(repository, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
+
+/** A minimal v0.5 agent-evidence bundle bound to the fixture's commit. */
+function v05EvidenceBundle(repository: string, contents: Record<string, unknown>) {
+  return AgentEvidenceFileV05Schema.parse({
+    schema_version: '0.5.0',
+    benchmark_version: '0.5.0',
+    target: {
+      repository: 'https://example.invalid/acme/repository.git',
+      git_head: execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+    },
+    collector: { name: 'calibration-corpus', version: '1.0.0' },
+    claims: {},
+    sessions: [],
+    ...contents,
+  });
+}
 
 async function v05Mismatches(cases: CalibrationCase[]): Promise<string[]> {
   const { benchmark, controls } = await loadBenchmark(v05Root);
@@ -4020,14 +4225,7 @@ function v05AgentEvidence(
   const runCaps = platform.find(({ claims }) => 'managed_run_caps' in claims);
   const mergeRules = platform.find(({ claims }) => 'live_rules_match_contract' in claims);
   if (sessions.length === 0 && !authority && !identity && !runCaps && !mergeRules) return null;
-  const gitHead = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], {
-    encoding: 'utf8',
-  }).trim();
-  return AgentEvidenceFileV05Schema.parse({
-    schema_version: '0.5.0',
-    benchmark_version: '0.5.0',
-    target: { repository: 'https://example.invalid/acme/repository.git', git_head: gitHead },
-    collector: { name: 'calibration-corpus', version: '1.0.0' },
+  return v05EvidenceBundle(repository, {
     claims: {
       ...(identity ? { 'ADRB-GOV-006': v05IdentityClaim(identity) } : {}),
       ...(runCaps ? { 'ADRB-RES-005': v05RunCapClaim(runCaps) } : {}),

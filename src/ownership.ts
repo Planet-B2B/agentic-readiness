@@ -630,10 +630,10 @@ function segmentsMatch(
     for (const position of positions) {
       const expected = pattern[position];
       if (expected === undefined) continue;
-      if (expected === '**') next.add(position);
-      else if (wildcardMatch(expected, segment)) {
-        for (const reached of globstarClosure(pattern, position + 1)) next.add(reached);
-      }
+      const consumed = expected === '**' || wildcardMatch(expected, segment);
+      if (!consumed) continue;
+      const resume = expected === '**' ? position : position + 1;
+      for (const reached of globstarClosure(pattern, resume)) next.add(reached);
     }
     positions = next;
   }
