@@ -1,15 +1,15 @@
 # v0.5 calibration matrix
 
-Status: proposed with [RFC 004](../../rfcs/004-v0.5-end-to-end-readiness.md) and open for review.
-No v0.5 collector exists yet; these outcomes are fixed first so that collectors are written to
-match them, as RFC 004 rollout step 1 requires.
+Status: accepted with [RFC 004](../../rfcs/004-v0.5-end-to-end-readiness.md) on 2026-12-25. The
+outcomes were fixed before the v0.5 collectors, as RFC 004 rollout step 1 requires, and the
+collectors were written to match them.
 
 Each row is one synthetic repository in
 [`tests/fixtures/v05-calibration/cases/`](../../tests/fixtures/v05-calibration/cases/), whose README
 describes the case format. `tests/v04-calibration.test.ts` checks that this table matches the case
-files, that every new or changed control has a passing and a failing case, and that the "v0.4
-today" column is what `agentic-scorecard` 0.4.x reports. The "v0.5 expected" column is the
-proposal.
+files, that every new or changed control has a passing and a failing case, that the "v0.4 today"
+column is what `agentic-scorecard` 0.4.x reports, and that the v0.5 catalog reaches every control
+status, finding and readiness result in the "v0.5 expected" column.
 
 Statuses follow v0.4: a control with an agent-collected or attested alternative is `not_met` only
 when that alternative is also resolved against it, and is otherwise `unknown`. Findings are
@@ -82,12 +82,12 @@ reported and never scored. Readiness is for the `pr-creation` profile.
 ## Calibration decisions
 
 These expectations rest on calibration decisions that the RFC text did not settle at first. A
-maintainer took them on 2026-12-13 after a cross-model consultation, RFC 004 now states them, and
-they remain open to its review. Each is marked with `review` in its case file.
+maintainer took them on 2026-12-13 after a cross-model consultation, and RFC 004 states them. Each
+is marked with `review` in its case file.
 
-- `ctx-002-repository-only-precedence`: Maintainer decision 2026-12-13, open to RFC 004 review: silence about external channels does not show that they do not apply, so this fails, while declaring them unsupported passes (see ctx-002-external-channels-declared-unsupported). The v0.4 mature fixture's guidance also fails.
-- `env-006-session-start-cannot-block`: Maintainer decision 2026-12-13, open to RFC 004 review: blocking is judged by its effect before the first work-bearing action, not by the hook's name, and a warning surfaced into the agent's context does not count.
-- `gov-005-catch-all-owner`: Maintainer decision 2026-12-13, open to RFC 004 review: ownership follows the map's effective matching rules and a repository-wide default qualifies; a later rule without owners removes it (see gov-005-ownerless-override).
+- `ctx-002-repository-only-precedence`: Maintainer decision 2026-12-13, stated in RFC 004: silence about external channels does not show that they do not apply, so this fails, while declaring them unsupported passes (see ctx-002-external-channels-declared-unsupported). The v0.4 mature fixture's guidance also fails.
+- `env-006-session-start-cannot-block`: Maintainer decision 2026-12-13, stated in RFC 004: blocking is judged by its effect before the first work-bearing action, not by the hook's name, and a warning surfaced into the agent's context does not count.
+- `gov-005-catch-all-owner`: Maintainer decision 2026-12-13, stated in RFC 004: ownership follows the map's effective matching rules and a repository-wide default qualifies; a later rule without owners removes it (see gov-005-ownerless-override).
 
 ## Who can lose a v0.4 pass
 

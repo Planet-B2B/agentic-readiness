@@ -6,28 +6,52 @@
   "additionalProperties": false,
   "required": ["benchmark_version", "target", "attestations"],
   "properties": {
-    "benchmark_version": { "const": "0.5.0" },
+    "benchmark_version": {
+      "const": "0.5.0"
+    },
     "target": {
       "type": "object",
       "additionalProperties": false,
       "required": ["repository"],
       "properties": {
-        "repository": { "type": "string", "minLength": 1 }
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "attestations": {
       "type": "object",
-      "propertyNames": { "pattern": "^ADRB-[A-Z]{3}-[0-9]{3}$" },
+      "propertyNames": {
+        "pattern": "^ADRB-[A-Z]{3}-[0-9]{3}$"
+      },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
         "required": ["status", "evidence", "owner", "reviewed_at", "expires_at"],
         "properties": {
-          "status": { "enum": ["met", "not_met", "not_applicable", "unknown"] },
-          "evidence": { "type": "string", "minLength": 1 },
-          "owner": { "type": "string", "minLength": 1 },
-          "reviewed_at": { "type": "string", "format": "date" },
-          "expires_at": { "type": "string", "format": "date" }
+          "status": {
+            "enum": ["met", "not_met", "not_applicable", "unknown"]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "method": {
+            "$ref": "#/$defs/trend_method"
+          }
         }
       }
     },
@@ -46,13 +70,237 @@
         "actions": {
           "type": "object",
           "minProperties": 1,
-          "propertyNames": { "pattern": "^[a-z]+(?:-[a-z]+)*$" },
-          "additionalProperties": { "enum": ["permitted", "denied", "unknown"] }
+          "propertyNames": {
+            "pattern": "^[a-z]+(?:-[a-z]+)*$"
+          },
+          "additionalProperties": {
+            "enum": ["permitted", "denied", "unknown"]
+          }
         },
-        "evidence": { "type": "string", "minLength": 1 },
-        "owner": { "type": "string", "minLength": 1 },
-        "reviewed_at": { "type": "string", "format": "date" },
-        "expires_at": { "type": "string", "format": "date" }
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewed_at": {
+          "type": "string",
+          "format": "date"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date"
+        }
+      }
+    },
+    "merge_rules": {
+      "description": "The live rules of one protected branch and the state of the scheduled drift check, compared with the tracked contract (ADRB-GOV-003).",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "branch",
+          "required_checks",
+          "required_approvals",
+          "evidence",
+          "owner",
+          "reviewed_at",
+          "expires_at"
+        ],
+        "properties": {
+          "branch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "required_checks": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required_approvals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "drift_check": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "last_success"],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "last_success": {
+                "type": ["string", "null"],
+                "format": "date-time"
+              }
+            }
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      }
+    },
+    "containment": {
+      "description": "How one agent environment contains a run (ADRB-SEC-007). It says what holds each boundary and where credentials are placed, never credential values.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["environment", "components", "evidence", "owner", "reviewed_at", "expires_at"],
+        "properties": {
+          "environment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "components": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["filesystem_scope", "network_egress", "credential_placement"],
+            "properties": {
+              "filesystem_scope": {
+                "$ref": "#/$defs/containment_component"
+              },
+              "network_egress": {
+                "$ref": "#/$defs/containment_component"
+              },
+              "credential_placement": {
+                "$ref": "#/$defs/containment_component"
+              }
+            }
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "trend_method": {
+      "description": "How a Level 4 trend was measured: a reference and definitions only, never pull-request text, prompts or log content.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "denominator",
+        "exclusions",
+        "failure_classes",
+        "unclassified_results",
+        "corrections",
+        "trial_count",
+        "grader",
+        "infrastructure_failures"
+      ],
+      "properties": {
+        "reference": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "denominator": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "exclusions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "failure_classes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "unclassified_results": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "corrections": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "trial_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "repeat_metric": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "grader": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "infrastructure_failures": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      }
+    },
+    "containment_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "enforcement", "enforced_by"],
+      "properties": {
+        "state": {
+          "enum": ["contained", "open", "unknown"]
+        },
+        "enforcement": {
+          "enum": ["managed-configuration", "hosted-environment", "committed-settings"]
+        },
+        "enforced_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        }
       }
     }
   }

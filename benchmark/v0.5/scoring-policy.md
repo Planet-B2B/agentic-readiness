@@ -28,9 +28,10 @@ display-only and does not determine readiness.
 
 ### Repository-detected progress
 
-v0.4 also reports an explanatory repository score and ceiling. For each dimension, the ceiling is
+Reports also show an explanatory repository score and ceiling. For each dimension, the ceiling is
 the highest consecutive level for which every control has a deterministic, non-manual repository
-collector. The achieved value is the highest consecutive level established only with
+collector that can score from tracked files alone. Hook and permission settings need a session
+record, so `ADRB-ENV-006` lowers the Environment ceiling to 2 and the v0.5 total to 22 (v0.4: 23). The achieved value is the highest consecutive level established only with
 `repository-detected` evidence. The two values are summed across dimensions.
 
 Agent-collected and human-attested evidence never increases repository-detected progress. The
@@ -153,6 +154,40 @@ meet it, and agent launches in CI files the scanner cannot parse leave it `unkno
 side, agent-collected or attested evidence must show managed caps on unattended runs and a round
 record read across runs.
 
+`ADRB-CTX-002` needs guidance that states five things: its scope, which source wins and what to do
+when channels disagree, where installable instruction packs rank, where instructions managed
+outside the repository rank, and the hard constraints no deeper source may override. Declaring that
+a channel is not supported here satisfies its group; saying nothing about it does not.
+
+`ADRB-ENV-005` needs one tracked guidance file that lists the environments agents run in, the
+required tools or gates, and how each environment meets or replaces them. The collector recognizes
+that these statements stand together. It cannot prove that the list is complete: a file that names
+one environment in full and leaves another one out can still pass. The same limit holds for every
+Level 2 guidance control, and assessors should read the list before relying on it.
+
+`ADRB-GOV-005` resolves every tracked agent-configuration path (guidance, harness settings, skills,
+rules and tool-server definitions) under the ownership map's own matching rules. The last matching
+rule decides, a repository-wide default owner counts, and a later rule without an owner removes it.
+A template owner such as `@your-team` names nobody. When more than one code-owner file declares
+rules, a path needs an owner in each, because which file is effective depends on the platform.
+Tracked links count as agent configuration, since repointing one changes what agents read.
+
+`ADRB-GOV-003` compares a tracked merge-rules contract with a `merge_rules` record of the live
+rules. Required checks and approvals must agree exactly, and the scheduled drift check must be
+enabled with a last success inside the freshness window the contract declares, measured at
+assessment time. A failed comparison leaves the control unmet whatever a claim says. A passing one
+still needs the platform claim or attestation for reviews, bypass actors and exceptions.
+
+`ADRB-SEC-007` is judged from `containment` records only, one for each environment agents run in.
+Filesystem scope, network egress and credential placement are reported separately. Each must be
+contained in every recorded environment by managed configuration or by the hosted environment. An
+open component leaves the control unmet. Committed harness settings are defaults that a machine can
+override, so on their own they leave it `unknown`. v0.4 accepted a status claim here; v0.5 refuses
+one.
+
+When agent-collected and attested records of one kind are both active, every record must pass, so an
+agreeing record never outvotes a failing one. An expired record counts as no record.
+
 Human attestations and agent evidence may satisfy only controls explicitly eligible for those
 classes. A v0.4 control may permit an `agent-collected` repository claim when a legitimate tracked
 artifact uses an unrecognized convention. This is a semantic alternative, not a deterministic
@@ -185,7 +220,28 @@ Established-control tables display the scope of the evidence that resolved the c
 an unresolved alternative scope.
 
 Level 4 requires time-series or outcome evidence and an improvement decision influenced by it. The
-existence of a dashboard is insufficient.
+existence of a dashboard is insufficient. In v0.5 every `met` claim or attestation at Level 4 also
+cites its measurement `method`: the denominator, exclusions, failure classes, how unclassified
+results are counted, corrections, the number of trials, the grader and how infrastructure failures
+are treated. Without a method the trend stays `unknown`; a negative claim needs none. The scanner
+checks that the method is stated, not that it is sound.
+
+## Report-only findings
+
+v0.5 reports four observations from tracked files that never change a control, the score or a
+readiness floor:
+
+- `draft-skipped-required-check`: a job that produces a required check does not run while a pull
+  request is a draft. Required checks come from the merge-rules contract or a `merge_rules` record.
+- `guidance-over-load-limit`: always-loaded guidance is larger than an adapter-declared load limit.
+- `prose-only-guidance-pointer`: a harness entry file names the canonical guidance but does not
+  import it in the form that harness resolves.
+- `tool-server-unpinned-or-inline-secret`: a tracked tool-server definition starts an unpinned
+  package or carries an inline secret. The report names the file, server and key, never the value.
+
+Every report lists all four as found, not found or unknown. `unknown` means the scanner could not
+tell and says why, for example when no required checks are declared. Whether a finding should ever
+score is a question for a later version, once a release of report-only data exists.
 
 ## Agent evidence bundles
 
@@ -202,17 +258,15 @@ not affect tracked-scope evidence. An agent may use such a claim only to
 establish the control outcome from a nonstandard artifact the deterministic catalog did not
 recognize.
 
-`ADRB-SEC-007` deliberately accepts source-backed agent claims at repository, platform, or
-organization scope because enforced untrusted-input safeguards may be implemented as tracked
-adversarial harness tests, platform sandbox or tool policy, or organization-wide controls. The
-claim's scope must identify where enforcement actually resides. Repository-scoped claims remain
-commit-bound and line-referenced; no scope may pass from prose alone, and deterministic repository
-keyword scanning is not an evidence path for this non-compensating security floor.
+A v0.5 bundle may also carry structured records: `sessions`, `authority`, `merge_rules` and
+`containment`. The scanner judges a record itself, so `ADRB-SEC-007` and `ADRB-SEC-008` accept no
+status claim or attestation, and a record is never replaced by one. Records hold names, states and
+references. A value shaped like a credential is refused.
 
 ## Changes and comparability
 
-v0.1, v0.2, and v0.3 remain immutable. Scores from v0.1, v0.2, v0.3, and v0.4 are not directly
-comparable because evidence and control semantics changed. Reports are comparable only when
+v0.1, v0.2, v0.3, and v0.4 remain immutable. Scores from v0.1, v0.2, v0.3, v0.4, and v0.5 are not
+directly comparable because evidence and control semantics changed. Reports are comparable only when
 benchmark version, target profile, repository scope, evidence policy, and assessment mode match.
 
 ## Claims

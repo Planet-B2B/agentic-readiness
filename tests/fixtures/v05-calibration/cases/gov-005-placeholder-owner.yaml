@@ -34,5 +34,5 @@ expected:
     controls:
       ADRB-GOV-005: not_met
 note: >-
-  Placeholder owners are rejected as in GOV-002, so no agent-configuration path has an accountable
-  owner.
+  `@your-team` is a template value that names nobody, so no agent-configuration path has an
+  accountable owner.

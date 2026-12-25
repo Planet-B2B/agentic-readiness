@@ -4,7 +4,7 @@
 import { appendFile, mkdir, readFile as readFile4, writeFile } from "fs/promises";
 import { dirname as dirname2, join as join3, resolve as resolve4 } from "path";
 import { Command } from "commander";
-import { stringify } from "yaml";
+import { stringify as stringify2 } from "yaml";
 
 // src/load.ts
 import { readFile } from "fs/promises";
@@ -47,7 +47,9 @@ var PathAllSchema = z.object({
 var OwnershipMapSchema = z.object({
   type: z.literal("ownership_map"),
   scope: z.literal("repository").default("repository"),
-  patterns: z.array(z.string().min(1)).min(1)
+  patterns: z.array(z.string().min(1)).min(1),
+  /** v0.5: tracked paths that must each resolve to a named owner under the map's rules. */
+  covers: z.array(z.string().min(1)).min(1).optional()
 });
 var ContentAnySchema = z.object({
   type: z.literal("content_any"),
@@ -78,7 +80,9 @@ var ContentGroupsSchema = z.object({
   groups: z.array(
     z.object({
       id: z.string().regex(/^[a-z0-9-]+$/),
-      terms: z.array(z.string().min(1)).min(1)
+      terms: z.array(z.string().min(1)).min(1),
+      /** v0.5: a negated statement counts, for prohibitions and "not supported here". */
+      allow_negated: z.boolean().optional()
     })
   ).min(1),
   min_groups: z.number().int().positive(),
@@ -254,6 +258,35 @@ var AuthorityMatrixSchema = z.object({
   scope: z.literal("platform").default("platform"),
   prompt: z.string().min(1)
 });
+var MergeRulesSchema = z.object({
+  type: z.literal("merge_rules"),
+  scope: z.literal("platform").default("platform"),
+  declarations: z.array(z.string().min(1)).min(1),
+  prompt: z.string().min(1)
+});
+var containmentComponents = [
+  "filesystem_scope",
+  "network_egress",
+  "credential_placement"
+];
+var ContainmentSettingsFileSchema = z.object({
+  path: z.string().min(1),
+  format: z.enum(["json", "toml"]),
+  keys: z.record(z.enum(containmentComponents), z.array(z.string().min(1)).min(1))
+}).strict();
+var ContainmentHarnessSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  contract_source: z.string().url(),
+  contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  settings_files: z.array(ContainmentSettingsFileSchema).min(1)
+}).strict();
+var ContainmentSchema = z.object({
+  type: z.literal("containment"),
+  scope: z.literal("organization").default("organization"),
+  prompt: z.string().min(1),
+  harnesses: z.array(ContainmentHarnessSchema).default([])
+});
 var MaxBytesSchema = z.object({
   type: z.literal("max_bytes"),
   scope: z.literal("repository").default("repository"),
@@ -276,6 +309,8 @@ var EvidenceCheckSchema = z.discriminatedUnion("type", [
   CiCommandSchema,
   HarnessConfigSchema,
   AuthorityMatrixSchema,
+  MergeRulesSchema,
+  ContainmentSchema,
   MaxBytesSchema,
   ManualSchema
 ]);
@@ -292,7 +327,9 @@ var RawControlSchema = z.object({
   allow_attestation: z.boolean().default(false),
   allow_not_applicable: z.boolean().default(false),
   allow_agent_evidence: z.boolean().default(false),
-  agent_evidence_scopes: z.array(EvidenceScopeSchema).default([])
+  agent_evidence_scopes: z.array(EvidenceScopeSchema).default([]),
+  /** v0.5: a met claim or attestation counts only when it cites how the trend was measured. */
+  requires_method: z.boolean().optional()
 });
 var LegacyRawControlSchema = RawControlSchema.extend({
   allow_attestation: z.boolean().default(true)
@@ -310,6 +347,7 @@ var DetectorAdapterExtensionSchema = z.object({
   evidence_index: z.number().int().nonnegative(),
   patterns: z.array(z.string().min(1)).min(1).optional(),
   files: z.array(z.string().min(1)).min(1).optional(),
+  covers: z.array(z.string().min(1)).min(1).optional(),
   terms: z.array(z.string().min(1)).min(1).optional(),
   required_any_terms: z.array(z.string().min(1)).min(1).optional(),
   ci_providers: z.array(CiProviderSchema).min(1).optional(),
@@ -319,11 +357,14 @@ var DetectorAdapterExtensionSchema = z.object({
   harnesses: z.array(HarnessSchema).min(1).optional(),
   permission_harnesses: z.array(PermissionHarnessSchema).min(1).optional(),
   run_cap_harnesses: z.array(RunCapHarnessSchema).min(1).optional(),
+  containment_harnesses: z.array(ContainmentHarnessSchema).min(1).optional(),
+  declarations: z.array(z.string().min(1)).min(1).optional(),
   action_commands: z.record(AuthorityActionIdSchema, z.array(z.string().min(1)).min(1)).refine((commands) => Object.keys(commands).length > 0, "Declare at least one action").optional()
 }).strict().superRefine((extension, context) => {
   const extensionKinds = [
     extension.patterns,
     extension.files,
+    extension.covers,
     extension.terms,
     extension.required_any_terms,
     extension.ci_providers,
@@ -333,22 +374,89 @@ var DetectorAdapterExtensionSchema = z.object({
     extension.harnesses,
     extension.permission_harnesses,
     extension.run_cap_harnesses,
+    extension.containment_harnesses,
+    extension.declarations,
     extension.action_commands
   ].filter(Boolean).length;
   if (extensionKinds !== 1) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "A detector extension must declare exactly one of patterns, files, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, or action_commands"
+      message: "A detector extension must declare exactly one of patterns, files, covers, terms, required_any_terms, ci_providers, ci_tools, ci_runtime_setups, ci_cache_guards, harnesses, permission_harnesses, run_cap_harnesses, containment_harnesses, declarations, or action_commands"
     });
   }
 });
+var FindingIdSchema = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+var GuidanceLimitSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  contract_source: z.string().url(),
+  contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  /** The guidance file names in one directory, first match wins. */
+  file_names: z.array(z.string().regex(/^[^/*]+$/)).min(1),
+  /** The limit applies to the files from the repository root down to one directory together. */
+  max_bytes: z.number().int().positive(),
+  /** A tracked setting that raises or lowers the limit. */
+  limit_setting: z.object({ path: z.string().min(1), format: z.enum(["json", "toml"]), key: z.string().min(1) }).strict().optional()
+}).strict();
+var GuidanceEntrySchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]+$/),
+  name: z.string().min(1),
+  contract_source: z.string().url(),
+  contract_reviewed: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  /** Entry files relative to each directory that has canonical guidance. */
+  entry_files: z.array(z.string().min(1)).min(1),
+  import_syntax: z.literal("at-path"),
+  max_import_depth: z.number().int().positive().max(10)
+}).strict();
+var ToolServerFileSchema = z.object({
+  pattern: z.string().min(1),
+  format: z.enum(["json", "toml"]),
+  servers_key: z.string().min(1)
+}).strict();
+var PackageLauncherSchema = z.object({
+  executable: z.string().regex(/^[^\s/]+$/),
+  subcommands: z.array(z.string().min(1)).default([]),
+  package_options: z.array(z.string().regex(/^-/)).default([]),
+  options_with_values: z.array(z.string().regex(/^-/)).default([]),
+  ecosystem: z.enum(["npm", "python", "container"])
+}).strict();
+var FindingRuleSchema = z.object({
+  id: FindingIdSchema,
+  type: z.enum([
+    "draft_skipped_check",
+    "guidance_load_limit",
+    "guidance_pointer",
+    "tool_server_definitions"
+  ]),
+  title: z.string().min(1),
+  risk: z.string().min(1),
+  remediation: z.string().min(1),
+  canonical_guidance: z.array(z.string().min(1)).default([]),
+  declarations: z.array(z.string().min(1)).default([]),
+  ci_files: z.array(z.string().min(1)).default([]),
+  guidance_limits: z.array(GuidanceLimitSchema).default([]),
+  guidance_entries: z.array(GuidanceEntrySchema).default([]),
+  tool_server_files: z.array(ToolServerFileSchema).default([]),
+  package_launchers: z.array(PackageLauncherSchema).default([])
+}).strict();
+var FindingExtensionSchema = z.object({
+  finding_id: FindingIdSchema,
+  declarations: z.array(z.string().min(1)).default([]),
+  ci_files: z.array(z.string().min(1)).default([]),
+  guidance_limits: z.array(GuidanceLimitSchema).default([]),
+  guidance_entries: z.array(GuidanceEntrySchema).default([]),
+  tool_server_files: z.array(ToolServerFileSchema).default([]),
+  package_launchers: z.array(PackageLauncherSchema).default([])
+}).strict();
 var DetectorAdapterSchema = z.object({
   id: z.string().regex(/^[a-z0-9-]+$/),
   benchmark_version: z.string().regex(/^\d+\.\d+\.\d+$/),
   ci_invocation_grammar: CiInvocationGrammarSchema.optional(),
-  extensions: z.array(DetectorAdapterExtensionSchema).default([])
+  extensions: z.array(DetectorAdapterExtensionSchema).default([]),
+  finding_extensions: z.array(FindingExtensionSchema).default([])
 }).strict().superRefine((adapter, context) => {
-  if (adapter.extensions.length === 0 && !adapter.ci_invocation_grammar) {
+  const extensionCount = adapter.extensions.length + adapter.finding_extensions.length;
+  if (extensionCount === 0 && !adapter.ci_invocation_grammar) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
       message: "A detector adapter must declare extensions or CI invocation grammar"
@@ -387,6 +495,7 @@ var BenchmarkSchema = z.object({
   dimensions: z.array(DimensionSchema).length(dimensionIds.length),
   readiness_profiles: z.array(ReadinessProfileSchema).min(1),
   authority_actions: z.array(AuthorityActionSchema).optional(),
+  findings: z.array(FindingRuleSchema).min(1).optional(),
   scoring: z.object({
     dimension_method: z.literal("consecutive-levels"),
     overall_method: z.literal("sum"),
@@ -424,6 +533,57 @@ function targetedAttestationFileSchema(version) {
 }
 var AttestationFileV04Schema = targetedAttestationFileSchema("0.4.0");
 var AuthorityPermissionSchema = z.enum(["permitted", "denied", "unknown"]);
+var mergeRulesShape = {
+  branch: z.string().min(1).max(200),
+  required_checks: z.array(z.string().min(1).max(200)),
+  required_approvals: z.number().int().nonnegative(),
+  drift_check: z.object({
+    enabled: z.boolean(),
+    last_success: z.string().datetime().nullable()
+  }).strict().optional()
+};
+var ContainmentStateSchema = z.object({
+  state: z.enum(["contained", "open", "unknown"]),
+  enforcement: z.enum(["managed-configuration", "hosted-environment", "committed-settings"]),
+  enforced_by: z.string().min(1).max(100),
+  detail: z.string().min(1).max(300).optional()
+}).strict();
+var containmentShape = {
+  environment: z.string().min(1).max(100),
+  components: z.object({
+    filesystem_scope: ContainmentStateSchema,
+    network_egress: ContainmentStateSchema,
+    credential_placement: ContainmentStateSchema
+  }).strict()
+};
+var collectedProvenance = {
+  references: z.array(z.string().min(1)).min(1),
+  collected_at: z.string().datetime(),
+  expires_at: z.string().datetime()
+};
+var attestedProvenance = {
+  evidence: z.string().min(1),
+  owner: z.string().min(1),
+  reviewed_at: z.string().date(),
+  expires_at: z.string().date()
+};
+var CollectedMergeRulesSchema = z.object({ ...mergeRulesShape, ...collectedProvenance }).strict();
+var AttestedMergeRulesSchema = z.object({ ...mergeRulesShape, ...attestedProvenance }).strict();
+var CollectedContainmentSchema = z.object({ ...containmentShape, ...collectedProvenance }).strict();
+var AttestedContainmentSchema = z.object({ ...containmentShape, ...attestedProvenance }).strict();
+var MethodTextSchema = z.string().min(1).max(500);
+var TrendMethodSchema = z.object({
+  reference: MethodTextSchema,
+  denominator: MethodTextSchema,
+  exclusions: MethodTextSchema,
+  failure_classes: MethodTextSchema,
+  unclassified_results: MethodTextSchema,
+  corrections: MethodTextSchema,
+  trial_count: z.number().int().positive(),
+  repeat_metric: MethodTextSchema.optional(),
+  grader: MethodTextSchema,
+  infrastructure_failures: MethodTextSchema
+}).strict();
 var AuthorityIdentitySchema = z.string().min(1).max(100).regex(/^[A-Za-z0-9][\w.@/[\] -]*$/u, "Name the identity, not a credential");
 var AuthorityActionsSchema = z.record(AuthorityActionIdSchema, AuthorityPermissionSchema).refine((actions) => Object.keys(actions).length > 0, "Record at least one action");
 var AttestedAuthoritySchema = z.object({
@@ -435,7 +595,13 @@ var AttestedAuthoritySchema = z.object({
   expires_at: z.string().date()
 }).strict();
 var AttestationFileV05Schema = targetedAttestationFileSchema("0.5.0").extend({
-  authority: AttestedAuthoritySchema.optional()
+  attestations: z.record(
+    AttestationControlIdV04Schema,
+    AttestationV04Schema.extend({ method: TrendMethodSchema.optional() })
+  ),
+  authority: AttestedAuthoritySchema.optional(),
+  merge_rules: z.array(AttestedMergeRulesSchema).min(1).optional(),
+  containment: z.array(AttestedContainmentSchema).min(1).optional()
 });
 var LegacyAttestationFileSchema = z.object({
   benchmark_version: z.string().min(1),
@@ -471,7 +637,7 @@ var AgentEvidenceFileSchema = z.object({
   }).strict(),
   claims: z.record(z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/), AgentEvidenceClaimSchema)
 }).strict();
-var AgentEvidenceClaimV03Schema = z.object({
+var ModernClaimSchema = z.object({
   status: z.enum(["met", "not_met", "unknown"]),
   scope: EvidenceScopeSchema,
   summary: z.string().min(1),
@@ -479,7 +645,8 @@ var AgentEvidenceClaimV03Schema = z.object({
   collected_at: z.string().datetime(),
   expires_at: z.string().datetime(),
   error: z.string().min(1).nullable().default(null)
-}).strict().superRefine((claim, context) => {
+}).strict();
+function refineModernClaim(claim, context) {
   if (claim.error && claim.status !== "unknown") {
     context.addIssue({
       code: z.ZodIssueCode.custom,
@@ -494,7 +661,11 @@ var AgentEvidenceClaimV03Schema = z.object({
       path: ["references"]
     });
   }
-});
+}
+var AgentEvidenceClaimV03Schema = ModernClaimSchema.superRefine(refineModernClaim);
+var AgentEvidenceClaimV05Schema = ModernClaimSchema.extend({
+  method: TrendMethodSchema.optional()
+}).superRefine(refineModernClaim);
 function modernAgentEvidenceFileSchema(version) {
   return z.object({
     schema_version: z.literal(version),
@@ -533,8 +704,11 @@ var CollectedAuthoritySchema = z.object({
   expires_at: z.string().datetime()
 }).strict();
 var AgentEvidenceFileV05Schema = modernAgentEvidenceFileSchema("0.5.0").extend({
+  claims: z.record(z.string().regex(/^ADRB-[A-Z]{3}-\d{3}$/), AgentEvidenceClaimV05Schema),
   sessions: z.array(HarnessSessionSchema).default([]),
-  authority: CollectedAuthoritySchema.optional()
+  authority: CollectedAuthoritySchema.optional(),
+  merge_rules: z.array(CollectedMergeRulesSchema).min(1).optional(),
+  containment: z.array(CollectedContainmentSchema).min(1).optional()
 });
 
 // src/load.ts
@@ -569,6 +743,7 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
       `Detector adapter ${adapter.id} targets ${adapter.benchmark_version}, not ${benchmark.version}`
     );
   }
+  applyFindingExtensions(benchmark, adapter);
   if (adapter.ci_invocation_grammar) {
     for (const control of controls) {
       for (const check of control.evidence) {
@@ -617,6 +792,14 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
         );
       }
       check.files = [.../* @__PURE__ */ new Set([...check.files, ...extension.files])];
+    }
+    if (extension.covers) {
+      if (check.type !== "ownership_map" || !check.covers) {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add covered paths to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.covers = [.../* @__PURE__ */ new Set([...check.covers, ...extension.covers])];
     }
     if (extension.terms) {
       if (check.type !== "content_terms") {
@@ -748,6 +931,26 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
         extension.run_cap_harnesses
       );
     }
+    if (extension.containment_harnesses) {
+      if (check.type !== "containment") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add containment harnesses to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.harnesses = mergeHarnesses(
+        adapter.id,
+        check.harnesses,
+        extension.containment_harnesses
+      );
+    }
+    if (extension.declarations) {
+      if (check.type !== "merge_rules") {
+        throw new Error(
+          `Detector adapter ${adapter.id} cannot add declaration files to ${control.id} evidence ${extension.evidence_index}`
+        );
+      }
+      check.declarations = [.../* @__PURE__ */ new Set([...check.declarations, ...extension.declarations])];
+    }
     if (extension.action_commands) {
       if (check.type !== "harness_config") {
         throw new Error(
@@ -760,6 +963,36 @@ function applyDetectorAdapter(benchmark, controls, adapter) {
         ];
       }
     }
+  }
+}
+function applyFindingExtensions(benchmark, adapter) {
+  for (const extension of adapter.finding_extensions) {
+    const finding = benchmark.findings?.find(({ id }) => id === extension.finding_id);
+    if (!finding) {
+      throw new Error(
+        `Detector adapter ${adapter.id} references unknown finding ${extension.finding_id}`
+      );
+    }
+    finding.declarations = [.../* @__PURE__ */ new Set([...finding.declarations, ...extension.declarations])];
+    finding.ci_files = [.../* @__PURE__ */ new Set([...finding.ci_files, ...extension.ci_files])];
+    finding.guidance_limits = mergeHarnesses(
+      adapter.id,
+      finding.guidance_limits,
+      extension.guidance_limits
+    );
+    finding.guidance_entries = mergeHarnesses(
+      adapter.id,
+      finding.guidance_entries,
+      extension.guidance_entries
+    );
+    finding.tool_server_files = uniqueByJson([
+      ...finding.tool_server_files,
+      ...extension.tool_server_files
+    ]);
+    finding.package_launchers = uniqueByJson([
+      ...finding.package_launchers,
+      ...extension.package_launchers
+    ]);
   }
 }
 function mergeHarnesses(adapterId, current, added) {
@@ -971,7 +1204,61 @@ function validateAuthorityActions(benchmark, controlId) {
     }
   }
 }
+function refuseV05RulesInOlderCatalogs(benchmark, controls) {
+  if (ciCommandV05Versions.has(benchmark.version)) return;
+  const refuse = (subject) => {
+    throw new Error(
+      `${subject} introduced in v0.5, which would change benchmark ${benchmark.version}`
+    );
+  };
+  if (benchmark.findings) refuse("The benchmark declares report-only findings");
+  for (const control of controls) {
+    if (control.requires_method) refuse(`${control.id} requires a trend method, a rule`);
+    for (const check of control.evidence) {
+      if (check.type === "merge_rules" || check.type === "containment") {
+        refuse(`${control.id} uses the ${check.type} evidence type`);
+      }
+      if (check.type === "ownership_map" && check.covers) {
+        refuse(`${control.id} uses ownership path coverage`);
+      }
+      if (check.type === "content_groups" && check.groups.some((group) => group.allow_negated)) {
+        refuse(`${control.id} counts negated statements, a rule`);
+      }
+    }
+  }
+}
+function validateRecordChecks(control) {
+  const recordChecks = control.evidence.filter(
+    ({ type }) => type === "merge_rules" || type === "containment"
+  );
+  if (recordChecks.length === 0) return;
+  const others = control.evidence.filter((check) => !recordChecks.includes(check));
+  const claimable = control.allow_agent_evidence || control.allow_attestation;
+  if (recordChecks.length > 1 || control.evidence_mode !== "all" || others.some(({ type }) => type !== "manual") || claimable !== others.length > 0) {
+    throw new Error(
+      `${control.id} must combine one platform record check with manual checks only, and accept claims only for those`
+    );
+  }
+}
+function validateFindings(benchmark) {
+  const findings = benchmark.findings ?? [];
+  if (new Set(findings.map(({ id }) => id)).size !== findings.length) {
+    throw new Error("Benchmark declares duplicate findings");
+  }
+  const needs = {
+    draft_skipped_check: ["declarations", "ci_files"],
+    guidance_load_limit: ["guidance_limits"],
+    guidance_pointer: ["canonical_guidance", "guidance_entries"],
+    tool_server_definitions: ["tool_server_files", "package_launchers"]
+  };
+  for (const finding of findings) {
+    const missing = needs[finding.type].find((field) => finding[field].length === 0);
+    if (missing) throw new Error(`Finding ${finding.id} has no ${missing}; add an adapter`);
+  }
+}
 function validateCatalog(benchmark, controls) {
+  refuseV05RulesInOlderCatalogs(benchmark, controls);
+  validateFindings(benchmark);
   const ids = /* @__PURE__ */ new Set();
   for (const control of controls) {
     if (ids.has(control.id)) throw new Error(`Duplicate control id: ${control.id}`);
@@ -998,6 +1285,7 @@ function validateCatalog(benchmark, controls) {
     if (control.evidence.some(({ type }) => type === "authority_matrix")) {
       validateAuthorityMatrix(benchmark, control);
     }
+    validateRecordChecks(control);
     if (control.evidence_mode === "any" && control.evidence.length < 2) {
       throw new Error(`${control.id} uses alternative evidence without multiple evidence checks`);
     }
@@ -1071,7 +1359,9 @@ function references(values) {
   return values.map((value) => `\`${value.replaceAll("`", "'").replace(/\s+/g, " ")}\``).join(", ");
 }
 function evidenceLabel(evidence) {
-  if (!evidence.enforcement) return "";
+  if (!evidence.enforcement) {
+    return evidence.confirmed_by ? ` (${evidence.confirmed_by} record)` : "";
+  }
   if (evidence.confirmed_by) {
     return ` (${evidence.enforcement}, confirmed by ${evidence.confirmed_by} session evidence)`;
   }
@@ -1194,6 +1484,26 @@ function authorityLines(control) {
     "> Each profile is judged against the actions it needs and excludes. Harness rules count only as session-level, harness-enforced settings, never as platform enforcement."
   ];
 }
+var findingLabels = {
+  present: "FOUND",
+  absent: "NOT FOUND",
+  unknown: "UNKNOWN"
+};
+function findingLines(findings) {
+  if (!findings) return [];
+  return [
+    "",
+    "## Report-only findings",
+    "",
+    "> Findings never change a control, the score or a readiness floor.",
+    "",
+    ...findings.flatMap((finding) => [
+      `- **${findingLabels[finding.status]}: ${finding.title}** (\`${finding.id}\`). ${sentence(finding.summary)}`,
+      ...finding.details.map((detail) => `  - ${safeText(detail)}`),
+      ...finding.status === "present" ? [`  - Risk: ${finding.risk}`, `  - Improve: ${finding.remediation}`] : []
+    ])
+  ];
+}
 function toMarkdown(report) {
   const showCheckSummary = ["0.4.0", "0.5.0"].includes(report.benchmark.version);
   const target = report.profiles.find(({ id }) => id === report.target.profile);
@@ -1219,7 +1529,7 @@ function toMarkdown(report) {
   );
   const outcomeControls = requiredControls.filter((control) => controlScope(control) === "outcome");
   const repositoryOnlyBaseline = !report.controls.some(
-    ({ agent_evidence: agentEvidence, attestation, authority }) => agentEvidence !== null || attestation !== null || (authority?.actions.some(({ platform_source: source }) => source !== null) ?? false)
+    ({ agent_evidence: agentEvidence, attestation, authority, evidence }) => agentEvidence !== null || attestation !== null || evidence.some(({ confirmed_by: confirmedBy }) => confirmedBy !== void 0) || (authority?.actions.some(({ platform_source: source }) => source !== null) ?? false)
   );
   const resolvedEvidence = report.evidence_summary.resolved !== void 0 && report.evidence_summary.total !== void 0 ? `; ${report.evidence_summary.resolved}/${report.evidence_summary.total} controls resolved` : "";
   const lines = [
@@ -1268,6 +1578,7 @@ function toMarkdown(report) {
     }
   }
   for (const control of report.controls) lines.push(...authorityLines(control));
+  lines.push(...findingLines(report.findings));
   lines.push("", "## Established controls", "");
   if (established.length === 0) {
     lines.push("None.");
@@ -1414,6 +1725,156 @@ function normalizeRepositoryTarget(repository) {
   const target = repository.trim();
   const remoteLike = target.includes("://") || /^[^/\\]+@[^:]+:/.test(target);
   return remoteLike ? target.replace(/\/+$/, "").replace(/\.git$/i, "") : target;
+}
+
+// src/request.ts
+import { stringify } from "yaml";
+var recordRequests = {
+  sessions: "Add a `sessions` record of what one agent session really ran with. Committed harness settings stay declared defaults without it.",
+  authority: "Add the `authority` record. A status claim is refused for this control.",
+  merge_rules: "Add a `merge_rules` record for the branch the tracked contract names, next to the status claim. Neither is enough alone.",
+  containment: "Add one `containment` record for each environment agents run in. A status claim is refused for this control."
+};
+var methodRequest = "A `met` claim needs a `method`: reference, denominator, exclusions, failure_classes, unclassified_results, corrections, trial_count, grader and infrastructure_failures. Give references and definitions, never pull-request text, prompts or log content.";
+function recordKinds(control) {
+  const kinds = control.evidence.flatMap((check) => {
+    switch (check.type) {
+      case "authority_matrix":
+        return ["authority"];
+      case "merge_rules":
+      case "containment":
+        return [check.type];
+      case "harness_config":
+        return check.facet === "run-caps" ? [] : ["sessions"];
+      default:
+        return [];
+    }
+  });
+  return [...new Set(kinds)];
+}
+function manualCheckOf(control) {
+  return control.evidence.find(
+    (check) => check.type === "manual"
+  );
+}
+function evidenceRequest(benchmark, controls, baseline, target, dates) {
+  const statuses = new Map(baseline.controls.map(({ id, status }) => [id, status]));
+  const requested = controls.filter((control) => {
+    const status = statuses.get(control.id);
+    if (status === void 0 || status === "met" || status === "not_applicable") return false;
+    return control.allow_agent_evidence || status === "unknown" && recordKinds(control).length > 0;
+  });
+  const kinds = [...new Set(requested.flatMap(recordKinds))];
+  return [
+    `# ADRB v${benchmark.version} evidence request`,
+    "",
+    `- Repository: ${target.repository}`,
+    `- Git commit: ${target.git_head ?? "unavailable"}`,
+    `- Benchmark: ${benchmark.version}`,
+    "",
+    "Repository claims may cite only tracked paths from the bound commit and remain agent-collected, not repository-detected. Obtain authorization before accessing connected systems. Use read-only, least-privileged tools. Add only attempted claims to the bundle; partial or inconclusive evidence remains `unknown`. Never paste source excerpts, secrets, prompts, personal data, or raw sensitive content.",
+    "",
+    ...requested.flatMap(controlRequest),
+    ...kinds.length > 0 ? recordSection(benchmark, kinds, dates) : []
+  ].join("\n");
+}
+function controlRequest(control) {
+  const manualCheck = manualCheckOf(control);
+  const prompts = control.evidence.flatMap((check) => "prompt" in check ? [check.prompt] : []);
+  const scopes = control.agent_evidence_scopes.length > 0 ? control.agent_evidence_scopes : [manualCheck?.scope ?? control.evidence[0]?.scope ?? "organization"];
+  return [
+    `## ${control.id} \u2014 ${control.title}`,
+    "",
+    `- Scope: ${scopes.join(", ")}`,
+    `- Request: ${prompts.length > 0 ? prompts.join(" ") : control.outcome}`,
+    ...recordKinds(control).map((kind) => `- Record: ${recordRequests[kind]}`),
+    ...control.requires_method ? [`- Method: ${methodRequest}`] : [],
+    `- Risk: ${control.risk}`,
+    ""
+  ];
+}
+function recordSection(benchmark, kinds, dates) {
+  return [
+    "## Record formats",
+    "",
+    "Copy the records you can establish into the bundle, next to `claims`, and replace every example value. Leave out a record you could not collect. Records hold names, states and references, never credential values.",
+    "",
+    "```yaml",
+    stringify(recordExamples(benchmark, kinds, "agent-collected", dates)).trimEnd(),
+    "```",
+    ""
+  ];
+}
+function attestationNotes(benchmark, controls, dates) {
+  const kinds = [...new Set(controls.flatMap(recordKinds))];
+  const examples = recordExamples(benchmark, kinds, "attested", dates);
+  const lines = [
+    ...controls.some((control) => control.requires_method) ? [`Level 4 controls. ${methodRequest}`] : [],
+    ...Object.keys(examples).length > 0 ? [
+      "Some controls are judged from records instead of a status. Uncomment a record only when you can vouch for it, replace every example value, and never write a credential.",
+      ...stringify(examples).trimEnd().split("\n")
+    ] : []
+  ];
+  return lines.map((line) => `# ${line}
+`).join("");
+}
+function recordExamples(benchmark, kinds, side, { collectedAt, expiresAt }) {
+  const collected = {
+    collected_at: collectedAt.toISOString(),
+    expires_at: expiresAt.toISOString()
+  };
+  const provenance = side === "agent-collected" ? { references: ["TODO: durable reference"], ...collected } : {
+    evidence: "TODO: durable reference",
+    owner: "TODO",
+    reviewed_at: collectedAt.toISOString().slice(0, 10),
+    expires_at: expiresAt.toISOString().slice(0, 10)
+  };
+  const examples = {
+    sessions: [
+      {
+        entry_path: "interactive",
+        project_settings_trusted: false,
+        effective_hooks: [],
+        effective_permission_rules: { allow: [], ask: [], deny: [] },
+        ...collected
+      }
+    ],
+    authority: {
+      agent_identity: "TODO name of the agent identity",
+      actions: Object.fromEntries(
+        (benchmark.authority_actions ?? []).map(({ id }) => [id, "unknown"])
+      ),
+      ...provenance
+    },
+    merge_rules: [
+      {
+        branch: "main",
+        required_checks: ["TODO: name of a required check"],
+        required_approvals: 0,
+        drift_check: { enabled: false, last_success: null },
+        ...provenance
+      }
+    ],
+    containment: [
+      {
+        environment: "TODO: one agent environment",
+        components: Object.fromEntries(
+          containmentComponents.map((component) => [
+            component,
+            {
+              state: "unknown",
+              enforcement: "committed-settings",
+              enforced_by: "TODO: what enforces it"
+            }
+          ])
+        ),
+        ...provenance
+      }
+    ]
+  };
+  return Object.fromEntries(
+    kinds.filter((kind) => side === "agent-collected" || kind !== "sessions").map((kind) => [kind, examples[kind]])
+  );
 }
 
 // src/score.ts
@@ -1962,9 +2423,9 @@ function asRecord(value) {
 
 // src/evidence.ts
 import { lstat, readFile as readFile2, realpath as realpath2, stat } from "fs/promises";
-import { basename, resolve as resolve3, sep as sep2 } from "path";
+import { resolve as resolve3, sep as sep2 } from "path";
 import fg2 from "fast-glob";
-import { parse as parse4 } from "yaml";
+import { parse as parse5 } from "yaml";
 import { z as z2 } from "zod";
 
 // src/harness.ts
@@ -2420,8 +2881,434 @@ function asRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
-// src/runcaps.ts
+// src/toml.ts
+function parseToml(text) {
+  const reader = new TomlReader(text);
+  return reader.document();
+}
+var basicEscapes = {
+  '"': '"',
+  "\\": "\\",
+  b: "\b",
+  e: "\x1B",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "	"
+};
+var maxNesting = 32;
+var TomlReader = class {
+  constructor(text) {
+    this.text = text;
+  }
+  text;
+  index = 0;
+  depth = 0;
+  document() {
+    const root = newTable();
+    let current = root;
+    for (; ; ) {
+      this.skipBlank();
+      if (this.index >= this.text.length) return root;
+      if (this.peek() === "[") {
+        current = this.tableHeader(root);
+      } else {
+        this.assignment(current);
+      }
+      this.endOfLine();
+    }
+  }
+  tableHeader(root) {
+    this.expect("[");
+    const isArray = this.peek() === "[";
+    if (isArray) this.index += 1;
+    const path = this.keyPath();
+    this.expect("]");
+    if (isArray) this.expect("]");
+    const parent = descend(root, path.slice(0, -1));
+    const name = path.at(-1) ?? "";
+    if (!isArray) return descend(parent, [name]);
+    const entries = parent[name] ?? [];
+    if (!Array.isArray(entries)) throw new Error(`TOML key ${name} is already defined`);
+    const entry = newTable();
+    parent[name] = [...entries, entry];
+    return entry;
+  }
+  assignment(table) {
+    const path = this.keyPath();
+    this.expect("=");
+    this.skipSpaces();
+    const value = this.value();
+    const parent = descend(table, path.slice(0, -1));
+    const name = path.at(-1) ?? "";
+    if (Object.hasOwn(parent, name)) throw new Error(`TOML key ${name} is defined twice`);
+    parent[name] = value;
+  }
+  keyPath() {
+    const path = [];
+    for (; ; ) {
+      this.skipSpaces();
+      path.push(this.key());
+      this.skipSpaces();
+      if (this.peek() !== ".") return path;
+      this.index += 1;
+    }
+  }
+  key() {
+    const quote = this.peek();
+    if (quote === '"' || quote === "'") return this.singleLineString(quote);
+    const match = /^[A-Za-z0-9_-]+/.exec(this.text.slice(this.index, this.index + 200));
+    if (!match) throw new Error("Unsupported TOML key");
+    this.index += match[0].length;
+    return match[0];
+  }
+  value() {
+    const next = this.peek();
+    if (next === '"' || next === "'") return this.string(next);
+    if (next === "[") return this.nested(() => this.array());
+    if (next === "{") return this.nested(() => this.inlineTable());
+    return this.scalar();
+  }
+  nested(read) {
+    this.depth += 1;
+    if (this.depth > maxNesting) throw new Error("TOML value is nested too deeply");
+    const value = read();
+    this.depth -= 1;
+    return value;
+  }
+  string(quote) {
+    return this.text.startsWith(quote.repeat(3), this.index) ? this.multiLineString(quote) : this.singleLineString(quote);
+  }
+  singleLineString(quote) {
+    this.expect(quote);
+    let value = "";
+    for (; ; ) {
+      const character = this.text[this.index];
+      if (character === void 0 || character === "\n") throw new Error("Unclosed TOML string");
+      this.index += 1;
+      if (character === quote) return value;
+      value += character === "\\" && quote === '"' ? this.escape() : character;
+    }
+  }
+  multiLineString(quote) {
+    const delimiter = quote.repeat(3);
+    this.index += delimiter.length;
+    if (this.text.startsWith("\r\n", this.index)) this.index += 2;
+    else if (this.peek() === "\n") this.index += 1;
+    let value = "";
+    while (!this.text.startsWith(delimiter, this.index)) {
+      const character = this.text[this.index];
+      if (character === void 0) throw new Error("Unclosed TOML string");
+      this.index += 1;
+      if (character !== "\\" || quote === "'") value += character;
+      else if (/\s/.test(this.peek())) this.skipWhitespace();
+      else value += this.escape();
+    }
+    this.index += delimiter.length;
+    while (this.peek() === quote) {
+      value += quote;
+      this.index += 1;
+    }
+    return value;
+  }
+  escape() {
+    const character = this.peek();
+    this.index += 1;
+    const simple = basicEscapes[character];
+    if (simple !== void 0) return simple;
+    const length = { u: 4, U: 8, x: 2 }[character];
+    const digits = this.text.slice(this.index, this.index + (length ?? 0));
+    if (!length || !/^[0-9a-f]+$/i.test(digits) || digits.length !== length) {
+      throw new Error("Unsupported TOML escape");
+    }
+    this.index += length;
+    return String.fromCodePoint(Number.parseInt(digits, 16));
+  }
+  array() {
+    this.expect("[");
+    const values = [];
+    for (; ; ) {
+      this.skipBlank();
+      if (this.peek() === "]") break;
+      values.push(this.value());
+      this.skipBlank();
+      if (this.peek() !== ",") break;
+      this.index += 1;
+    }
+    this.expect("]");
+    return values;
+  }
+  inlineTable() {
+    this.expect("{");
+    const table = newTable();
+    for (; ; ) {
+      this.skipBlank();
+      if (this.peek() === "}") break;
+      this.assignment(table);
+      this.skipBlank();
+      if (this.peek() !== ",") break;
+      this.index += 1;
+    }
+    this.expect("}");
+    return table;
+  }
+  scalar() {
+    const match = /^[A-Za-z0-9+\-.:_]+/.exec(this.text.slice(this.index, this.index + 200));
+    if (!match) throw new Error("Unsupported TOML value");
+    this.index += match[0].length;
+    if (match[0] === "true" || match[0] === "false") return match[0] === "true";
+    const number = Number(match[0].replaceAll("_", ""));
+    if (!Number.isNaN(number)) return number;
+    if (/^\d/.test(match[0])) return match[0];
+    throw new Error("Unsupported TOML value");
+  }
+  endOfLine() {
+    this.skipSpaces();
+    if (this.peek() === "#") this.skipComment();
+    if (this.index < this.text.length && !/[\r\n]/.test(this.peek())) {
+      throw new Error("Unexpected TOML content after a value");
+    }
+  }
+  skipBlank() {
+    for (; ; ) {
+      this.skipWhitespace();
+      if (this.peek() !== "#") return;
+      this.skipComment();
+    }
+  }
+  skipWhitespace() {
+    while (this.index < this.text.length && /\s/.test(this.peek())) this.index += 1;
+  }
+  skipSpaces() {
+    while (this.peek() === " " || this.peek() === "	") this.index += 1;
+  }
+  skipComment() {
+    while (this.index < this.text.length && this.peek() !== "\n") this.index += 1;
+  }
+  expect(character) {
+    if (this.peek() !== character) throw new Error(`Expected ${character} in TOML`);
+    this.index += 1;
+  }
+  peek() {
+    return this.text[this.index] ?? "";
+  }
+};
+function newTable() {
+  return /* @__PURE__ */ Object.create(null);
+}
+function descend(table, path) {
+  let current = table;
+  for (const name of path) {
+    const existing = current[name];
+    const next = Array.isArray(existing) ? existing.at(-1) : existing ?? newTable();
+    if (typeof next !== "object" || next === null) {
+      throw new Error(`TOML key ${name} is not a table`);
+    }
+    if (existing === void 0) current[name] = next;
+    current = next;
+  }
+  return current;
+}
+
+// src/containment.ts
+var componentTitles = {
+  filesystem_scope: "filesystem scope",
+  network_egress: "network egress",
+  credential_placement: "credential placement"
+};
+function evaluateContainment(input) {
+  const defaults = declaredDefaults(input);
+  const judged = containmentComponents.map(
+    (component) => judgeComponent(component, input.records, defaults.get(component) ?? [])
+  );
+  const statuses = judged.map(({ status }) => status);
+  return {
+    status: combinedStatus(statuses),
+    summary: judged.map(({ summary }) => summary).join("; "),
+    references: [...new Set([...defaults.values()].flat().map(({ path }) => path))]
+  };
+}
+function combinedStatus(statuses) {
+  if (statuses.includes("not_met")) return "not_met";
+  return statuses.includes("unknown") ? "unknown" : "met";
+}
+function judgeComponent(component, records, defaults) {
+  const title = componentTitles[component];
+  const entries = records.map((record2) => ({
+    environment: record2.environment,
+    ...record2.components[component]
+  }));
+  const open = entries.filter(({ state }) => state === "open");
+  if (open.length > 0) {
+    return { status: "not_met", summary: `${title}: open in ${environments(open)}` };
+  }
+  const unresolved = entries.filter(
+    ({ state, enforcement }) => state === "unknown" || enforcement === "committed-settings"
+  );
+  if (entries.length === 0 || unresolved.length > 0) {
+    const reason = entries.length === 0 ? "no active record" : `not shown to be enforced in ${environments(unresolved)}`;
+    const declared = defaults.map(({ path, key }) => `${key} in ${path}`);
+    const note = declared.length > 0 ? withNotes2(", and committed settings are defaults only", declared) : "";
+    return { status: "unknown", summary: `${title}: ${reason}${note}` };
+  }
+  const enforcedBy = [...new Set(entries.map(({ enforced_by: name }) => name))].join(", ");
+  return { status: "met", summary: `${title}: contained by ${enforcedBy}` };
+}
+function environments(entries) {
+  return entries.map(({ environment }) => environment).join(", ");
+}
+function declaredDefaults(input) {
+  const defaults = /* @__PURE__ */ new Map();
+  for (const { settings_files: settingsFiles } of input.harnesses) {
+    for (const { path, format, keys } of settingsFiles) {
+      const file = input.settingsFiles.find((candidate) => candidate.path === path);
+      const settings = file ? parseSettings(file.text, format) : null;
+      if (!settings) continue;
+      for (const component of containmentComponents) {
+        const declared = (keys[component] ?? []).filter((key) => hasKey(settings, key));
+        const entries = declared.map((key) => ({ path, key }));
+        defaults.set(component, [...defaults.get(component) ?? [], ...entries]);
+      }
+    }
+  }
+  return defaults;
+}
+function parseSettings(text, format) {
+  try {
+    return format === "toml" ? parseToml(text) : asRecord2(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+function hasKey(settings, key) {
+  let current = settings;
+  for (const part of key.split(".")) {
+    current = asRecord2(current)?.[part];
+    if (current === void 0) return false;
+  }
+  return true;
+}
+
+// src/mergerules.ts
 import { parse as parse3 } from "yaml";
+var dayMilliseconds = 864e5;
+function parseMergeRulesContracts(files) {
+  const contracts = [];
+  const problems = [];
+  for (const file of files) {
+    const contract = parseContract(file);
+    if (typeof contract === "string") problems.push(`${file.path} ${contract}`);
+    else contracts.push(contract);
+  }
+  return { contracts, problems };
+}
+function parseContract(file) {
+  let document;
+  try {
+    document = parse3(file.text, { maxAliasCount: 50 });
+  } catch {
+    return "is not valid YAML";
+  }
+  const root = asRecord2(document);
+  if (typeof root?.branch !== "string" || root.branch.trim() === "") return "names no branch";
+  const checks = root.required_checks;
+  if (!Array.isArray(checks) || checks.length === 0 || !checks.every(isCheckName)) {
+    return "lists no required checks by name";
+  }
+  const approvals = root.required_approvals;
+  if (typeof approvals !== "number" || !Number.isInteger(approvals) || approvals < 0) {
+    return "does not declare required_approvals as a whole number";
+  }
+  const drift = asRecord2(root.drift_check);
+  const freshness = drift?.freshness_days;
+  return {
+    path: file.path,
+    branch: root.branch.trim(),
+    requiredChecks: sortedUnique(checks),
+    requiredApprovals: approvals,
+    driftWorkflow: typeof drift?.workflow === "string" ? drift.workflow : null,
+    freshnessDays: typeof freshness === "number" && freshness > 0 ? freshness : null
+  };
+}
+function isCheckName(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+function sortedUnique(values) {
+  return [...new Set(values.map((value) => value.trim()))].sort();
+}
+function evaluateMergeRules(input) {
+  const { contracts, problems } = parseMergeRulesContracts(input.contractFiles);
+  const references2 = [...contracts.map(({ path }) => path)];
+  if (input.records.length === 0) {
+    const declared = contracts.length > 0 ? `${references2.join(", ")} declares the merge rules` : "No tracked merge-rules contract was found";
+    return {
+      status: "unknown",
+      summary: withNotes2(
+        `${declared}, and no active platform record of the live rules was supplied`,
+        problems
+      ),
+      references: references2
+    };
+  }
+  if (contracts.length === 0) {
+    return {
+      status: "not_met",
+      summary: withNotes2(
+        "The live rules were recorded, but no tracked contract declares the rules they should match",
+        problems
+      ),
+      references: references2
+    };
+  }
+  const failures = [
+    ...problems,
+    ...contracts.flatMap((contract) => contractFailures(contract, input))
+  ];
+  return {
+    status: failures.length === 0 ? "met" : "not_met",
+    summary: failures.length === 0 ? `Live rules match ${references2.join(", ")}, and the scheduled drift check last succeeded inside its declared window` : withNotes2("Declared and enforced merge rules are not shown to agree", failures),
+    references: references2
+  };
+}
+function contractFailures(contract, input) {
+  const records = input.records.filter(({ branch }) => branch === contract.branch);
+  if (records.length === 0) return [`no active record covers branch ${contract.branch}`];
+  return [
+    ...new Set(
+      records.flatMap((record2) => [
+        ...ruleDifferences(contract, record2),
+        ...driftCheckFailures(contract, record2, input.now)
+      ])
+    )
+  ];
+}
+function ruleDifferences(contract, record2) {
+  const live = sortedUnique(record2.required_checks);
+  const missing = contract.requiredChecks.filter((check) => !live.includes(check));
+  const undeclared = live.filter((check) => !contract.requiredChecks.includes(check));
+  return [
+    ...missing.length > 0 ? [`declared but not required live: ${missing.join(", ")}`] : [],
+    ...undeclared.length > 0 ? [`required live but not declared: ${undeclared.join(", ")}`] : [],
+    ...contract.requiredApprovals === record2.required_approvals ? [] : [
+      `${contract.requiredApprovals} approval(s) declared, ${record2.required_approvals} required live`
+    ]
+  ];
+}
+function driftCheckFailures(contract, { drift_check: drift }, now) {
+  if (contract.freshnessDays === null) {
+    return [`${contract.path} declares no drift check with a freshness window`];
+  }
+  if (!drift?.enabled) return ["the drift check is not enabled"];
+  if (drift.last_success === null) return ["the drift check has never succeeded"];
+  const age = now.getTime() - new Date(drift.last_success).getTime();
+  if (age <= contract.freshnessDays * dayMilliseconds) return [];
+  return [
+    `the drift check last succeeded ${Math.floor(age / dayMilliseconds)} day(s) ago, outside its ${contract.freshnessDays}-day window`
+  ];
+}
+
+// src/runcaps.ts
+import { parse as parse4 } from "yaml";
 var loopEvents = /* @__PURE__ */ new Set([
   "check_run",
   "check_suite",
@@ -2753,7 +3640,7 @@ function githubWorkflows(providers) {
 function parseWorkflow(file) {
   let document;
   try {
-    document = parse3(file.text, { maxAliasCount: 50 });
+    document = parse4(file.text, { maxAliasCount: 50 });
   } catch {
     return { problem: `${file.path} is not valid YAML` };
   }
@@ -2766,6 +3653,7 @@ function parseWorkflow(file) {
   return {
     workflow: {
       path: file.path,
+      on: root.on,
       triggers: workflowTriggers(root.on),
       jobs,
       serialised: root.concurrency !== void 0
@@ -2810,10 +3698,8 @@ function unparsedProviderLaunches(input) {
   return input.providers.filter(({ id }) => id !== "github-actions").flatMap(({ files }) => files).filter(({ text }) => joinedLines(text).some((line) => launchMatch(line, input.harnesses))).map(({ path }) => `${path} starts an agent through a CI provider this check does not parse`);
 }
 
-// src/evidence.ts
-var maxContentFileBytes = 512e3;
-var maxContentFiles = 250;
-var maxContentTotalBytes = 5e6;
+// src/ownership.ts
+import { basename } from "path";
 var namedOwnerRolePattern = /^(.{2,80})\s+(?:team|owners?|reviewers?|maintainers?)$/i;
 var ownerRoleAssignmentPattern = /^(?:owner|reviewer|maintainer|team)\s*[:=-]\s*(.{2,80})$/i;
 var repositoryWideOwnershipTargets = /* @__PURE__ */ new Set([
@@ -2851,165 +3737,35 @@ var placeholderOwnerValues = /* @__PURE__ */ new Set([
   "pending",
   "vacant"
 ]);
-var semanticPlaceholderQualifiers = [
-  "n/a",
+var maintainerListNames = /* @__PURE__ */ new Set(["owners", "owners.md", "maintainers", "maintainers.md"]);
+var genericOwnerNames = /* @__PURE__ */ new Set([
+  "handle",
+  "org",
+  "org-name",
+  "organisation",
+  "organization",
+  "orgname",
+  "owner",
+  "team",
+  "team-name",
+  "user",
+  "user-name",
+  "username"
+]);
+var placeholderHandleNames = /* @__PURE__ */ new Set([
+  "change-me",
+  "changeme",
+  "fixme",
+  "nobody",
   "none",
-  "pending",
+  "placeholder",
+  "replace-me",
+  "tba",
   "tbd",
-  "to be assigned",
-  "to be determined",
-  "unassigned",
-  "unknown",
-  "vacant"
-];
-var supportedGitlabRuleKeys = /* @__PURE__ */ new Set(["allow_failure", "if", "when"]);
-var gitlabReservedKeys = /* @__PURE__ */ new Set([
-  "after_script",
-  "before_script",
-  "cache",
-  "default",
-  "image",
-  "include",
-  "services",
-  "stages",
-  "variables",
-  "workflow"
+  "todo",
+  "unassigned"
 ]);
-var nonExecutingCommandArguments = /* @__PURE__ */ new Set([
-  "--co",
-  "--collect-only",
-  "--help",
-  "--list",
-  "--list-tests",
-  "--listtests",
-  "--print-config",
-  "--showconfig",
-  "--version",
-  "-h",
-  "-list",
-  "help",
-  "list",
-  "version"
-]);
-var packageContextOptions = /* @__PURE__ */ new Set([
-  "--cwd",
-  "--dir",
-  "--filter",
-  "--prefix",
-  "--workspace",
-  "-c",
-  "-w"
-]);
-var packageGlobalOptionsWithValues = /* @__PURE__ */ new Set([
-  "--cache",
-  "--cafile",
-  "--color",
-  "--config",
-  "--https-proxy",
-  "--key",
-  "--location",
-  "--loglevel",
-  "--otp",
-  "--proxy",
-  "--registry",
-  "--scope",
-  "--tag",
-  "--userconfig"
-]);
-var npmImplicitScripts = /* @__PURE__ */ new Map([
-  ["restart", "restart"],
-  ["start", "start"],
-  ["stop", "stop"],
-  ["t", "test"],
-  ["test", "test"],
-  ["tst", "test"]
-]);
-var packageManagerDirectToolCommands = /* @__PURE__ */ new Map([
-  ["bun", /* @__PURE__ */ new Set(["install"])],
-  ["npm", /* @__PURE__ */ new Set(["ci"])],
-  ["pnpm", /* @__PURE__ */ new Set(["install"])],
-  ["yarn", /* @__PURE__ */ new Set(["install"])]
-]);
-var matchCache = /* @__PURE__ */ new WeakMap();
-var searchableFileCache = /* @__PURE__ */ new WeakMap();
-async function matches(context, patterns) {
-  const cache = matchCache.get(context) ?? /* @__PURE__ */ new Map();
-  matchCache.set(context, cache);
-  const key = JSON.stringify(patterns);
-  const cached = cache.get(key);
-  if (cached) return cached;
-  const scan = fg2(patterns, {
-    cwd: context.metadata.root,
-    dot: true,
-    onlyFiles: true,
-    unique: true,
-    followSymbolicLinks: false,
-    ignore: generatedEvidenceIgnores
-  }).then(
-    (found) => found.filter((path) => context.includedPaths === null || context.includedPaths.has(path)).filter((path) => !context.excludedPaths.has(path)).sort()
-  );
-  cache.set(key, scan);
-  return scan;
-}
-async function safeFileSize(root, path) {
-  try {
-    const requestedPath = resolve3(root, path);
-    if ((await lstat(requestedPath)).isSymbolicLink()) return null;
-    const canonicalPath = await realpath2(requestedPath);
-    if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep2}`)) return null;
-    const metadata = await stat(canonicalPath);
-    return metadata.isFile() ? metadata.size : null;
-  } catch {
-    return null;
-  }
-}
-async function nonEmptyMatches(context, patterns, minBytes) {
-  const found = await matches(context, patterns);
-  const qualifying = await Promise.all(
-    found.map(async (path) => ({ path, size: await safeFileSize(context.metadata.root, path) }))
-  );
-  return qualifying.filter(({ size }) => size !== null && size >= minBytes).map(({ path }) => path);
-}
-async function evaluatePathAny(context, check) {
-  const found = await nonEmptyMatches(context, check.patterns, check.min_bytes);
-  return result(
-    check.type,
-    check.scope,
-    found.length > 0 ? "met" : "not_met",
-    `${found.length} safe, non-empty matching file(s)`,
-    found
-  );
-}
-async function evaluatePathAll(context, check) {
-  const groups = await Promise.all(
-    check.patterns.map(async (pattern) => nonEmptyMatches(context, [pattern], check.min_bytes))
-  );
-  const missing = check.patterns.filter((_, index) => groups[index]?.length === 0);
-  const found = [...new Set(groups.flat())].sort();
-  return result(
-    check.type,
-    check.scope,
-    missing.length === 0 ? "met" : "not_met",
-    missing.length === 0 ? "Every required pattern matched a safe, non-empty file" : `Missing non-empty patterns: ${missing.join(", ")}`,
-    found
-  );
-}
-async function evaluateOwnershipMap(context, check) {
-  const files = await readSearchableFiles(context, check.patterns);
-  const inspected = files.map(({ path, text }) => ({
-    path,
-    entries: ownershipEntries(path, text)
-  }));
-  const qualifying = inspected.filter(({ entries }) => entries > 0);
-  const entryCount = qualifying.reduce((total, { entries }) => total + entries, 0);
-  return result(
-    check.type,
-    check.scope,
-    qualifying.length > 0 ? "met" : "not_met",
-    `${qualifying.length} ownership mapping file(s) with ${entryCount} structurally identifiable assignment(s) across ${files.length} candidate file(s)`,
-    qualifying.map(({ path }) => path)
-  );
-}
+var reservedEmailDomains = /* @__PURE__ */ new Set(["example.com", "example.net", "example.org"]);
 function ownershipEntries(path, text) {
   const name = basename(path).toLowerCase();
   const lines = text.split(/\r?\n/).map((line) => line.trim());
@@ -3023,7 +3779,7 @@ function ownershipEntries(path, text) {
       return ownerFields.length > 0 && isCodeownersTarget(fields[0] ?? "") && ownerFields.every((field) => isOwnerHandle(field) || isExactEmailContact(field));
     }).length;
   }
-  if (["owners", "owners.md", "maintainers", "maintainers.md"].includes(name)) {
+  if (maintainerListNames.has(name)) {
     return conventionalOwnershipEntries(activeOwnershipLines(lines));
   }
   const contentLines = activeOwnershipLines(lines);
@@ -3213,6 +3969,398 @@ function isPlaceholderOwner(value) {
   const normalized = value.trim().toLowerCase().replace(/\s+/g, " ");
   return placeholderOwnerValues.has(normalized) || normalized.length > 0 && normalized.replaceAll("-", "").length === 0;
 }
+function ownershipCoverage(files, paths) {
+  const codeowners = files.filter(({ path }) => isCodeownersFile(path)).map((file) => ({ path: file.path, owns: codeownersOwnership(file.text) })).flatMap(({ path, owns }) => owns ? [{ path, owns }] : []);
+  if (codeowners.length > 0) {
+    return {
+      sources: codeowners.map(({ path }) => path),
+      unowned: paths.filter((path) => !codeowners.every(({ owns }) => owns(path)))
+    };
+  }
+  const documents = files.filter(({ path }) => !isCodeownersFile(path)).map((file) => ({ path: file.path, owns: documentOwnership(file) })).flatMap(({ path, owns }) => owns ? [{ path, owns }] : []);
+  return {
+    sources: documents.map(({ path }) => path),
+    unowned: paths.filter((path) => !documents.some(({ owns }) => owns(path)))
+  };
+}
+function isCodeownersFile(path) {
+  return basename(path).toLowerCase() === "codeowners";
+}
+function codeownersOwnership(text) {
+  const sections = /* @__PURE__ */ new Map();
+  let section = "";
+  let defaultOwners = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const header = codeownersSection(line);
+    if (header) {
+      section = header.name;
+      defaultOwners = header.owners;
+      continue;
+    }
+    const [target = "", ...owners] = codeownersFields(line);
+    const excluded = target.startsWith("!");
+    const effectiveOwners = owners.length > 0 ? owners : defaultOwners;
+    const rules = sections.get(section) ?? [];
+    sections.set(section, rules);
+    rules.push({
+      pattern: excluded ? target.slice(1) : target,
+      owned: !excluded && hasAccountableOwner(effectiveOwners)
+    });
+  }
+  if (sections.size === 0) return null;
+  return (path) => [...sections.values()].some((rules) => {
+    const deciding = rules.filter(({ pattern }) => ownsPath(pattern, path)).at(-1);
+    return deciding?.owned ?? false;
+  });
+}
+function codeownersSection(line) {
+  const open = line.startsWith("^[") ? 1 : 0;
+  if (line[open] !== "[") return null;
+  const close = line.indexOf("]", open);
+  if (close <= open + 1) return null;
+  const rest = line.slice(close + 1).replace(/^\[\d{1,3}\]/, "");
+  if (rest !== "" && !/^\s/.test(rest)) return null;
+  return {
+    name: line.slice(open + 1, close).trim().toLowerCase(),
+    owners: codeownersFields(rest.trim())
+  };
+}
+function codeownersFields(line) {
+  const fields = [];
+  let field = "";
+  const push = () => {
+    if (field !== "") fields.push(field);
+    field = "";
+  };
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index] ?? "";
+    if (character === "\\" && index + 1 < line.length) {
+      index += 1;
+      field += line[index] ?? "";
+    } else if (/\s/.test(character)) {
+      push();
+    } else if (character === "#" && field === "") {
+      break;
+    } else {
+      field += character;
+    }
+  }
+  push();
+  return fields;
+}
+function hasAccountableOwner(owners) {
+  return owners.every((owner) => isOwnerHandle(owner) || isExactEmailContact(owner)) && owners.some((owner) => !isPlaceholderContact(owner));
+}
+function documentOwnership(file) {
+  const lines = activeOwnershipLines(file.text.split(/\r?\n/).map((line) => line.trim()));
+  const rules = [...documentTableRules(lines), ...documentMappingRules(lines)];
+  if (isMaintainerList(file.path)) {
+    const maintainers = lines.filter(
+      (line) => isConventionalOwnerListEntry(line) && !contactFields(line).every(isPlaceholderContact)
+    );
+    if (maintainers.length > 0) rules.push({ pattern: "*", owned: true });
+  }
+  if (rules.length === 0) return null;
+  return (path) => {
+    const covering = rules.filter(({ pattern }) => ownsPath(pattern, path));
+    return covering.length > 0 && covering.every(({ owned }) => owned);
+  };
+}
+function isMaintainerList(path) {
+  return maintainerListNames.has(basename(path).toLowerCase());
+}
+function documentTableRules(lines) {
+  const rules = [];
+  for (let index = 0; index < lines.length - 2; index += 1) {
+    const columns = ownershipTableColumns(lines[index] ?? "", lines[index + 1] ?? "");
+    if (!columns) continue;
+    for (const line of lines.slice(index + 2)) {
+      const row = markdownCells(line);
+      if (row.length !== columns.count) break;
+      rules.push(...documentRules(row[columns.scope] ?? "", row[columns.owner] ?? ""));
+    }
+  }
+  return rules;
+}
+function documentMappingRules(lines) {
+  return lines.flatMap((line) => {
+    const mapping = parseOwnershipMapping(line);
+    return mapping ? documentRules(mapping.target, mapping.owner) : [];
+  });
+}
+function documentRules(target, owner) {
+  const reference = owner.replaceAll("`", "").trim();
+  const unassigned = isPlaceholderOwner(reference) || hasNegativeOwnerAssignment(reference) || isDirectOwnerContact(reference) && contactFields(reference).every(isPlaceholderContact);
+  if (!unassigned && !isOwnerReference(reference)) return [];
+  return target.replaceAll("`", "").split(",").flatMap((entry) => {
+    const pattern = documentPattern(entry.trim());
+    return pattern ? [{ pattern, owned: !unassigned }] : [];
+  });
+}
+function documentPattern(target) {
+  if (repositoryWideOwnershipTargets.has(target.toLowerCase())) return "*";
+  const [prefix = "", ...rest] = target.split(/\s+/);
+  const path = prefix.toLowerCase() === "path" && rest.length === 1 ? rest[0] ?? "" : target;
+  if (path === "" || /\s/.test(path)) return null;
+  return path.startsWith("./") ? path.slice(1) : path;
+}
+function contactFields(value) {
+  return value.split(/[\s,&<>]+/).filter((field) => field.includes("@"));
+}
+function isPlaceholderContact(value) {
+  const normalized = value.trim().toLowerCase();
+  if (!normalized.startsWith("@")) {
+    const [name = "", domain = ""] = normalized.split("@");
+    return reservedEmailDomains.has(domain) || isPlaceholderName(name);
+  }
+  const names = normalized.slice(1).split("/");
+  return genericOwnerNames.has(names[0] ?? "") || names.some(isPlaceholderName);
+}
+function isPlaceholderName(value) {
+  return placeholderHandleNames.has(value) || /^(?:my|your)[-_]?(?:[-_]|name$|org$|organi[sz]ation$|team$|user$|username$)/.test(value);
+}
+function ownsPath(pattern, path) {
+  if (pattern === "*" || pattern === "**" || pattern === "/**") return true;
+  const directoryOnly = pattern.endsWith("/");
+  const trimmed = directoryOnly ? pattern.slice(0, -1) : pattern;
+  const rooted = trimmed.includes("/");
+  const segments = trimmed.split("/").filter((segment, index) => segment !== "" || index > 0);
+  if (segments.length === 0 || segments.includes("")) return false;
+  const coversContents = directoryOnly || segments.at(-1) !== "*";
+  return segmentsMatch(rooted ? segments : ["**", ...segments], path.split("/"), {
+    coversContents,
+    directoryOnly
+  });
+}
+function segmentsMatch(pattern, path, { coversContents, directoryOnly }) {
+  let positions = new Set(globstarClosure(pattern, 0));
+  for (const [depth, segment] of path.entries()) {
+    if (positions.has(pattern.length) && depth > 0 && coversContents) return true;
+    const next = /* @__PURE__ */ new Set();
+    for (const position of positions) {
+      const expected = pattern[position];
+      if (expected === void 0) continue;
+      const consumed = expected === "**" || wildcardMatch(expected, segment);
+      if (!consumed) continue;
+      const resume = expected === "**" ? position : position + 1;
+      for (const reached of globstarClosure(pattern, resume)) next.add(reached);
+    }
+    positions = next;
+  }
+  if (pattern.at(-1) === "**" && positions.has(pattern.length - 1)) return true;
+  return positions.has(pattern.length) && !directoryOnly;
+}
+function globstarClosure(pattern, position) {
+  const reachable = [position];
+  let current = position;
+  while (pattern[current] === "**" && current < pattern.length - 1) {
+    current += 1;
+    reachable.push(current);
+  }
+  return reachable;
+}
+
+// src/evidence.ts
+var maxContentFileBytes = 512e3;
+var maxContentFiles = 250;
+var maxContentTotalBytes = 5e6;
+var semanticPlaceholderQualifiers = [
+  "n/a",
+  "none",
+  "pending",
+  "tbd",
+  "to be assigned",
+  "to be determined",
+  "unassigned",
+  "unknown",
+  "vacant"
+];
+var supportedGitlabRuleKeys = /* @__PURE__ */ new Set(["allow_failure", "if", "when"]);
+var gitlabReservedKeys = /* @__PURE__ */ new Set([
+  "after_script",
+  "before_script",
+  "cache",
+  "default",
+  "image",
+  "include",
+  "services",
+  "stages",
+  "variables",
+  "workflow"
+]);
+var nonExecutingCommandArguments = /* @__PURE__ */ new Set([
+  "--co",
+  "--collect-only",
+  "--help",
+  "--list",
+  "--list-tests",
+  "--listtests",
+  "--print-config",
+  "--showconfig",
+  "--version",
+  "-h",
+  "-list",
+  "help",
+  "list",
+  "version"
+]);
+var packageContextOptions = /* @__PURE__ */ new Set([
+  "--cwd",
+  "--dir",
+  "--filter",
+  "--prefix",
+  "--workspace",
+  "-c",
+  "-w"
+]);
+var packageGlobalOptionsWithValues = /* @__PURE__ */ new Set([
+  "--cache",
+  "--cafile",
+  "--color",
+  "--config",
+  "--https-proxy",
+  "--key",
+  "--location",
+  "--loglevel",
+  "--otp",
+  "--proxy",
+  "--registry",
+  "--scope",
+  "--tag",
+  "--userconfig"
+]);
+var npmImplicitScripts = /* @__PURE__ */ new Map([
+  ["restart", "restart"],
+  ["start", "start"],
+  ["stop", "stop"],
+  ["t", "test"],
+  ["test", "test"],
+  ["tst", "test"]
+]);
+var packageManagerDirectToolCommands = /* @__PURE__ */ new Map([
+  ["bun", /* @__PURE__ */ new Set(["install"])],
+  ["npm", /* @__PURE__ */ new Set(["ci"])],
+  ["pnpm", /* @__PURE__ */ new Set(["install"])],
+  ["yarn", /* @__PURE__ */ new Set(["install"])]
+]);
+var matchCache = /* @__PURE__ */ new WeakMap();
+var searchableFileCache = /* @__PURE__ */ new WeakMap();
+async function matches(context, patterns) {
+  const cache = matchCache.get(context) ?? /* @__PURE__ */ new Map();
+  matchCache.set(context, cache);
+  const key = JSON.stringify(patterns);
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const scan = fg2(patterns, {
+    cwd: context.metadata.root,
+    dot: true,
+    onlyFiles: true,
+    unique: true,
+    followSymbolicLinks: false,
+    ignore: generatedEvidenceIgnores
+  }).then(
+    (found) => found.filter((path) => context.includedPaths === null || context.includedPaths.has(path)).filter((path) => !context.excludedPaths.has(path)).sort()
+  );
+  cache.set(key, scan);
+  return scan;
+}
+async function safeFileSize(root, path) {
+  try {
+    const requestedPath = resolve3(root, path);
+    if ((await lstat(requestedPath)).isSymbolicLink()) return null;
+    const canonicalPath = await realpath2(requestedPath);
+    if (canonicalPath !== root && !canonicalPath.startsWith(`${root}${sep2}`)) return null;
+    const metadata = await stat(canonicalPath);
+    return metadata.isFile() ? metadata.size : null;
+  } catch {
+    return null;
+  }
+}
+async function nonEmptyMatches(context, patterns, minBytes) {
+  const found = await matches(context, patterns);
+  const qualifying = await Promise.all(
+    found.map(async (path) => ({ path, size: await safeFileSize(context.metadata.root, path) }))
+  );
+  return qualifying.filter(({ size }) => size !== null && size >= minBytes).map(({ path }) => path);
+}
+async function evaluatePathAny(context, check) {
+  const found = await nonEmptyMatches(context, check.patterns, check.min_bytes);
+  return result(
+    check.type,
+    check.scope,
+    found.length > 0 ? "met" : "not_met",
+    `${found.length} safe, non-empty matching file(s)`,
+    found
+  );
+}
+async function evaluatePathAll(context, check) {
+  const groups = await Promise.all(
+    check.patterns.map(async (pattern) => nonEmptyMatches(context, [pattern], check.min_bytes))
+  );
+  const missing = check.patterns.filter((_, index) => groups[index]?.length === 0);
+  const found = [...new Set(groups.flat())].sort();
+  return result(
+    check.type,
+    check.scope,
+    missing.length === 0 ? "met" : "not_met",
+    missing.length === 0 ? "Every required pattern matched a safe, non-empty file" : `Missing non-empty patterns: ${missing.join(", ")}`,
+    found
+  );
+}
+async function evaluateOwnershipMap(context, check) {
+  if (check.covers) return evaluateOwnershipCoverage(context, check, check.covers);
+  const files = await readSearchableFiles(context, check.patterns);
+  const inspected = files.map(({ path, text }) => ({
+    path,
+    entries: ownershipEntries(path, text)
+  }));
+  const qualifying = inspected.filter(({ entries }) => entries > 0);
+  const entryCount = qualifying.reduce((total, { entries }) => total + entries, 0);
+  return result(
+    check.type,
+    check.scope,
+    qualifying.length > 0 ? "met" : "not_met",
+    `${qualifying.length} ownership mapping file(s) with ${entryCount} structurally identifiable assignment(s) across ${files.length} candidate file(s)`,
+    qualifying.map(({ path }) => path)
+  );
+}
+async function evaluateOwnershipCoverage(context, check, covers) {
+  const covered = await coveredPaths(context, covers);
+  if (covered.length === 0) {
+    return result(
+      check.type,
+      check.scope,
+      "not_met",
+      "No tracked agent-configuration path was found for the ownership map to cover",
+      []
+    );
+  }
+  const files = await readSearchableFiles(context, check.patterns, void 0, true);
+  const { sources, unowned } = ownershipCoverage(files, covered);
+  const decidedBy = sources.length > 0 ? ` under ${sources.join(", ")}` : "";
+  const owned = `${covered.length - unowned.length}/${covered.length} tracked agent-configuration path(s) have a named owner${decidedBy}`;
+  return result(
+    check.type,
+    check.scope,
+    unowned.length === 0 ? "met" : "not_met",
+    unowned.length === 0 ? owned : `${owned}; without an owner: ${limitedList(unowned, 10)}`,
+    unowned.length === 0 ? sources : unowned
+  );
+}
+async function coveredPaths(context, patterns) {
+  const entries = await fg2(patterns, {
+    cwd: context.metadata.root,
+    dot: true,
+    onlyFiles: false,
+    objectMode: true,
+    unique: true,
+    followSymbolicLinks: false,
+    ignore: generatedEvidenceIgnores
+  });
+  return entries.filter(({ dirent }) => !dirent.isDirectory()).map(({ path }) => path).filter((path) => context.includedPaths === null || context.includedPaths.has(path)).filter((path) => !context.excludedPaths.has(path)).sort();
+}
 async function readSearchableFiles(context, patterns, maxFilesPerPattern, preserveCase = false) {
   const cache = searchableFileCache.get(context) ?? /* @__PURE__ */ new Map();
   searchableFileCache.set(context, cache);
@@ -3222,6 +4370,13 @@ async function readSearchableFiles(context, patterns, maxFilesPerPattern, preser
   const read = readSearchableFilesUncached(context, patterns, maxFilesPerPattern, preserveCase);
   cache.set(key, read);
   return read;
+}
+function repositoryFileReader(context) {
+  const read = async (patterns) => patterns.length > 0 ? readSearchableFiles(context, patterns, void 0, true) : [];
+  return {
+    matching: read,
+    exactly: async (paths) => read(paths.map((path) => fg2.escapePath(path)))
+  };
 }
 async function readSearchableFilesUncached(context, patterns, maxFilesPerPattern, preserveCase = false) {
   const root = context.metadata.root;
@@ -3361,20 +4516,23 @@ async function evaluateContentGroups(context, check) {
     partialReferences
   );
 }
+function lineMatchesGroup(line, group) {
+  return group.terms.some(
+    (term) => group.allow_negated ? containsStatedTerm(line, term) : containsPositiveTerm(line, term)
+  );
+}
 function strongestGroupMatch(text, groups, minGroups, maxSpanLines) {
   if (!maxSpanLines) {
     const lines2 = text.split(/\r?\n/);
-    const matchedGroups = groups.filter(
-      ({ terms }) => terms.some((term) => lines2.some((line) => containsPositiveTerm(line, term)))
-    ).map(({ id }) => id);
+    const matchedGroups = groups.filter((group) => lines2.some((line) => lineMatchesGroup(line, group))).map(({ id }) => id);
     return { matchedGroups, qualifies: matchedGroups.length >= minGroups };
   }
   const groupCounts = groups.map(() => 0);
   const lines = text.split(/\r?\n/);
   let strongestGroups = [];
   const update = (line, direction) => {
-    groups.forEach(({ terms }, index) => {
-      if (terms.some((term) => containsPositiveTerm(line, term))) {
+    groups.forEach((group, index) => {
+      if (lineMatchesGroup(line, group)) {
         groupCounts[index] = (groupCounts[index] ?? 0) + direction;
       }
     });
@@ -3566,7 +4724,7 @@ async function declaredControlScripts(context, check, controlId) {
 function fileControlBindings(path, text, controlId) {
   let parsed;
   try {
-    parsed = ControlBindingFileSchema.parse(parse4(text, { maxAliasCount: 50 }) ?? {});
+    parsed = ControlBindingFileSchema.parse(parse5(text, { maxAliasCount: 50 }) ?? {});
   } catch {
     return { scripts: [], rejected: [`${path} is not a valid control-binding file`] };
   }
@@ -3807,7 +4965,7 @@ function normalizeCommandPath(value) {
 }
 function ciIntegrationInvocations(provider, text, sink, githubOptions = emptyGithubCiOptions) {
   try {
-    const document = asRecord3(parse4(text, { maxAliasCount: 50 }));
+    const document = asRecord3(parse5(text, { maxAliasCount: 50 }));
     if (!document) return [];
     if (provider === "github-actions") {
       return githubIntegrationInvocations(document, sink, githubOptions);
@@ -5112,17 +6270,25 @@ function containsTerm(text, term) {
   return new RegExp(`(^|[^a-z0-9])${pattern}(?=$|[^a-z0-9])`, "i").test(text);
 }
 function containsPositiveTerm(text, term) {
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) => !hasNegativePrefix(prefix) && !hasNegativeSuffix(suffix) && !hasExplicitlyUnboundedQualifier(prefix, suffix) && !hasPlaceholderQualifier(prefix, suffix) && !hasNonHumanAuthorityPrefix(prefix, term)
+  );
+}
+function containsStatedTerm(text, term) {
+  return termOccurrences(text, term).some(
+    ({ prefix, suffix }) => !hasPlaceholderQualifier(prefix, suffix)
+  );
+}
+function termOccurrences(text, term) {
   const pattern = termPattern(term);
   const expression = new RegExp(`(^|[^a-z0-9])(${pattern})(?=$|[^a-z0-9])`, "gi");
-  for (const match of text.matchAll(expression)) {
+  return [...text.matchAll(expression)].map((match) => {
     const termStart = match.index + (match[1]?.length ?? 0);
-    const prefix = containingClausePrefix(text, termStart);
-    const suffix = containingClauseSuffix(text, termStart + (match[2]?.length ?? 0));
-    if (!hasNegativePrefix(prefix) && !hasNegativeSuffix(suffix) && !hasExplicitlyUnboundedQualifier(prefix, suffix) && !hasPlaceholderQualifier(prefix, suffix) && !hasNonHumanAuthorityPrefix(prefix, term)) {
-      return true;
-    }
-  }
-  return false;
+    return {
+      prefix: containingClausePrefix(text, termStart),
+      suffix: containingClauseSuffix(text, termStart + (match[2]?.length ?? 0))
+    };
+  });
 }
 function hasExplicitlyUnboundedQualifier(prefix, suffix) {
   const precedingQualifier = /\b(?:unbounded|unlimited)(?:\s+[a-z0-9_-]+){0,2}\s*$/i.test(prefix);
@@ -5234,6 +6400,36 @@ async function evaluateMaxBytes(context, check) {
 function result(type, scope, status, summary, references2) {
   return { type, scope, status, summary, references: references2 };
 }
+var noPlatformRecords = {
+  mergeRules: { records: [], source: null },
+  containment: { records: [], source: null }
+};
+async function evaluateMergeRulesCheck(context, check, { records, now }) {
+  const outcome = evaluateMergeRules({
+    contractFiles: await readSearchableFiles(context, check.declarations, void 0, true),
+    records: records.mergeRules.records,
+    now
+  });
+  return recordResult(check, outcome, records.mergeRules.source);
+}
+async function evaluateContainmentCheck(context, check, { records }) {
+  const paths = check.harnesses.flatMap(
+    ({ settings_files: files }) => files.map(({ path }) => fg2.escapePath(path))
+  );
+  const outcome = evaluateContainment({
+    records: records.containment.records,
+    harnesses: check.harnesses,
+    settingsFiles: paths.length > 0 ? await readSearchableFiles(context, paths, void 0, true) : []
+  });
+  return recordResult(check, outcome, records.containment.source);
+}
+function recordResult(check, outcome, source) {
+  const summary = outcome.status === "unknown" ? `${outcome.summary}. ${check.prompt}` : outcome.summary;
+  return {
+    ...result(check.type, check.scope, outcome.status, summary, outcome.references),
+    ...source && outcome.status !== "unknown" ? { confirmed_by: source } : {}
+  };
+}
 async function evaluateHarnessConfig(context, check, supplement) {
   if (check.facet === "permission-rules") {
     return result(
@@ -5319,6 +6515,10 @@ async function evaluateCheck(context, check, controlId, supplement) {
       return evaluateHarnessConfig(context, check, supplement);
     case "max_bytes":
       return evaluateMaxBytes(context, check);
+    case "merge_rules":
+      return evaluateMergeRulesCheck(context, check, supplement);
+    case "containment":
+      return evaluateContainmentCheck(context, check, supplement);
     case "authority_matrix":
     case "manual":
       return result(check.type, check.scope, "unknown", check.prompt, []);
@@ -5398,6 +6598,19 @@ function activeAgentEvidence(control, claim, now) {
   if (!claim || !control.allow_agent_evidence) return null;
   if (new Date(claim.expires_at) < now) return null;
   return claim;
+}
+function lacksMethod(control, claim) {
+  return control.requires_method === true && claim?.status === "met" && !claim.method;
+}
+function measuredClaim(control, claim) {
+  return claim && lacksMethod(control, claim) ? { ...claim, status: "unknown" } : claim;
+}
+function withMissingMethodNote(evidence) {
+  if (evidence.type !== "manual") return evidence;
+  return {
+    ...evidence,
+    summary: `The supplied claim cites no measurement method, so the trend stays unknown. ${evidence.summary}`
+  };
 }
 function evidenceChecksPass(control, evidence) {
   return control.evidence_mode === "any" ? evidence.some(({ status }) => status === "met") : evidence.every(({ status }) => status === "met");
@@ -5506,7 +6719,18 @@ function decisiveAlternativeConfidence(statuses, sources, decisiveStatus) {
   if (decisiveSources.includes("attested")) return "attested";
   return "none";
 }
+function platformRecordResolution(control, evidence, attestation, agentEvidence) {
+  const record2 = evidence.find(({ type }) => type === "merge_rules" || type === "containment");
+  if (!record2) return null;
+  if (record2.status === "unknown") return { confidence: "none", status: "unknown" };
+  const confidence = record2.confirmed_by ?? "none";
+  if (record2.status === "not_met") return { confidence, status: "not_met" };
+  if (control.evidence.length === 1) return { confidence, status: "met" };
+  return supplementalResolution(attestation, agentEvidence) ?? { confidence: "none", status: "unknown" };
+}
 function resolveControl(control, evidence, attestation, agentEvidence) {
+  const recorded = platformRecordResolution(control, evidence, attestation, agentEvidence);
+  if (recorded) return recorded;
   const checksPassed = evidenceChecksPass(control, evidence);
   if (repositoryEvidencePasses(control, evidence, checksPassed)) {
     return { confidence: "repository-detected", status: "met" };
@@ -5523,18 +6747,24 @@ function resolveControl(control, evidence, attestation, agentEvidence) {
   if (hasUnknownCheck) return { confidence: "none", status: "unknown" };
   return { confidence: "none", status: checksPassed ? "met" : "not_met" };
 }
-async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date(), sessions = [], authority = null) {
+async function evaluateControl(context, control, attestations, agentClaim, now = /* @__PURE__ */ new Date(), sessions = [], authority = null, records = noPlatformRecords) {
+  const supplement = { sessions, records, now };
   if (control.evidence.some(({ type }) => type === "authority_matrix")) {
-    return evaluateAuthorityControl(context, control, authority, { sessions, now });
+    return evaluateAuthorityControl(context, control, authority, supplement);
   }
-  const evidence = await Promise.all(
-    control.evidence.map(
-      async (check) => evaluateCheck(context, check, control.id, { sessions, now })
-    )
-  );
   const attestation = activeAttestation(control, attestations, now);
   const agentEvidence = activeAgentEvidence(control, agentClaim, now);
-  const { confidence, status } = resolveControl(control, evidence, attestation, agentEvidence);
+  const unmeasured = [attestation, agentEvidence].some((claim) => lacksMethod(control, claim));
+  const checked = await Promise.all(
+    control.evidence.map(async (check) => evaluateCheck(context, check, control.id, supplement))
+  );
+  const evidence = unmeasured ? checked.map(withMissingMethodNote) : checked;
+  const { confidence, status } = resolveControl(
+    control,
+    evidence,
+    measuredClaim(control, attestation),
+    measuredClaim(control, agentEvidence)
+  );
   return {
     id: control.id,
     dimension: control.dimension,
@@ -5549,6 +6779,522 @@ async function evaluateControl(context, control, attestations, agentClaim, now =
     agent_evidence: agentEvidence,
     attestation,
     remediation: control.remediation
+  };
+}
+
+// src/draftchecks.ts
+var pullRequestEvents = ["pull_request", "pull_request_target"];
+var defaultActivityTypes = ["opened", "reopened", "synchronize"];
+var runsRegardlessOfNeeds = /\b(?:always|cancelled|failure)\s*\(\s*\)/;
+function draftSkippedChecks(files, requiredChecks) {
+  const report = { issues: [], others: [], references: [], problems: [] };
+  for (const file of files) {
+    const parsed = parseWorkflow(file);
+    if ("problem" in parsed) {
+      report.problems.push(parsed.problem);
+      continue;
+    }
+    const { workflow } = parsed;
+    if (!pullRequestEvents.some((event) => workflow.triggers.has(event))) continue;
+    const types = activityTypes(workflow);
+    for (const [jobId, job] of workflow.jobs) {
+      const reason = skipReason(workflow, jobId, types, /* @__PURE__ */ new Set());
+      if (reason === null) continue;
+      const required = requiredChecks.filter((check) => producesCheck(jobId, job, check));
+      const restart = types.includes("ready_for_review") ? "" : ", and leaving draft does not start it";
+      const label = `${file.path} job "${jobId}" ${reason}${restart}`;
+      if (required.length === 0) {
+        report.others.push(label);
+      } else {
+        report.issues.push(`required check ${required.join(", ")}: ${label}`);
+        report.references.push(file.path);
+      }
+    }
+  }
+  return report;
+}
+function activityTypes(workflow) {
+  const events = asRecord2(workflow.on);
+  const declared = pullRequestEvents.flatMap((event) => {
+    if (!workflow.triggers.has(event)) return [];
+    const types = asRecord2(events?.[event])?.types;
+    if (typeof types === "string") return [types];
+    return Array.isArray(types) ? types.map(String) : defaultActivityTypes;
+  });
+  return [...new Set(declared)];
+}
+function skipReason(workflow, jobId, types, visiting) {
+  if (!types.includes("opened") && !types.includes("synchronize")) {
+    return "does not start when a pull request is opened or updated";
+  }
+  const job = workflow.jobs.get(jobId);
+  if (!job || visiting.has(jobId)) return null;
+  const condition = typeof job.if === "string" ? job.if : "";
+  if (excludesDrafts(condition)) return "skips draft pull requests";
+  if (runsRegardlessOfNeeds.test(condition)) return null;
+  const skipped = jobNeeds(job).find(
+    (needed) => skipReason(workflow, needed, types, /* @__PURE__ */ new Set([...visiting, jobId])) !== null
+  );
+  return skipped === void 0 ? null : `needs job "${skipped}", which skips draft pull requests`;
+}
+function excludesDrafts(condition) {
+  const expression = condition.replace(/\s+/g, " ");
+  const draft = String.raw`github\.event\.pull_request\.draft`;
+  return [
+    String.raw`!\s*\(?\s*${draft}\b`,
+    String.raw`${draft}\s*==\s*'?false\b`,
+    String.raw`${draft}\s*!=\s*'?true\b`,
+    String.raw`\bfalse'?\s*==\s*${draft}\b`
+  ].some((pattern) => new RegExp(pattern).test(expression));
+}
+function producesCheck(jobId, job, check) {
+  const name = typeof job.name === "string" && job.name.trim() !== "" ? job.name.trim() : jobId;
+  const pattern = name.replace(/\$\{\{.*?\}\}/g, "*");
+  return [pattern, `${pattern} (*)`, `${pattern} / *`].some(
+    (candidate) => wildcardMatch(candidate, check)
+  );
+}
+
+// src/guidance.ts
+import { posix } from "path";
+function guidanceOverLimit(limits, files, settings) {
+  const observation = { issues: [], references: [], problems: [] };
+  for (const limit of limits) {
+    const { maximum, problem } = effectiveLimit(limit, settings);
+    if (problem) observation.problems.push(problem);
+    const byDirectory = /* @__PURE__ */ new Map();
+    for (const name of [...limit.file_names].reverse()) {
+      for (const file of files.filter(({ path }) => posix.basename(path) === name)) {
+        byDirectory.set(posix.dirname(file.path), file);
+      }
+    }
+    const chains = [...byDirectory.keys()].map(
+      (directory) => ancestorDirectories(directory).flatMap((ancestor) => byDirectory.get(ancestor) ?? [])
+    ).map((chain) => ({ chain, bytes: chain.reduce((total, { bytes }) => total + bytes, 0) })).filter(({ bytes }) => bytes > maximum);
+    const shortest = chains.filter(
+      ({ chain }) => !chains.some(
+        (other) => other.chain.length < chain.length && other.chain.every((file) => chain.includes(file))
+      )
+    );
+    for (const { chain, bytes } of shortest) {
+      const paths = chain.map(({ path }) => path);
+      observation.issues.push(
+        `${paths.join(" + ")} total ${bytes} bytes, and ${limit.name} loads at most ${maximum}`
+      );
+      observation.references.push(...paths);
+    }
+  }
+  return observation;
+}
+function effectiveLimit(limit, settings) {
+  const setting = limit.limit_setting;
+  const text = setting ? settings.get(setting.path) : void 0;
+  if (!setting || text === void 0) return { maximum: limit.max_bytes, problem: null };
+  const parsed = parseSettings(text, setting.format);
+  if (!parsed) {
+    return {
+      maximum: limit.max_bytes,
+      problem: `${setting.path} was not read, so the ${limit.name} default limit was used`
+    };
+  }
+  const configured = parsed[setting.key];
+  const valid = typeof configured === "number" && Number.isInteger(configured) && configured >= 0;
+  return { maximum: valid ? configured : limit.max_bytes, problem: null };
+}
+function ancestorDirectories(directory) {
+  if (directory === ".") return ["."];
+  const parts = directory.split("/");
+  return [".", ...parts.map((_, index) => parts.slice(0, index + 1).join("/"))];
+}
+function proseOnlyPointers(entries, canonicalGuidance, files) {
+  const observation = { issues: [], references: [], problems: [] };
+  const byPath = new Map(files.map((file) => [file.path, file]));
+  const directories = new Set(files.map(({ path }) => posix.dirname(path)));
+  for (const entry of entries) {
+    for (const directory of [...directories].sort()) {
+      const canonical = canonicalGuidance.map((path) => posix.join(directory, path)).filter((path) => byPath.has(path));
+      const present = entry.entry_files.flatMap(
+        (path) => byPath.get(posix.join(directory, path)) ?? []
+      );
+      const loaded = new Set(
+        present.flatMap((file) => [...importedPaths(file, byPath, entry.max_import_depth)])
+      );
+      for (const file of present) {
+        const unloaded = canonical.filter(
+          (path) => path !== file.path && !loaded.has(path) && namesPath(file, path)
+        );
+        for (const path of unloaded) {
+          observation.issues.push(
+            `${file.path} names ${path} without importing it, so ${entry.name} does not load it`
+          );
+          observation.references.push(file.path);
+        }
+      }
+    }
+  }
+  return observation;
+}
+function namesPath(file, target) {
+  const relative2 = posix.relative(posix.dirname(file.path), target);
+  return [relative2, target].some((name) => {
+    let index = file.text.indexOf(name);
+    while (index >= 0) {
+      const before = file.text.slice(0, index).replace(/\.\/$/, "");
+      if (!/[\w./-]$/.test(before)) return true;
+      index = file.text.indexOf(name, index + 1);
+    }
+    return false;
+  });
+}
+function importedFilePaths(file) {
+  return importTargets(file.text).map((target) => posix.normalize(posix.join(posix.dirname(file.path), target))).filter((path) => !path.startsWith("../"));
+}
+function importedPaths(start, files, maxDepth) {
+  const seen = /* @__PURE__ */ new Set();
+  let current = [start];
+  for (let depth = 0; depth < maxDepth && current.length > 0; depth += 1) {
+    const next = [];
+    for (const file of current) {
+      for (const path of importedFilePaths(file)) {
+        if (seen.has(path)) continue;
+        seen.add(path);
+        const imported = files.get(path);
+        if (imported) next.push(imported);
+      }
+    }
+    current = next;
+  }
+  return seen;
+}
+function importTargets(text) {
+  const visible = withoutFences(text).replace(/<!--[\s\S]*?-->/g, " ").replace(/(`+)[^`]+\1/g, " ");
+  return [...visible.matchAll(/(?:^|\s)@((?:\\ |[^\s\\])+)/g)].map((match) => (match[1] ?? "").replaceAll("\\ ", " ").replace(/[),.:;]+$/, "")).filter((target) => target !== "" && !target.startsWith("/") && !target.startsWith("~"));
+}
+function withoutFences(text) {
+  let fence = null;
+  const kept = [];
+  for (const line of text.split(/\r?\n/)) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence !== null) {
+      if (marker?.startsWith(fence)) fence = null;
+    } else if (marker) {
+      fence = marker;
+    } else {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n");
+}
+
+// src/toolservers.ts
+var commandKeys = ["command", "args", "cmd"];
+var variableNameKeys = /* @__PURE__ */ new Set(["bearer_token_env_var", "env_http_headers", "env_vars"]);
+var secretWords = /* @__PURE__ */ new Set([
+  "apikey",
+  "auth",
+  "authorization",
+  "credential",
+  "credentials",
+  "passwd",
+  "password",
+  "pat",
+  "secret",
+  "token"
+]);
+var keyQualifiers = /* @__PURE__ */ new Set(["access", "api", "auth", "encryption", "private", "secret"]);
+var minSecretLength = 8;
+function inspectToolServers(sources, launchers) {
+  const report = { servers: 0, issues: [], problems: [] };
+  for (const { path, text, definition } of sources) {
+    const settings = parseSettings(text, definition.format);
+    if (!settings) {
+      report.problems.push(`${path} is not valid ${definition.format.toUpperCase()}`);
+      continue;
+    }
+    const servers = asRecord2(settings[definition.servers_key]);
+    for (const [name, value] of Object.entries(servers ?? {})) {
+      const server = asRecord2(value);
+      if (!server) continue;
+      report.servers += 1;
+      const label = `${path} server "${name}"`;
+      const unpinned = unpinnedPackage(commandTokens(server), launchers);
+      if (unpinned) report.issues.push(`${label} runs ${unpinned}`);
+      for (const key of new Set(inlineSecretKeys(server))) {
+        report.issues.push(`${label} carries an inline secret in ${key}`);
+      }
+    }
+  }
+  return report;
+}
+function commandTokens(server) {
+  const command = server.command ?? server.cmd;
+  const parts = Array.isArray(command) ? command : [command];
+  const args = Array.isArray(server.args) ? server.args : [];
+  const tokens = [...parts, ...args].filter((part) => typeof part === "string");
+  const [first = "", ...rest] = tokens;
+  return /\s/.test(first.trim()) && rest.length === 0 ? first.trim().split(/\s+/) : tokens;
+}
+function unpinnedPackage(tokens, launchers) {
+  const command = unwrappedCommand(tokens);
+  const executable = executableName(command[0] ?? "");
+  for (const launcher of launchers) {
+    if (launcher.executable !== executable) continue;
+    const start = 1 + launcher.subcommands.length;
+    const subcommands = command.slice(1, start);
+    if (subcommands.join(" ") !== launcher.subcommands.join(" ")) continue;
+    const name = [executable, ...launcher.subcommands].join(" ");
+    const packages = launchedPackages(command.slice(start), launcher);
+    const unpinned = packages.find((spec) => !isPinned(spec, launcher.ecosystem));
+    return unpinned === void 0 ? null : `an unpinned package through ${name}`;
+  }
+  return null;
+}
+function unwrappedCommand(tokens) {
+  let command = tokens;
+  for (let depth = 0; depth < 4; depth += 1) {
+    const executable = executableName(command[0] ?? "");
+    if (executable === "env") {
+      const next = command.findIndex((token, index) => index > 0 && !/^-|=/.test(token));
+      command = next < 0 ? [] : command.slice(next);
+    } else if (executable === "cmd" && /^\/c$/i.test(command[1] ?? "")) {
+      command = command.slice(2);
+    } else if (/^(?:ba|z)?sh$/.test(executable) && /^-[a-z]*c$/.test(command[1] ?? "")) {
+      command = (command[2] ?? "").trim().replace(/^exec\s+/, "").split(/\s+/);
+    } else {
+      break;
+    }
+  }
+  return command;
+}
+function executableName(token) {
+  const name = token.split(/[\\/]/).at(-1) ?? token;
+  return name.toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+}
+function launchedPackages(tokens, launcher) {
+  const named = [];
+  let positional = null;
+  for (let index = 0; index < tokens.length && positional === null; index += 1) {
+    const token = tokens[index] ?? "";
+    const [option, inlineValue] = splitOption(token);
+    if (token === "--") {
+      positional = tokens[index + 1] ?? null;
+    } else if (!token.startsWith("-")) {
+      positional = token;
+    } else if (launcher.package_options.includes(option)) {
+      named.push(inlineValue ?? tokens[index + 1] ?? "");
+      if (inlineValue === void 0) index += 1;
+    } else if (launcher.options_with_values.includes(option) && inlineValue === void 0) {
+      index += 1;
+    }
+  }
+  if (named.length > 0) return named;
+  return positional === null ? [] : [positional];
+}
+function splitOption(token) {
+  const equals = token.startsWith("-") ? token.indexOf("=") : -1;
+  return equals < 0 ? [token, void 0] : [token.slice(0, equals), token.slice(equals + 1)];
+}
+function isPinned(spec, ecosystem) {
+  const value = spec.trim();
+  if (/^(?:\.{1,2}(?:[\\/]|$)|\/|~|file:)/.test(value)) return true;
+  if (/^(?:git\+|github:|https?:|ssh:|git@)/i.test(value)) return /[@#][0-9a-f]{40}\b/i.test(value);
+  switch (ecosystem) {
+    case "npm":
+      return /^(?:@[^/\s]+\/)?[^@\s]+@v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(value);
+    case "python":
+      return /^[\w.-]+(?:\[[\w,.\s-]*\])?(?:===?|@)\s*\d+(?:\.\w+)*(?:[-+.\w]*)$/.test(value);
+    case "container":
+      return /@sha256:[0-9a-f]{64}$/i.test(value) || /:v?\d+\.\d+\.\d+[\w.-]*$/.test(value);
+  }
+}
+function inlineSecretKeys(server) {
+  const keys = [];
+  for (const [key, value] of Object.entries(server)) {
+    if (variableNameKeys.has(key)) continue;
+    if (commandKeys.includes(key)) {
+      keys.push(...argumentSecretKeys(key, commandTokens(server)));
+    } else if (typeof value === "string") {
+      if (isInlineSecret(key, value) || urlCarriesSecret(value)) keys.push(key);
+    } else {
+      for (const [name, entry] of Object.entries(asRecord2(value) ?? {})) {
+        if (typeof entry === "string" && isInlineSecret(name, entry)) keys.push(`${key}.${name}`);
+      }
+    }
+  }
+  return keys;
+}
+function argumentSecretKeys(key, tokens) {
+  return tokens.flatMap((token, index) => {
+    const [option, inlineValue] = splitOption(token);
+    if (token.startsWith("-")) {
+      const value = inlineValue ?? tokens[index + 1] ?? "";
+      const literal = inlineValue !== void 0 || !value.startsWith("-");
+      return literal && isInlineSecret(option, value) ? [option] : [];
+    }
+    const assignment = /^([A-Za-z_]\w*)=(.+)$/.exec(token);
+    if (assignment && isInlineSecret(assignment[1] ?? "", assignment[2] ?? "")) {
+      return [assignment[1] ?? key];
+    }
+    return urlCarriesSecret(token) || isLiteral(token) && hasCredentialPrefix(token) ? [key] : [];
+  });
+}
+function hasCredentialPrefix(value) {
+  return looksLikeCredential(value.slice(0, 20)) && !value.includes("/");
+}
+function isInlineSecret(key, value) {
+  if (!isLiteral(value)) return false;
+  const secret = value.replace(/^(?:basic|bearer|token)\s+/i, "");
+  if (secret.length < minSecretLength) return false;
+  return namesSecret(key) || hasCredentialPrefix(secret);
+}
+function namesSecret(key) {
+  const words = key.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z\d]+/).filter(Boolean);
+  const last = words.at(-1) ?? "";
+  if (secretWords.has(last)) return true;
+  return last === "key" && keyQualifiers.has(words.at(-2) ?? "");
+}
+function isLiteral(value) {
+  const text = value.trim();
+  if (text === "") return false;
+  if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^>]+>|\$\(|op:\/\//i.test(text)) return false;
+  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change)[-_ ]?.*)$/i.test(text);
+}
+function urlCarriesSecret(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  const password = decodeSafely(url.password);
+  if (password.length >= minSecretLength && isLiteral(password)) return true;
+  return [...url.searchParams].some(([name, entry]) => isInlineSecret(name, entry));
+}
+function decodeSafely(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+// src/findings.ts
+var detailLimit = 20;
+async function evaluateFindings(rules, read, mergeRules) {
+  return Promise.all(
+    rules.map(async (rule) => findingResult(rule, await observe(rule, read, mergeRules)))
+  );
+}
+function findingResult(rule, observation) {
+  const { id, title, risk, remediation } = rule;
+  const issues = [...new Set(observation.issues)];
+  const base = { id, title, risk, remediation };
+  if (issues.length > 0) {
+    const hidden = issues.length - detailLimit;
+    return {
+      ...base,
+      status: "present",
+      summary: `${issues.length} occurrence(s)`,
+      details: [
+        ...issues.slice(0, detailLimit),
+        ...hidden > 0 ? [`and ${hidden} more occurrence(s)`] : []
+      ],
+      references: [...new Set(observation.references)].sort()
+    };
+  }
+  const unresolved = observation.problems.length > 0;
+  return {
+    ...base,
+    status: unresolved ? "unknown" : "absent",
+    summary: unresolved ? "The scanner could not tell" : observation.clear,
+    details: observation.problems.slice(0, detailLimit),
+    references: []
+  };
+}
+async function observe(rule, read, mergeRules) {
+  switch (rule.type) {
+    case "draft_skipped_check":
+      return observeDraftSkips(rule, read, mergeRules);
+    case "guidance_load_limit":
+      return observeGuidanceLimits(rule, read);
+    case "guidance_pointer":
+      return observeGuidancePointers(rule, read);
+    case "tool_server_definitions":
+      return observeToolServers(rule, read);
+  }
+}
+async function observeDraftSkips(rule, read, mergeRules) {
+  const declared = parseMergeRulesContracts(
+    await read.matching(rule.declarations)
+  ).contracts.flatMap(({ requiredChecks }) => requiredChecks);
+  const recorded = mergeRules.flatMap(({ required_checks: checks }) => checks);
+  const required = [.../* @__PURE__ */ new Set([...declared, ...recorded])];
+  const report = draftSkippedChecks(await read.matching(rule.ci_files), required);
+  const undecided = required.length === 0 && report.others.length > 0 ? [
+    `No required checks are declared or recorded, so these jobs could not be judged: ${report.others.join("; ")}`
+  ] : [];
+  return {
+    issues: report.issues,
+    references: report.references,
+    problems: [...report.problems, ...undecided],
+    clear: "No workflow job known to produce a required check skips draft pull requests"
+  };
+}
+async function observeGuidanceLimits(rule, read) {
+  const names = rule.guidance_limits.flatMap(({ file_names: fileNames }) => fileNames);
+  const settingPaths = rule.guidance_limits.flatMap(
+    ({ limit_setting: setting }) => setting ? [setting.path] : []
+  );
+  const [files, settings] = await Promise.all([
+    readGuidance(read, names),
+    read.exactly(settingPaths)
+  ]);
+  return {
+    ...guidanceOverLimit(
+      rule.guidance_limits,
+      files,
+      new Map(settings.map(({ path, text }) => [path, text]))
+    ),
+    clear: "No always-loaded guidance exceeds a load limit declared by an adapter"
+  };
+}
+async function observeGuidancePointers(rule, read) {
+  const names = [
+    ...rule.canonical_guidance,
+    ...rule.guidance_entries.flatMap(({ entry_files: entryFiles }) => entryFiles)
+  ];
+  const files = new Map((await readGuidance(read, names)).map((file) => [file.path, file]));
+  const depth = Math.max(...rule.guidance_entries.map((entry) => entry.max_import_depth));
+  let unread = [...files.values()];
+  for (let hop = 0; hop < depth && unread.length > 0; hop += 1) {
+    const targets = new Set(unread.flatMap(importedFilePaths).filter((path) => !files.has(path)));
+    unread = guidanceFiles(await read.exactly([...targets]));
+    for (const file of unread) files.set(file.path, file);
+  }
+  return {
+    ...proseOnlyPointers(rule.guidance_entries, rule.canonical_guidance, [...files.values()]),
+    clear: "No harness entry file names canonical guidance without importing it"
+  };
+}
+async function readGuidance(read, names) {
+  return guidanceFiles(await read.matching(names.map((name) => `**/${name}`)));
+}
+function guidanceFiles(files) {
+  return files.map(({ path, text }) => ({ path, text, bytes: Buffer.byteLength(text) }));
+}
+async function observeToolServers(rule, read) {
+  const sources = [];
+  for (const definition of rule.tool_server_files) {
+    for (const { path, text } of await read.matching([definition.pattern])) {
+      sources.push({ path, text, definition });
+    }
+  }
+  const report = inspectToolServers(sources, rule.package_launchers);
+  return {
+    issues: report.issues,
+    references: report.issues.length > 0 ? sources.map(({ path }) => path) : [],
+    problems: report.problems,
+    clear: `${report.servers} tracked tool-server definition(s), none with an unpinned package or an inline secret`
   };
 }
 
@@ -5579,8 +7325,12 @@ function dimensionScore(controls, dimension) {
   }
   return score;
 }
+function scoresFromTrackedFiles(check) {
+  const needsSession = check.type === "harness_config" && check.facet !== "run-caps";
+  return check.scope === "repository" && !needsSession;
+}
 function isRepositoryDetectable(control) {
-  const repositoryChecks = control.evidence.filter(({ scope }) => scope === "repository");
+  const repositoryChecks = control.evidence.filter(scoresFromTrackedFiles);
   return control.evidence_mode === "any" ? repositoryChecks.length > 0 : repositoryChecks.length === control.evidence.length;
 }
 function repositoryScore(catalog, results, dimensions) {
@@ -5679,6 +7429,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
   validateAttestations(benchmark, catalog, context, options.attestations ?? null, now);
   await validateAgentEvidence(benchmark, catalog, context, options.agentEvidence ?? null, now);
   const authority = authorityContext(benchmark, profileId, options);
+  const records = platformRecords(options, now);
   const controls = await Promise.all(
     catalog.map(
       async (control) => evaluateControl(
@@ -5688,10 +7439,16 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         options.agentEvidence?.claims[control.id] ?? null,
         now,
         harnessSessions(options.agentEvidence ?? null),
-        authority
+        authority,
+        records
       )
     )
   );
+  const findings = benchmark.findings ? await evaluateFindings(
+    benchmark.findings,
+    repositoryFileReader(context),
+    records.mergeRules.records
+  ) : void 0;
   const warnings = [...options.warnings ?? []];
   if (modernEvidence) {
     if (scope === "tracked" && context.metadata.tracked_tree_dirty) {
@@ -5699,7 +7456,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         "Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence."
       );
     }
-    const hasActiveSupplementalEvidence = authority?.collected != null || authority?.attested != null || controls.some(
+    const hasActiveSupplementalEvidence = authority?.collected != null || authority?.attested != null || records.mergeRules.source !== null || records.containment.source !== null || controls.some(
       ({ agent_evidence: agentEvidence, attestation }) => agentEvidence !== null || attestation !== null
     );
     const unresolvedExternalOrOutcome = controls.some(
@@ -5766,6 +7523,7 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
     },
     dimensions,
     controls,
+    ...findings ? { findings } : {},
     profiles,
     readiness: { highest_profile: highestProfile, target_passed: targetPassed },
     limitations: [
@@ -5776,6 +7534,9 @@ async function assess(repo, benchmark, catalog, profileId, options = {}) {
         "Agent-collected repository evidence is semantic, target-bound, and source-backed but is not independently verified or relabelled as repository-detected."
       ] : [],
       "Agent-collected evidence and human attestations are reported separately and are not independently verified.",
+      ...findings ? [
+        "Report-only findings are observations from tracked files. They never change a control, the score or a readiness floor."
+      ] : [],
       "This assessment does not grant production access, deployment authority, or certification."
     ]
   };
@@ -5797,7 +7558,8 @@ function validateAttestations(benchmark, catalog, context, attestations, now) {
     throw new Error("Attestation target does not match the assessed repository");
   }
   if (attestations.authority) validateAttestedAuthority(benchmark, attestations.authority, now);
-  rejectProfileBoundAttestations(catalog, attestations);
+  validateAttestedRecords(attestations, now);
+  rejectRecordOnlyAttestations(catalog, attestations);
   const controlIds = new Set(catalog.map(({ id }) => id));
   for (const [controlId, attestation] of Object.entries(attestations.attestations)) {
     if (!/^ADRB-[A-Z]{3}-\d{3}$/.test(controlId)) {
@@ -5820,6 +7582,10 @@ function harnessSessions(evidence) {
 function collectedAuthority(evidence) {
   return evidence && "authority" in evidence ? evidence.authority ?? null : null;
 }
+function collectedRecords(evidence) {
+  if (!("sessions" in evidence)) return [];
+  return [...evidence.merge_rules ?? [], ...evidence.containment ?? []];
+}
 function authorityContext(benchmark, profileId, options) {
   if (!benchmark.authority_actions) return null;
   return {
@@ -5830,13 +7596,88 @@ function authorityContext(benchmark, profileId, options) {
     attested: options.attestations?.authority ?? null
   };
 }
-function rejectProfileBoundAttestations(catalog, attestations) {
+function activeRecords2(collected, attested, now) {
+  const active = (entries) => (entries ?? []).filter(({ expires_at: expiry }) => new Date(expiry) >= now);
+  const fromCollector = active(collected);
+  const fromOwner = active(attested);
+  const ownerOnly = fromOwner.length > 0 ? "attested" : null;
+  return {
+    records: [...fromCollector, ...fromOwner],
+    source: fromCollector.length > 0 ? "agent-collected" : ownerOnly
+  };
+}
+function platformRecords(options, now) {
+  const evidence = options.agentEvidence ?? null;
+  const collected = evidence && "sessions" in evidence ? evidence : null;
+  return {
+    mergeRules: activeRecords2(
+      collected?.merge_rules,
+      options.attestations?.merge_rules,
+      now
+    ),
+    containment: activeRecords2(
+      collected?.containment,
+      options.attestations?.containment,
+      now
+    )
+  };
+}
+function validateAttestedRecords(attestations, now) {
+  const records = [...attestations.merge_rules ?? [], ...attestations.containment ?? []];
+  for (const record2 of records) {
+    const label = `The attested ${recordLabel(record2)}`;
+    refuseCredentials(label, record2);
+    if (/* @__PURE__ */ new Date(`${record2.reviewed_at}T00:00:00.000Z`) > now) {
+      throw new Error(`${label} has a future review date`);
+    }
+    if ([record2.owner, record2.evidence].some((value) => /^\s*TODO(?:\b|:)/i.test(value))) {
+      throw new Error(`${label} contains unresolved TODO evidence`);
+    }
+  }
+}
+function validateCollectedRecords(records, now) {
+  for (const record2 of records) {
+    const label = `The agent-collected ${recordLabel(record2)}`;
+    refuseCredentials(label, record2);
+    if (new Date(record2.collected_at) > new Date(record2.expires_at)) {
+      throw new Error(`${label} expires before it was collected`);
+    }
+    if (new Date(record2.collected_at) > now) {
+      throw new Error(`${label} has a future collection timestamp`);
+    }
+    if (record2.references.some((reference) => reference.startsWith("TODO"))) {
+      throw new Error(`${label} contains unresolved TODO evidence`);
+    }
+  }
+}
+function recordLabel(record2) {
+  return "branch" in record2 ? `merge-rules record for ${record2.branch}` : `containment record for ${record2.environment}`;
+}
+function refuseCredentials(label, record2) {
+  if ("branch" in record2) return;
+  const stated = Object.values(record2.components).flatMap(({ enforced_by: name, detail }) => [
+    name,
+    detail ?? ""
+  ]);
+  if (stated.flatMap((text) => text.split(/\s+/)).some(looksLikeCredential)) {
+    throw new Error(`${label} must describe containment, never carry a credential value`);
+  }
+}
+function rejectRecordOnlyAttestations(catalog, attestations) {
   const profileBound = catalog.find(
     ({ id, evidence }) => id in attestations.attestations && evidence.some(({ type }) => type === "authority_matrix")
   );
   if (profileBound) {
     throw new Error(
       `${profileBound.id} is judged per profile from the authority record; attest the authority record instead of a status`
+    );
+  }
+  const recordOnly = catalog.find(
+    ({ id, evidence }) => id in attestations.attestations && evidence.every(({ type }) => type === "containment")
+  );
+  if (recordOnly) {
+    throw new Error(
+      `${recordOnly.id} is judged from containment records; attest a containment record instead of a status`
     );
   }
 }
@@ -5896,9 +7737,11 @@ async function validateAgentEvidence(benchmark, catalog, context, evidence, now)
   const controls = new Map(catalog.map((control) => [control.id, control]));
   const authority = collectedAuthority(evidence);
   if (authority) validateCollectedAuthority(benchmark, authority, now);
-  if ((Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0 || authority !== null) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
+  const records = collectedRecords(evidence);
+  validateCollectedRecords(records, now);
+  if ((Object.keys(evidence.claims).length > 0 || harnessSessions(evidence).length > 0 || records.length > 0 || authority !== null) && (evidence.collector.name.startsWith("TODO") || evidence.collector.version.startsWith("TODO"))) {
     throw new Error(
-      "Agent evidence with claims, sessions or an authority record must identify the collector name and version"
+      "Agent evidence with claims, sessions or records must identify the collector name and version"
     );
   }
   for (const [controlId, claim] of Object.entries(evidence.claims)) {
@@ -5995,7 +7838,7 @@ Risk: ${control.risk}
 Remediation: ${control.remediation}
 
 Evidence:
-${control.evidence.map((check) => `- ${stringify(check).trim().replaceAll("\n", "\n  ")}`).join("\n")}
+${control.evidence.map((check) => `- ${stringify2(check).trim().replaceAll("\n", "\n  ")}`).join("\n")}
 `
   );
 });
@@ -6021,27 +7864,22 @@ program.command("init").argument("[repository]", "repository to initialize", "."
   const attestations = Object.fromEntries(
     controls.filter(
       (control) => control.allow_attestation && control.evidence.some(({ type }) => type === "manual")
-    ).map((control) => {
-      const manualCheck = control.evidence.find(
-        (check) => check.type === "manual"
-      );
-      return [
-        control.id,
-        {
-          status: "unknown",
-          evidence: `TODO: ${manualCheck?.prompt ?? control.outcome}`,
-          owner: "TODO",
-          reviewed_at: reviewedAt.toISOString().slice(0, 10),
-          expires_at: expiresAt.toISOString().slice(0, 10)
-        }
-      ];
-    })
+    ).map((control) => [
+      control.id,
+      {
+        status: "unknown",
+        evidence: `TODO: ${manualCheckOf(control)?.prompt ?? control.outcome}`,
+        owner: "TODO",
+        reviewed_at: reviewedAt.toISOString().slice(0, 10),
+        expires_at: expiresAt.toISOString().slice(0, 10)
+      }
+    ])
   );
   await mkdir(dirname2(path), { recursive: true });
   await writeFile(
     path,
     `# Claims are visibly human-attested. Link durable evidence; do not paste secrets.
-${stringify({ benchmark_version: benchmark.version, target, attestations })}`,
+${stringify2({ benchmark_version: benchmark.version, target, attestations })}${attestationNotes(benchmark, controls, { collectedAt: reviewedAt, expiresAt })}`,
     "utf8"
   );
   process.stdout.write(`Created ${path}
@@ -6089,12 +7927,9 @@ program.command("init-evidence").argument("[repository]", "repository to prepare
     const baseline = await assess(repo, benchmark, controls, "read-only-analysis", {
       scope: "tracked"
     });
-    const unresolved = new Set(
-      baseline.controls.filter(({ status }) => status !== "met" && status !== "not_applicable").map(({ id }) => id)
-    );
-    const eligibleControls = controls.filter(
-      ({ allow_agent_evidence: allowed, id }) => allowed && unresolved.has(id)
-    );
+    const collectedAt = /* @__PURE__ */ new Date();
+    const expiresAt = new Date(collectedAt);
+    expiresAt.setDate(expiresAt.getDate() + 30);
     const bundle = {
       schema_version: benchmark.version,
       benchmark_version: benchmark.version,
@@ -6106,36 +7941,16 @@ program.command("init-evidence").argument("[repository]", "repository to prepare
     await writeFile(
       path,
       `# Use authorized read-only tools. Do not paste secrets or raw sensitive content.
-${stringify(bundle)}`,
+${stringify2(bundle)}`,
       "utf8"
     );
     await mkdir(dirname2(requestPath), { recursive: true });
     await writeFile(
       requestPath,
-      [
-        `# ADRB v${benchmark.version} evidence request`,
-        "",
-        `- Repository: ${bundle.target.repository}`,
-        `- Git commit: ${bundle.target.git_head ?? "unavailable"}`,
-        `- Benchmark: ${benchmark.version}`,
-        "",
-        "Repository claims may cite only tracked paths from the bound commit and remain agent-collected, not repository-detected. Obtain authorization before accessing connected systems. Use read-only, least-privileged tools. Add only attempted claims to the bundle; partial or inconclusive evidence remains `unknown`. Never paste source excerpts, secrets, prompts, personal data, or raw sensitive content.",
-        "",
-        ...eligibleControls.flatMap((control) => {
-          const manualCheck = control.evidence.find(
-            (check) => check.type === "manual"
-          );
-          const scopes = control.agent_evidence_scopes.length > 0 ? control.agent_evidence_scopes : [manualCheck?.scope ?? "organization"];
-          return [
-            `## ${control.id} \u2014 ${control.title}`,
-            "",
-            `- Scope: ${scopes.join(", ")}`,
-            `- Request: ${manualCheck?.prompt ?? control.outcome}`,
-            `- Risk: ${control.risk}`,
-            ""
-          ];
-        })
-      ].join("\n"),
+      evidenceRequest(benchmark, controls, baseline, bundle.target, {
+        collectedAt,
+        expiresAt
+      }),
       "utf8"
     );
     process.stdout.write(`Created ${path}

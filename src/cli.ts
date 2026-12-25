@@ -11,7 +11,8 @@ import {
   normalizeRepositoryTarget,
   repositoryEvidenceTarget,
 } from './repository.js';
-import type { AssessmentScope, EvidenceCheck } from './schema.js';
+import { attestationNotes, evidenceRequest, manualCheckOf } from './request.js';
+import type { AssessmentScope } from './schema.js';
 import { assess } from './score.js';
 
 const program = new Command();
@@ -74,26 +75,21 @@ program
           (control) =>
             control.allow_attestation && control.evidence.some(({ type }) => type === 'manual'),
         )
-        .map((control) => {
-          const manualCheck = control.evidence.find(
-            (check): check is Extract<EvidenceCheck, { type: 'manual' }> => check.type === 'manual',
-          );
-          return [
-            control.id,
-            {
-              status: 'unknown',
-              evidence: `TODO: ${manualCheck?.prompt ?? control.outcome}`,
-              owner: 'TODO',
-              reviewed_at: reviewedAt.toISOString().slice(0, 10),
-              expires_at: expiresAt.toISOString().slice(0, 10),
-            },
-          ];
-        }),
+        .map((control) => [
+          control.id,
+          {
+            status: 'unknown',
+            evidence: `TODO: ${manualCheckOf(control)?.prompt ?? control.outcome}`,
+            owner: 'TODO',
+            reviewed_at: reviewedAt.toISOString().slice(0, 10),
+            expires_at: expiresAt.toISOString().slice(0, 10),
+          },
+        ]),
     );
     await mkdir(dirname(path), { recursive: true });
     await writeFile(
       path,
-      `# Claims are visibly human-attested. Link durable evidence; do not paste secrets.\n${stringify({ benchmark_version: benchmark.version, target, attestations })}`,
+      `# Claims are visibly human-attested. Link durable evidence; do not paste secrets.\n${stringify({ benchmark_version: benchmark.version, target, attestations })}${attestationNotes(benchmark, controls, { collectedAt: reviewedAt, expiresAt })}`,
       'utf8',
     );
     process.stdout.write(`Created ${path}\n`);
@@ -154,14 +150,9 @@ program
       const baseline = await assess(repo, benchmark, controls, 'read-only-analysis', {
         scope: 'tracked',
       });
-      const unresolved = new Set(
-        baseline.controls
-          .filter(({ status }) => status !== 'met' && status !== 'not_applicable')
-          .map(({ id }) => id),
-      );
-      const eligibleControls = controls.filter(
-        ({ allow_agent_evidence: allowed, id }) => allowed && unresolved.has(id),
-      );
+      const collectedAt = new Date();
+      const expiresAt = new Date(collectedAt);
+      expiresAt.setDate(expiresAt.getDate() + 30);
       const bundle = {
         schema_version: benchmark.version,
         benchmark_version: benchmark.version,
@@ -178,34 +169,10 @@ program
       await mkdir(dirname(requestPath), { recursive: true });
       await writeFile(
         requestPath,
-        [
-          `# ADRB v${benchmark.version} evidence request`,
-          '',
-          `- Repository: ${bundle.target.repository}`,
-          `- Git commit: ${bundle.target.git_head ?? 'unavailable'}`,
-          `- Benchmark: ${benchmark.version}`,
-          '',
-          'Repository claims may cite only tracked paths from the bound commit and remain agent-collected, not repository-detected. Obtain authorization before accessing connected systems. Use read-only, least-privileged tools. Add only attempted claims to the bundle; partial or inconclusive evidence remains `unknown`. Never paste source excerpts, secrets, prompts, personal data, or raw sensitive content.',
-          '',
-          ...eligibleControls.flatMap((control) => {
-            const manualCheck = control.evidence.find(
-              (check): check is Extract<EvidenceCheck, { type: 'manual' }> =>
-                check.type === 'manual',
-            );
-            const scopes =
-              control.agent_evidence_scopes.length > 0
-                ? control.agent_evidence_scopes
-                : [manualCheck?.scope ?? 'organization'];
-            return [
-              `## ${control.id} — ${control.title}`,
-              '',
-              `- Scope: ${scopes.join(', ')}`,
-              `- Request: ${manualCheck?.prompt ?? control.outcome}`,
-              `- Risk: ${control.risk}`,
-              '',
-            ];
-          }),
-        ].join('\n'),
+        evidenceRequest(benchmark, controls, baseline, bundle.target, {
+          collectedAt,
+          expiresAt,
+        }),
         'utf8',
       );
       process.stdout.write(`Created ${path}\nCreated ${requestPath}\n`);

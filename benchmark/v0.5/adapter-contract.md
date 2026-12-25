@@ -7,8 +7,8 @@
 
 Portable controls define outcomes and generic repository conventions. Files in `adapters/*.yaml`
 may extend one control evidence check with recognized harness-specific `patterns`, `files`, `terms`,
-`required_any_terms`, `ci_providers`, `ci_tools`, `ci_runtime_setups`, or `ci_cache_guards`. An
-extension names the control and zero-based
+`required_any_terms`, `ci_providers`, `ci_tools`, `ci_runtime_setups`, `ci_cache_guards`, or one of
+the v0.5 kinds described below. An extension names the control and zero-based
 evidence index and adds exactly one of those fields. Repository-host aliases, CI-provider entries,
 and CI-tool entries bind
 provider-specific configuration paths to the applicable structural or integration-trigger semantics.
@@ -134,7 +134,46 @@ count. A repository with no CI agent run does not meet the facet; managed caps a
 the platform are the control's alternative, through agent-collected or attested evidence. Results
 are labelled `harness-enforced` and count for session-level outcomes only.
 
-The portable side of these rules lives in the control: `tool_match_mode: same-workflow` with
+### Ownership coverage, merge rules and containment in v0.5
+
+The loader rejects each of these in v0.1 to v0.4.
+
+- `covers` adds tracked agent-configuration paths to an `ownership_map` check that already covers
+  some (`ADRB-GOV-005`). Every matching tracked path must resolve to an owner. Hosting-platform
+  locations of the ownership file itself are ordinary `patterns`.
+- `declarations` adds places where a repository may keep its merge-rules contract (`ADRB-GOV-003`).
+  The contract is YAML with `branch`, `required_checks` (a list of check names),
+  `required_approvals` (a whole number) and `drift_check.freshness_days`. The portable location is
+  `.agentic/merge-rules.yaml`.
+- `containment_harnesses` names, for one harness, the committed settings files (JSON or TOML) and
+  the keys that describe filesystem scope, network egress and credential placement
+  (`ADRB-SEC-007`), with `contract_source` and `contract_reviewed`. The report says which keys are
+  set, never their values, and always as declared defaults.
+
+### Report-only findings in v0.5
+
+The benchmark declares each finding once with its risk and remediation. An adapter adds the vendor
+facts it needs through `finding_extensions`, keyed by `finding_id`:
+
+- `declarations` and `ci_files` for `draft-skipped-required-check`. Only GitHub Actions workflows
+  are parsed. A job counts as skipping drafts when its condition excludes them, when it needs a job
+  that does, or when the workflow does not start on an opened or updated pull request.
+- `guidance_limits` for `guidance-over-load-limit`: the guidance file names in one directory (first
+  match wins), the byte limit for the chain from the repository root down, and the tracked setting
+  that changes it.
+- `guidance_entries` for `prose-only-guidance-pointer`: the entry files a harness loads by itself,
+  its import syntax and the import depth it follows. Imports inside code spans, fenced blocks and
+  comments do not count.
+- `tool_server_files` and `package_launchers` for `tool-server-unpinned-or-inline-secret`: where
+  tool servers are defined, and which commands download and run a package. A pin is an exact
+  version, a digest or a commit. References to environment variables or prompts are not secrets.
+
+A finding whose adapters supply nothing to read is a catalog error, so a finding can never look
+clear only because nobody described the files.
+
+### Portable side of the CI rules in v0.5
+
+The portable side of the CI evidence rules lives in the control: `tool_match_mode: same-workflow` with
 `job_required_tools` and `job_requires_pinned_runtime`, `binding_declarations` for tracked
 control-binding files, and `resolve_computed_exit_codes`. A binding file
 (`.agentic/control-bindings.yaml`) maps a control ID to a repository-relative script; the scanner
@@ -266,6 +305,19 @@ as an `authority` record with an owner, evidence, review date and expiry. `ADRB-
 per-control status claim or attestation, because one matrix is judged separately for every
 readiness profile. When the agent-collected and attested records disagree on an action, that action
 is unresolved.
+
+Two more record kinds exist in a v0.5 bundle, and in a v0.5 attestation file with an owner,
+evidence, review date and expiry instead of references and collection times:
+
+- `merge_rules`, for each protected branch: the live required checks and approvals, whether the
+  scheduled drift check is enabled, and when it last succeeded (`null` when it never has).
+- `containment`, for each environment agents run in: whether filesystem scope, network egress and
+  credential placement are `contained`, `open` or `unknown`, what kind of mechanism enforces it
+  (`managed-configuration`, `hosted-environment` or `committed-settings`) and its name. A record
+  says where credentials are placed, never what they are.
+
+A claim or attestation for a Level 4 control may carry a `method` with the fields the scoring policy
+lists. A method holds references and definitions, never pull-request text, prompts or log content.
 
 Agent-collected claims remain visibly distinct from deterministic repository evidence and human
 attestations. A future conformant-adapter class may add signed identity and independent conformance
