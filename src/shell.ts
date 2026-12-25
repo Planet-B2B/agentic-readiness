@@ -1165,7 +1165,8 @@ const harmlessInTrap = new Set([
 
 /**
  * Whether a trap may give the script another status than the one it was about to end with. Any
- * handler that does more than clean up, report, or exit with the status it saved may do so.
+ * handler that does more than clean up, report, or exit with the status it saved may do so, and so
+ * may any `exit` in a handler that runs before the script ends.
  */
 function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: number): boolean {
   if (!trap.live || trap.words[0] !== 'trap') return false;
@@ -1174,6 +1175,7 @@ function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: num
     /^(?:(?:SIG)?(?:DEBUG|ERR|EXIT|RETURN)|0+)$|\$/iu.test(signal),
   );
   if (!runsAtEnd || handler === '-') return false;
+  const onlyAtExit = signals.every((signal) => /^(?:(?:SIG)?EXIT|0+)$/iu.test(signal));
   const script = parseShell(handler, depth + 1);
   if (!script) return true;
   const functions = commands.filter((command) => enclosingFunction(command) !== null);
@@ -1181,6 +1183,7 @@ function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: num
   const saved = savedStatus(steps);
   return !steps.every(({ words: [name = '', status] }, position) => {
     if (name !== 'exit') return harmlessInTrap.has(name);
+    if (!onlyAtExit) return false;
     // Without a status, `exit` in a trap keeps the one from before the trap.
     if (status === undefined || (status === '$?' && position === 0)) return true;
     return saved !== null && ['$' + saved, '${' + saved + '}'].includes(status);

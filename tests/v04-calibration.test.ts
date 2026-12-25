@@ -3901,6 +3901,14 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
       'There is no dev container.': 'met',
       'Agents never run in a dev container.': 'met',
       'The dev container is not supported for agents.': 'met',
+      'Agents cannot run tests on the CI runner.': 'unknown',
+      'Agents never run on the CI runner without approval.': 'unknown',
+      'Agents never run on the CI runner\nwithout approval.': 'unknown',
+      'Without approval, agents never run on the CI runner.': 'unknown',
+      'Agents never run\non CI runners.': 'met',
+      'Secrets stay in the vault, not on the CI runner.': 'unknown',
+      'No CI runner stores a credential.': 'unknown',
+      'The CI runner is not allowed to store credentials.': 'unknown',
     };
     for (const line of Object.keys(expected)) {
       const repository = await gitFixture({
@@ -5537,6 +5545,8 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       ['through-an-option', 'unknown', ["trap 'command -p exit 0' EXIT"]],
       ['with-arithmetic', 'unknown', ["trap 'status=$?; ((status=0)); exit $status' EXIT"]],
       ['that-exits-on-any-error', 'unknown', ["trap 'exit 1' ERR"]],
+      ['that-keeps-the-status-of-an-error', 'unknown', ["trap 'exit $?' ERR"]],
+      ['that-exits-before-any-command', 'unknown', ["trap 'exit' DEBUG"]],
       ['that-reports-an-error', 'met', [`trap 'echo "failed on line $LINENO" >&2' ERR`]],
       ['that-tests-before-it-cleans-up', 'met', [`trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT`]],
       ['for-another-signal', 'met', ["trap 'exit 130' INT"]],

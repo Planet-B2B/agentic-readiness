@@ -4115,6 +4115,7 @@ function replacesStatus(trap, commands, depth) {
     (signal) => /^(?:(?:SIG)?(?:DEBUG|ERR|EXIT|RETURN)|0+)$|\$/iu.test(signal)
   );
   if (!runsAtEnd || handler === "-") return false;
+  const onlyAtExit = signals.every((signal) => /^(?:(?:SIG)?EXIT|0+)$/iu.test(signal));
   const script = parseShell(handler, depth + 1);
   if (!script) return true;
   const functions = commands.filter((command) => enclosingFunction(command) !== null);
@@ -4122,6 +4123,7 @@ function replacesStatus(trap, commands, depth) {
   const saved = savedStatus(steps);
   return !steps.every(({ words: [name = "", status] }, position) => {
     if (name !== "exit") return harmlessInTrap.has(name);
+    if (!onlyAtExit) return false;
     if (status === void 0 || status === "$?" && position === 0) return true;
     return saved !== null && ["$" + saved, "${" + saved + "}"].includes(status);
   });
@@ -9414,7 +9416,7 @@ async function undocumentedEnvironments(context, { environments: environments2 }
   );
   const passages = files.map(({ path, text }) => ({
     path,
-    lines: passageLines(text, declaration)
+    lines: unwrapped2(passageLines(text, declaration))
   }));
   const missing = environments2.kinds.flatMap(({ name, terms }) => {
     const named = (text) => terms.some((term) => namesEnvironment(text, term));
@@ -9425,16 +9427,34 @@ async function undocumentedEnvironments(context, { environments: environments2 }
   const unknown = unread.filter(({ path }) => /\.(?:adoc|mdx?|rst|txt)$/iu.test(path)).map((file) => `${unreadNote(file)}, so it may declare more environments`);
   return [...missing, ...unknown];
 }
-var excludedBefore = [
-  /\b(?:no|without)\s+(?:(?:an?|any)\s+)?$/i,
-  /\bnot\s+(?:(?:from|in|inside|on)\s+)?(?:(?:an?|any|the)\s+)?$/i,
-  /\b(?:cannot|never|not)\s+(?:execute|operate|run|start|use|work)s?\s+(?:[\w'-]+\s+){0,3}$/i
+var agentsDoNotRunThere = [
+  {
+    before: /^[^a-z]*(?:the\s+)?(?:(?:ai|coding)\s+)?(?:agents?\s+)?(?:(?:can|do|may|must|should|will)\s+)?(?:cannot|never|not)\s+(?:execute|operate|run|start|use|work)\s+(?:(?:an?|any|from|in|inside|on|the|within)\s+)*$/i,
+    after: /^[^a-z]*$/i
+  },
+  {
+    before: /^[^a-z]*(?:there\s+(?:is|are)|(?:the|this)\s+(?:project|repository)\s+has|we\s+have)\s+no\s+$/i,
+    after: /^[^a-z]*$/i
+  },
+  {
+    before: /^[^a-z]*(?:(?:an?|any|the)\s+)?$/i,
+    after: /^\s+(?:is|are)\s+(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)(?:\s+(?:by|for|to)\s+(?:the\s+)?(?:(?:ai|coding)\s+)?agents?)?[^a-z]*$/i
+  }
 ];
-var excludedAfter = /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
 function namesEnvironment(text, term) {
   return termOccurrences(text, term).some(
-    ({ prefix, suffix }) => !excludedBefore.some((pattern) => pattern.test(prefix)) && !excludedAfter.test(suffix) && !hasPlaceholderQualifier(prefix, suffix)
+    ({ prefix, suffix }) => !agentsDoNotRunThere.some(({ before, after }) => before.test(prefix) && after.test(suffix)) && !hasPlaceholderQualifier(prefix, suffix)
   );
+}
+var continuesSentence = /^[ \t]*[a-z(]/;
+function unwrapped2(lines) {
+  const sentences = [];
+  for (const line of lines) {
+    const last = sentences.at(-1);
+    if (last?.at(-1)?.trim() && continuesSentence.test(line)) last.push(line.trim());
+    else sentences.push([line]);
+  }
+  return sentences.map((parts) => parts.join(" "));
 }
 function passageLines(text, {
   groups,
@@ -9452,8 +9472,10 @@ function passageLines(text, {
     });
     const from = index - span + 1;
     if (lastMatch.filter((match) => match >= from).length < minGroups) return;
-    inside.push(...lines.slice(Math.max(next, from, 0), index + 1));
-    next = index + 1;
+    let end = Math.max(next, index + 1);
+    while (continuesSentence.test(lines[end] ?? "")) end += 1;
+    inside.push(...lines.slice(Math.max(next, from, 0), end));
+    next = end;
   });
   return inside;
 }

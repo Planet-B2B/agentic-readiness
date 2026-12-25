@@ -3297,7 +3297,7 @@ async function undocumentedEnvironments(
   );
   const passages = files.map(({ path, text }) => ({
     path,
-    lines: passageLines(text, declaration),
+    lines: unwrapped(passageLines(text, declaration)),
   }));
   const missing = environments.kinds.flatMap(({ name, terms }) => {
     const named = (text: string) => terms.some((term) => namesEnvironment(text, term));
@@ -3311,29 +3311,55 @@ async function undocumentedEnvironments(
   return [...missing, ...unknown];
 }
 
-/** Wording in front of an environment, and behind it, that says agents do not run there. */
-const excludedBefore = [
-  /\b(?:no|without)\s+(?:(?:an?|any)\s+)?$/i,
-  /\bnot\s+(?:(?:from|in|inside|on)\s+)?(?:(?:an?|any|the)\s+)?$/i,
-  /\b(?:cannot|never|not)\s+(?:execute|operate|run|start|use|work)s?\s+(?:[\w'-]+\s+){0,3}$/i,
+/** Whole clauses, split around an environment, that say agents do not run there. */
+const agentsDoNotRunThere: Array<{ before: RegExp; after: RegExp }> = [
+  {
+    before:
+      /^[^a-z]*(?:the\s+)?(?:(?:ai|coding)\s+)?(?:agents?\s+)?(?:(?:can|do|may|must|should|will)\s+)?(?:cannot|never|not)\s+(?:execute|operate|run|start|use|work)\s+(?:(?:an?|any|from|in|inside|on|the|within)\s+)*$/i,
+    after: /^[^a-z]*$/i,
+  },
+  {
+    before:
+      /^[^a-z]*(?:there\s+(?:is|are)|(?:the|this)\s+(?:project|repository)\s+has|we\s+have)\s+no\s+$/i,
+    after: /^[^a-z]*$/i,
+  },
+  {
+    before: /^[^a-z]*(?:(?:an?|any|the)\s+)?$/i,
+    after:
+      /^\s+(?:is|are)\s+(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)(?:\s+(?:by|for|to)\s+(?:the\s+)?(?:(?:ai|coding)\s+)?agents?)?[^a-z]*$/i,
+  },
 ];
-const excludedAfter =
-  /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
 
 /**
  * Whether a line names an environment without saying that agents do not run there. Any other
- * negation counts as a limit: "no credential is stored on the CI runner" still names it.
+ * wording counts as a limit: "agents cannot run tests on the CI runner" still names it.
  */
 function namesEnvironment(text: string, term: string): boolean {
   return termOccurrences(text, term).some(
     ({ prefix, suffix }) =>
-      !excludedBefore.some((pattern) => pattern.test(prefix)) &&
-      !excludedAfter.test(suffix) &&
+      !agentsDoNotRunThere.some(({ before, after }) => before.test(prefix) && after.test(suffix)) &&
       !hasPlaceholderQualifier(prefix, suffix),
   );
 }
 
-/** The lines of every passage that is short enough and matches enough groups. */
+/** Whether a line goes on with the sentence of the line before it. */
+const continuesSentence = /^[ \t]*[a-z(]/;
+
+/** Lines with every sentence that is wrapped over several of them on one line. */
+function unwrapped(lines: string[]): string[] {
+  const sentences: string[][] = [];
+  for (const line of lines) {
+    const last = sentences.at(-1);
+    if (last?.at(-1)?.trim() && continuesSentence.test(line)) last.push(line.trim());
+    else sentences.push([line]);
+  }
+  return sentences.map((parts) => parts.join(' '));
+}
+
+/**
+ * The lines of every passage that is short enough and matches enough groups, up to the end of the
+ * sentence that the passage ends in.
+ */
 function passageLines(
   text: string,
   {
@@ -3353,8 +3379,10 @@ function passageLines(
     });
     const from = index - span + 1;
     if (lastMatch.filter((match) => match >= from).length < minGroups) return;
-    inside.push(...lines.slice(Math.max(next, from, 0), index + 1));
-    next = index + 1;
+    let end = Math.max(next, index + 1);
+    while (continuesSentence.test(lines[end] ?? '')) end += 1;
+    inside.push(...lines.slice(Math.max(next, from, 0), end));
+    next = end;
   });
   return inside;
 }
