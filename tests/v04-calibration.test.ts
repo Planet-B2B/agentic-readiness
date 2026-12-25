@@ -5532,6 +5532,13 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       ['after-two-dashes', 'unknown', ['done_() { exit 0; }', 'trap -- done_ EXIT']],
       ['with-an-eval', 'unknown', ['trap \'eval "exit 0"\' EXIT']],
       ['that-overwrites-it', 'unknown', ["trap 'status=$?; status=0; exit $status' EXIT"]],
+      ['with-a-quoted-name', 'unknown', ['done_() { exit 0; }', `trap '"done_"' EXIT`]],
+      ['for-a-signal-in-a-variable', 'unknown', ['signal=EXIT', `trap 'exit 0' "$signal"`]],
+      ['through-an-option', 'unknown', ["trap 'command -p exit 0' EXIT"]],
+      ['with-arithmetic', 'unknown', ["trap 'status=$?; ((status=0)); exit $status' EXIT"]],
+      ['that-exits-on-any-error', 'unknown', ["trap 'exit 1' ERR"]],
+      ['that-reports-an-error', 'met', [`trap 'echo "failed on line $LINENO" >&2' ERR`]],
+      ['that-tests-before-it-cleans-up', 'met', [`trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT`]],
       ['for-another-signal', 'met', ["trap 'exit 130' INT"]],
       ['that-is-cleared', 'met', ['trap - EXIT']],
     ] as const

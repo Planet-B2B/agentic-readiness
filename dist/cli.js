@@ -4051,7 +4051,7 @@ function calledNames(command) {
   const [name = ""] = command.words;
   const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
   const [handler = ""] = name === "trap" ? trapArguments(command) : [];
-  return [name, ...handler.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested];
+  return [name, ...handler.split(/[\s;&|(){}'"\\]+/u).filter(Boolean), ...nested];
 }
 function trapArguments({ words }) {
   return words.slice(words[1] === "--" ? 2 : 1);
@@ -4093,25 +4093,37 @@ function inlinedCommands(script) {
     (command, position) => command.live && enclosingFunction(command) === null ? expand(command, [], position) : []
   );
 }
+var harmlessInTrap = /* @__PURE__ */ new Set([
+  "",
+  ":",
+  "[",
+  "[[",
+  "cd",
+  "echo",
+  "local",
+  "popd",
+  "printf",
+  "rm",
+  "rmdir",
+  "test",
+  "true"
+]);
 function replacesStatus(trap, commands, depth) {
   if (!trap.live || trap.words[0] !== "trap") return false;
   const [handler = "", ...signals] = trapArguments(trap);
-  const watched = new Set(signals.map((signal) => signal.toUpperCase().replace(/^SIG/u, "")));
-  const atExit = ["EXIT", "0", "DEBUG", "RETURN"].some((signal) => watched.has(signal));
-  if (!atExit && !watched.has("ERR") || handler === "-") return false;
+  const runsAtEnd = signals.some(
+    (signal) => /^(?:(?:SIG)?(?:DEBUG|ERR|EXIT|RETURN)|0+)$|\$/iu.test(signal)
+  );
+  if (!runsAtEnd || handler === "-") return false;
   const script = parseShell(handler, depth + 1);
   if (!script) return true;
   const functions = commands.filter((command) => enclosingFunction(command) !== null);
   const steps = inlinedCommands({ commands: [...functions, ...script.commands] });
   const saved = savedStatus(steps);
-  return steps.some(({ words: [name = "", status], blocks }, position) => {
-    if (blocks.some(({ kind }) => kind === "subshell")) return false;
-    if (name.startsWith("$") || [".", "builtin", "eval", "source"].includes(name)) return true;
-    if (name === "exec") return status !== void 0;
-    if (name !== "exit") return name === "command" && status === "exit";
-    if (status === void 0 || status === "$?" && position === 0) return false;
-    if (saved !== null && ["$" + saved, "${" + saved + "}"].includes(status)) return false;
-    return atExit || !/^\d*[1-9]\d*$/u.test(status);
+  return !steps.every(({ words: [name = "", status] }, position) => {
+    if (name !== "exit") return harmlessInTrap.has(name);
+    if (status === void 0 || status === "$?" && position === 0) return true;
+    return saved !== null && ["$" + saved, "${" + saved + "}"].includes(status);
   });
 }
 function savedStatus([first, ...others]) {

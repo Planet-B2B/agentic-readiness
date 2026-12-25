@@ -1092,7 +1092,7 @@ function calledNames(command: ShellCommand): string[] {
   const [name = ''] = command.words;
   const nested = command.nested.flatMap(({ commands }) => commands.flatMap(calledNames));
   const [handler = ''] = name === 'trap' ? trapArguments(command) : [];
-  return [name, ...handler.split(/[\s;&|(){}]+/u).filter(Boolean), ...nested];
+  return [name, ...handler.split(/[\s;&|(){}'"\\]+/u).filter(Boolean), ...nested];
 }
 
 /** What a `trap` command runs, and then the signals it runs that for. */
@@ -1146,28 +1146,44 @@ export function inlinedCommands(script: ShellScript): ShellCommand[] {
   );
 }
 
-/** Whether a trap may give the script another status than the one it was about to end with. */
+/** What a trap handler may do without ending the script or changing the status it ends with. */
+const harmlessInTrap = new Set([
+  '',
+  ':',
+  '[',
+  '[[',
+  'cd',
+  'echo',
+  'local',
+  'popd',
+  'printf',
+  'rm',
+  'rmdir',
+  'test',
+  'true',
+]);
+
+/**
+ * Whether a trap may give the script another status than the one it was about to end with. Any
+ * handler that does more than clean up, report, or exit with the status it saved may do so.
+ */
 function replacesStatus(trap: ShellCommand, commands: ShellCommand[], depth: number): boolean {
   if (!trap.live || trap.words[0] !== 'trap') return false;
   const [handler = '', ...signals] = trapArguments(trap);
-  const watched = new Set(signals.map((signal) => signal.toUpperCase().replace(/^SIG/u, '')));
-  const atExit = ['EXIT', '0', 'DEBUG', 'RETURN'].some((signal) => watched.has(signal));
-  if ((!atExit && !watched.has('ERR')) || handler === '-') return false;
+  const runsAtEnd = signals.some((signal) =>
+    /^(?:(?:SIG)?(?:DEBUG|ERR|EXIT|RETURN)|0+)$|\$/iu.test(signal),
+  );
+  if (!runsAtEnd || handler === '-') return false;
   const script = parseShell(handler, depth + 1);
   if (!script) return true;
   const functions = commands.filter((command) => enclosingFunction(command) !== null);
   const steps = inlinedCommands({ commands: [...functions, ...script.commands] });
   const saved = savedStatus(steps);
-  return steps.some(({ words: [name = '', status], blocks }, position) => {
-    if (blocks.some(({ kind }) => kind === 'subshell')) return false;
-    // These may run an `exit` that this reader does not see.
-    if (name.startsWith('$') || ['.', 'builtin', 'eval', 'source'].includes(name)) return true;
-    if (name === 'exec') return status !== undefined;
-    if (name !== 'exit') return name === 'command' && status === 'exit';
+  return !steps.every(({ words: [name = '', status] }, position) => {
+    if (name !== 'exit') return harmlessInTrap.has(name);
     // Without a status, `exit` in a trap keeps the one from before the trap.
-    if (status === undefined || (status === '$?' && position === 0)) return false;
-    if (saved !== null && ['$' + saved, '${' + saved + '}'].includes(status)) return false;
-    return atExit || !/^\d*[1-9]\d*$/u.test(status);
+    if (status === undefined || (status === '$?' && position === 0)) return true;
+    return saved !== null && ['$' + saved, '${' + saved + '}'].includes(status);
   });
 }
 
