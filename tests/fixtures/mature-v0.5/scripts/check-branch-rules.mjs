@@ -1,31 +1,33 @@
 import { readFileSync } from 'node:fs';
 
-const byName = (left, right) => left.localeCompare(right);
 const contract = readFileSync('.agentic/merge-rules.yaml', 'utf8');
 const branch = /^branch: (\S+)$/m.exec(contract)?.[1];
 const declared = (/^required_checks: \[(.*)\]$/m.exec(contract)?.[1] ?? '')
   .split(',')
   .map((name) => name.trim())
-  .filter(Boolean)
-  .sort(byName);
+  .filter(Boolean);
 const approvals = Number(/^required_approvals: (\d+)$/m.exec(contract)?.[1]);
 const response = await fetch(
   `https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/branches/${branch}/protection`,
   { headers: { authorization: `Bearer ${process.env.GH_TOKEN}` } },
 );
 if (!response.ok) {
-  console.error(`Branch rules could not be read: HTTP ${response.status}`);
+  console.error('The live branch rules could not be read.');
   process.exit(1);
 }
 const live = await response.json();
-const enforced = [...(live.required_status_checks?.contexts ?? [])].sort(byName);
+const enforced = new Set(live.required_status_checks?.contexts);
 const enforcedApprovals = live.required_pull_request_reviews?.required_approving_review_count ?? 0;
-const drift = [];
-if (declared.join() !== enforced.join()) {
-  drift.push(`required checks: declared ${declared.join(', ')}, enforced ${enforced.join(', ')}`);
+
+// Name only declared values: the live response is not written to the log.
+const drift = declared
+  .filter((name) => !enforced.has(name))
+  .map((name) => `required check "${name}" is declared but not enforced`);
+if (enforced.size + drift.length > declared.length) {
+  drift.push('a required check is enforced but not declared');
 }
 if (approvals !== enforcedApprovals) {
-  drift.push(`required approvals: declared ${approvals}, enforced ${enforcedApprovals}`);
+  drift.push(`required approvals do not match the declared ${approvals}`);
 }
 if (drift.length > 0) {
   console.error(`Branch rules drift on ${branch}:\n${drift.join('\n')}`);
