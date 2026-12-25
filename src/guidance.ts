@@ -97,9 +97,11 @@ export function proseOnlyPointers(
 ): GuidanceObservation {
   const observation: GuidanceObservation = { issues: [], references: [], problems: [] };
   const byPath = new Map(files.map((file) => [file.path, file]));
-  const directories = new Set(files.map(({ path }) => posix.dirname(path)));
+  const directories = [...new Set(files.map(({ path }) => posix.dirname(path)))].sort(
+    (left, right) => left.localeCompare(right),
+  );
   for (const entry of entries) {
-    for (const directory of [...directories].sort()) {
+    for (const directory of directories) {
       const canonical = canonicalGuidance
         .map((path) => posix.join(directory, path))
         .filter((path) => byPath.has(path));
@@ -171,12 +173,29 @@ function importedPaths(
 
 /** `@path` references outside code spans, fenced blocks and comments. */
 export function importTargets(text: string): string[] {
-  const visible = withoutFences(text)
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/(`+)[^`]+\1/g, ' ');
+  const visible = withoutComments(withoutFences(text)).replace(/(`+)[^`]+\1/g, ' ');
   return [...visible.matchAll(/(?:^|\s)@((?:\\ |[^\s\\])+)/g)]
-    .map((match) => (match[1] ?? '').replaceAll('\\ ', ' ').replace(/[),.:;]+$/, ''))
+    .map((match) => withoutTrailingPunctuation((match[1] ?? '').replaceAll(String.raw`\ `, ' ')))
     .filter((target) => target !== '' && !target.startsWith('/') && !target.startsWith('~'));
+}
+
+function withoutComments(text: string): string {
+  const kept: string[] = [];
+  let position = 0;
+  while (position < text.length) {
+    const start = text.indexOf('<!--', position);
+    const end = start < 0 ? -1 : text.indexOf('-->', start + 4);
+    if (end < 0) break;
+    kept.push(text.slice(position, start));
+    position = end + 3;
+  }
+  return [...kept, text.slice(position)].join(' ');
+}
+
+function withoutTrailingPunctuation(target: string): string {
+  let end = target.length;
+  while (end > 0 && '),.:;'.includes(target.charAt(end - 1))) end -= 1;
+  return target.slice(0, end);
 }
 
 function withoutFences(text: string): string {

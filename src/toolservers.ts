@@ -21,7 +21,7 @@ export interface ToolServerSource {
   definition: ToolServerFile;
 }
 
-const commandKeys = ['command', 'args', 'cmd'];
+const commandKeys = new Set(['command', 'args', 'cmd']);
 /** Settings that hold the name of an environment variable instead of its value. */
 const variableNameKeys = new Set(['bearer_token_env_var', 'env_http_headers', 'env_vars']);
 const secretWords = new Set([
@@ -98,7 +98,9 @@ function unwrappedCommand(tokens: string[]): string[] {
   for (let depth = 0; depth < 4; depth += 1) {
     const executable = executableName(command[0] ?? '');
     if (executable === 'env') {
-      const next = command.findIndex((token, index) => index > 0 && !/^-|=/.test(token));
+      const next = command.findIndex(
+        (token, index) => index > 0 && !token.startsWith('-') && !token.includes('='),
+      );
       command = next < 0 ? [] : command.slice(next);
     } else if (executable === 'cmd' && /^\/c$/i.test(command[1] ?? '')) {
       command = command.slice(2);
@@ -155,9 +157,9 @@ function isPinned(spec: string, ecosystem: PackageLauncher['ecosystem']): boolea
     case 'npm':
       return /^(?:@[^/\s]+\/)?[^@\s]+@v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(value);
     case 'python':
-      return /^[\w.-]+(?:\[[\w,.\s-]*\])?(?:===?|@)\s*\d+(?:\.\w+)*(?:[-+.\w]*)$/.test(value);
+      return /^[\w.-]+(?:\[[\w,.\s-]*\])?(?:===?|@)\s*\d[-+.\w]*$/.test(value);
     case 'container':
-      return /@sha256:[0-9a-f]{64}$/i.test(value) || /:v?\d+\.\d+\.\d+[\w.-]*$/.test(value);
+      return /@sha256:[0-9a-f]{64}$/i.test(value) || /:v?\d+\.\d+\.\d[\w.-]*$/.test(value);
   }
 }
 
@@ -165,17 +167,21 @@ function inlineSecretKeys(server: Record<string, unknown>): string[] {
   const keys: string[] = [];
   for (const [key, value] of Object.entries(server)) {
     if (variableNameKeys.has(key)) continue;
-    if (commandKeys.includes(key)) {
+    if (commandKeys.has(key)) {
       keys.push(...argumentSecretKeys(key, commandTokens(server)));
     } else if (typeof value === 'string') {
       if (isInlineSecret(key, value) || urlCarriesSecret(value)) keys.push(key);
     } else {
-      for (const [name, entry] of Object.entries(asRecord(value) ?? {})) {
-        if (typeof entry === 'string' && isInlineSecret(name, entry)) keys.push(`${key}.${name}`);
-      }
+      keys.push(...nestedSecretKeys(key, asRecord(value) ?? {}));
     }
   }
   return keys;
+}
+
+function nestedSecretKeys(key: string, settings: Record<string, unknown>): string[] {
+  return Object.entries(settings)
+    .filter(([name, entry]) => typeof entry === 'string' && isInlineSecret(name, entry))
+    .map(([name]) => `${key}.${name}`);
 }
 
 function argumentSecretKeys(key: string, tokens: string[]): string[] {
@@ -223,7 +229,7 @@ function isLiteral(value: string): boolean {
   const text = value.trim();
   if (text === '') return false;
   if (/\$\{?\w|\{\{|\{(?:env|file|input):|%\w+%|<[^>]+>|\$\(|op:\/\//i.test(text)) return false;
-  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change)[-_ ]?.*)$/i.test(text);
+  return !/^(?:x+|\*+|\.{3}|(?:your|my|insert|replace|change).*)$/i.test(text);
 }
 
 function urlCarriesSecret(value: string): boolean {

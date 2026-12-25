@@ -549,7 +549,7 @@ function effectiveTriggers(workflows: Workflow[]): Map<string, ResolvedTriggers>
           [...caller.jobs.values()].some(
             ({ uses }) =>
               typeof uses === 'string' &&
-              uses.replace(/^\.\//u, '').split('@')[0] === workflow.path,
+              uses.replace(/^[.$]\//u, '').split('@')[0] === workflow.path,
           ),
       );
       if (callers.length === 0 && events.size === 0) unresolved = true;

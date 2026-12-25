@@ -3161,10 +3161,12 @@ interface CheckSupplement {
   now: Date;
 }
 
+type RecordSource = 'agent-collected' | 'attested' | null;
+
 /** Active platform records and the weakest provenance behind each kind. */
 export interface PlatformRecords {
-  mergeRules: { records: MergeRulesRecord[]; source: 'agent-collected' | 'attested' | null };
-  containment: { records: ContainmentRecord[]; source: 'agent-collected' | 'attested' | null };
+  mergeRules: { records: MergeRulesRecord[]; source: RecordSource };
+  containment: { records: ContainmentRecord[]; source: RecordSource };
 }
 
 export const noPlatformRecords: PlatformRecords = {
@@ -3671,15 +3673,20 @@ function resolveControl(
   return { confidence: 'none', status: checksPassed ? 'met' : 'not_met' };
 }
 
+/** Structured records an assessment supplies beyond the claims for one control. */
+export interface RecordedEvidence {
+  sessions?: HarnessSession[];
+  authority?: AuthorityContext | null;
+  records?: PlatformRecords;
+}
+
 export async function evaluateControl(
   context: RepositoryContext,
   control: Control,
   attestations: AttestationFile | null,
   agentClaim: AgentEvidenceClaim | null,
   now = new Date(),
-  sessions: HarnessSession[] = [],
-  authority: AuthorityContext | null = null,
-  records: PlatformRecords = noPlatformRecords,
+  { sessions = [], authority = null, records = noPlatformRecords }: RecordedEvidence = {},
 ): Promise<ControlResult> {
   const supplement: CheckSupplement = { sessions, records, now };
   if (control.evidence.some(({ type }) => type === 'authority_matrix')) {

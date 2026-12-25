@@ -328,10 +328,13 @@ export function toMarkdown(report: AssessmentReport): string {
     }
   }
 
-  for (const control of report.controls) lines.push(...authorityLines(control));
-  lines.push(...findingLines(report.findings));
-
-  lines.push('', '## Established controls', '');
+  lines.push(
+    ...report.controls.flatMap(authorityLines),
+    ...findingLines(report.findings),
+    '',
+    '## Established controls',
+    '',
+  );
   if (established.length === 0) {
     lines.push('None.');
   } else {

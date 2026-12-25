@@ -5189,6 +5189,22 @@ const v05RunCapEdgeCases: RunCapEdgeCase[] = [
     },
   ),
   v05RunCap(
+    'self-repository-reference-inherits-a-loop-trigger',
+    v05RunCapWorkflow('[workflow_call]', v05AgentJob(v05Claude(' --max-turns 20'))),
+    'not_met',
+    'runs on pull_request_review',
+    {
+      '.github/workflows/review.yml': [
+        'name: Review',
+        'on: [pull_request_review]',
+        'jobs:',
+        '  agent:',
+        '    uses: $/.github/workflows/agent.yml',
+        '',
+      ].join('\n'),
+    },
+  ),
+  v05RunCap(
     'reusable-workflow-without-a-caller',
     v05RunCapWorkflow('[workflow_call]', v05AgentJob(v05Claude(' --max-turns 20'))),
     'unknown',

@@ -81,7 +81,9 @@ function isCheckName(value: unknown): value is string {
 }
 
 function sortedUnique(values: string[]): string[] {
-  return [...new Set(values.map((value) => value.trim()))].sort();
+  return [...new Set(values.map((value) => value.trim()))].sort((left, right) =>
+    left.localeCompare(right),
+  );
 }
 
 export function evaluateMergeRules(input: MergeRulesInput): MergeRulesOutcome {

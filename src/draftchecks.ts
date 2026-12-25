@@ -32,24 +32,31 @@ export function draftSkippedChecks(
     }
     const { workflow } = parsed;
     if (!pullRequestEvents.some((event) => workflow.triggers.has(event))) continue;
-    const types = activityTypes(workflow);
-    for (const [jobId, job] of workflow.jobs) {
-      const reason = skipReason(workflow, jobId, types, new Set());
-      if (reason === null) continue;
-      const required = requiredChecks.filter((check) => producesCheck(jobId, job, check));
-      const restart = types.includes('ready_for_review')
-        ? ''
-        : ', and leaving draft does not start it';
-      const label = `${file.path} job "${jobId}" ${reason}${restart}`;
-      if (required.length === 0) {
-        report.others.push(label);
-      } else {
-        report.issues.push(`required check ${required.join(', ')}: ${label}`);
-        report.references.push(file.path);
-      }
-    }
+    addSkippedJobs(report, file.path, workflow, requiredChecks);
   }
   return report;
+}
+
+function addSkippedJobs(
+  report: DraftSkipReport,
+  path: string,
+  workflow: Workflow,
+  requiredChecks: string[],
+): void {
+  const types = activityTypes(workflow);
+  const restart = types.includes('ready_for_review') ? '' : ', and leaving draft does not start it';
+  for (const [jobId, job] of workflow.jobs) {
+    const reason = skipReason(workflow, jobId, types, new Set());
+    if (reason === null) continue;
+    const required = requiredChecks.filter((check) => producesCheck(jobId, job, check));
+    const label = `${path} job "${jobId}" ${reason}${restart}`;
+    if (required.length === 0) {
+      report.others.push(label);
+    } else {
+      report.issues.push(`required check ${required.join(', ')}: ${label}`);
+      report.references.push(path);
+    }
+  }
 }
 
 function activityTypes(workflow: Workflow): string[] {

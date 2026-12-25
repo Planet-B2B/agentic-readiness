@@ -55,7 +55,9 @@ function findingResult(rule: FindingRule, observation: Observation): FindingResu
         ...issues.slice(0, detailLimit),
         ...(hidden > 0 ? [`and ${hidden} more occurrence(s)`] : []),
       ],
-      references: [...new Set(observation.references)].sort(),
+      references: [...new Set(observation.references)].sort((left, right) =>
+        left.localeCompare(right),
+      ),
     };
   }
   const unresolved = observation.problems.length > 0;

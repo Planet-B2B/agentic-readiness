@@ -221,9 +221,7 @@ export async function assess(
         options.attestations ?? null,
         options.agentEvidence?.claims[control.id] ?? null,
         now,
-        harnessSessions(options.agentEvidence ?? null),
-        authority,
-        records,
+        { sessions: harnessSessions(options.agentEvidence ?? null), authority, records },
       ),
     ),
   );
@@ -241,23 +239,7 @@ export async function assess(
         'Tracked assessment includes uncommitted tracked-file contents, so the result is not reproducible from git_head alone. Use a clean worktree before comparing scores or collecting agent evidence.',
       );
     }
-    const hasActiveSupplementalEvidence =
-      authority?.collected != null ||
-      authority?.attested != null ||
-      records.mergeRules.source !== null ||
-      records.containment.source !== null ||
-      controls.some(
-        ({ agent_evidence: agentEvidence, attestation }) =>
-          agentEvidence !== null || attestation !== null,
-      );
-    const unresolvedExternalOrOutcome = controls.some(
-      ({ evidence, status }) =>
-        (status === 'unknown' || status === 'not_met') &&
-        evidence.some(({ scope: evidenceScope }) =>
-          ['platform', 'organization', 'outcome'].includes(evidenceScope),
-        ),
-    );
-    if (!hasActiveSupplementalEvidence && unresolvedExternalOrOutcome) {
+    if (isRepositoryOnlyBaseline(controls, authority, records)) {
       warnings.push(
         'Repository-only baseline: no active agent-collected or human-attested evidence was supplied. Platform, organization, and outcome evidence remains unresolved until authorized evidence is collected with init-evidence or supplied by accountable owners.',
       );
@@ -389,6 +371,29 @@ function validateAttestations(
       throw new Error(`${controlId} contains unresolved TODO attestation evidence`);
     }
   }
+}
+
+/** No supplied evidence is active while a control still needs evidence from outside the repository. */
+function isRepositoryOnlyBaseline(
+  controls: ControlResult[],
+  authority: AuthorityContext | null,
+  records: PlatformRecords,
+): boolean {
+  const hasActiveSupplementalEvidence =
+    authority?.collected != null ||
+    authority?.attested != null ||
+    records.mergeRules.source !== null ||
+    records.containment.source !== null ||
+    controls.some(
+      ({ agent_evidence: agentEvidence, attestation }) =>
+        agentEvidence !== null || attestation !== null,
+    );
+  if (hasActiveSupplementalEvidence) return false;
+  return controls.some(
+    ({ evidence, status }) =>
+      (status === 'unknown' || status === 'not_met') &&
+      evidence.some(({ scope }) => ['platform', 'organization', 'outcome'].includes(scope)),
+  );
 }
 
 function harnessSessions(evidence: AgentEvidenceFile | null): HarnessSession[] {

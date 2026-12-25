@@ -327,7 +327,7 @@ function isConventionalOwnerListEntry(value: string): boolean {
 }
 
 function isDirectOwnerContact(value: string): boolean {
-  const namedEmail = /^([^<>]+?)\s*<([^<>\s]+)>$/.exec(value.trim());
+  const namedEmail = /^([^<>]+)<([^<>\s]+)>$/.exec(value.trim());
   if (namedEmail) {
     return isNamedOwnerIdentity(namedEmail[1] ?? '') && isExactEmailContact(namedEmail[2] ?? '');
   }
@@ -626,19 +626,20 @@ function segmentsMatch(
   let positions = new Set(globstarClosure(pattern, 0));
   for (const [depth, segment] of path.entries()) {
     if (positions.has(pattern.length) && depth > 0 && coversContents) return true;
-    const next = new Set<number>();
-    for (const position of positions) {
-      const expected = pattern[position];
-      if (expected === undefined) continue;
-      const consumed = expected === '**' || wildcardMatch(expected, segment);
-      if (!consumed) continue;
-      const resume = expected === '**' ? position : position + 1;
-      for (const reached of globstarClosure(pattern, resume)) next.add(reached);
-    }
-    positions = next;
+    positions = new Set(
+      [...positions].flatMap((position) => positionsAfter(pattern, position, segment)),
+    );
   }
   if (pattern.at(-1) === '**' && positions.has(pattern.length - 1)) return true;
   return positions.has(pattern.length) && !directoryOnly;
+}
+
+/** The positions reachable once the pattern segment at `position` consumed this path segment. */
+function positionsAfter(pattern: string[], position: number, segment: string): number[] {
+  const expected = pattern[position];
+  if (expected === undefined) return [];
+  if (expected === '**') return globstarClosure(pattern, position);
+  return wildcardMatch(expected, segment) ? globstarClosure(pattern, position + 1) : [];
 }
 
 /** `**` may match no segment, so the positions after it are reachable at once. */

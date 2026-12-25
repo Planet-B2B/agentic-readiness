@@ -626,17 +626,24 @@ function refuseV05RulesInOlderCatalogs(benchmark: Benchmark, controls: Control[]
   if (benchmark.findings) refuse('The benchmark declares report-only findings');
   for (const control of controls) {
     if (control.requires_method) refuse(`${control.id} requires a trend method, a rule`);
-    for (const check of control.evidence) {
-      if (check.type === 'merge_rules' || check.type === 'containment') {
-        refuse(`${control.id} uses the ${check.type} evidence type`);
-      }
-      if (check.type === 'ownership_map' && check.covers) {
-        refuse(`${control.id} uses ownership path coverage`);
-      }
-      if (check.type === 'content_groups' && check.groups.some((group) => group.allow_negated)) {
-        refuse(`${control.id} counts negated statements, a rule`);
-      }
-    }
+    const rule = control.evidence.map(v05RuleOf).find((found) => found !== null);
+    if (rule) refuse(`${control.id} ${rule}`);
+  }
+}
+
+function v05RuleOf(check: Control['evidence'][number]): string | null {
+  switch (check.type) {
+    case 'merge_rules':
+    case 'containment':
+      return `uses the ${check.type} evidence type`;
+    case 'ownership_map':
+      return check.covers ? 'uses ownership path coverage' : null;
+    case 'content_groups':
+      return check.groups.some((group) => group.allow_negated)
+        ? 'counts negated statements, a rule'
+        : null;
+    default:
+      return null;
   }
 }
 
