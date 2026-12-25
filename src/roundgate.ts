@@ -87,7 +87,7 @@ export function gateResults(step: GateStep): GateResult[] {
     const direct = namesDecisionAt(commands, position, variables(), step)
       ? new Walk(commands, position, variables(), step, step.failFast).results('success')
       : [];
-    const inside = calledResults(command, step, leftDirectory(commands, position));
+    const inside = calledResults(commands, position, step);
     if (!inside) return direct;
     return [
       ...direct,
@@ -124,11 +124,16 @@ function invokedScript({ words }: ShellCommand, step: GateStep): InvokedScript |
   return { path, position, certain, elsewhere, failFast: /(?:^| )-[a-z]*e/u.test(options) };
 }
 
-function calledResults(command: ShellCommand, step: GateStep, moved: boolean): GateResult[] | null {
-  const invoked = invokedScript(command, step);
+function calledResults(
+  commands: ShellCommand[],
+  position: number,
+  step: GateStep,
+): GateResult[] | null {
+  const command = commands[position];
+  const invoked = command ? invokedScript(command, step) : null;
   const text = invoked ? step.scripts.get(invoked.path) : undefined;
-  if (!invoked || text === undefined || !step.namesDecision(text)) return null;
-  const here = !invoked.elsewhere && !moved;
+  if (!command || !invoked || text === undefined || !step.namesDecision(text)) return null;
+  const here = !invoked.elsewhere && !leftDirectory(commands, position);
   const readable = here && invoked.certain && shellScript.test(invoked.path);
   const script = readable ? parseShell(text) : null;
   return script ? scriptResults(script, command, invoked, step) : unreadGate;

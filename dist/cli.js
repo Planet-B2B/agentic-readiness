@@ -4225,14 +4225,17 @@ function failFastAt(commands, position, initial) {
   for (const command of commands.slice(0, position)) {
     const setting = failFastSetting(command);
     if (setting === null) continue;
-    const apart = command.blocks.filter(
-      ({ id, kind }) => kind !== "function" && target.every((block) => block.id !== id)
-    );
+    const apart = blocksApart(command, target);
     if (apart.some(({ kind }) => kind === "subshell")) continue;
     const certain = apart.length === 0 && runsUnconditionally(command);
     failFast = certain ? setting : failFast && setting;
   }
   return failFast;
+}
+function blocksApart({ blocks }, target) {
+  return blocks.filter(
+    ({ id, kind }) => kind !== "function" && target.every((block) => block.id !== id)
+  );
 }
 var rootDirectories = /* @__PURE__ */ new Set([
   ".",
@@ -4244,13 +4247,19 @@ var rootDirectories = /* @__PURE__ */ new Set([
 ]);
 function leftDirectory(commands, position) {
   const target = commands[position]?.blocks ?? [];
-  return commands.slice(0, position).some(({ words, blocks }) => {
-    const [name = "", directory = ""] = words;
-    if (!["cd", "pushd", "popd"].includes(name) || rootDirectories.has(directory)) return false;
-    return blocks.every(
-      ({ id, kind }) => kind !== "subshell" || target.some((block) => block.id === id)
-    );
-  });
+  let moved = false;
+  for (const command of commands.slice(0, position)) {
+    const wrapped = ["builtin", "command"].includes(command.words[0] ?? "");
+    const [name = "", directory = ""] = command.words.slice(wrapped ? 1 : 0);
+    if (!["cd", "pushd", "popd"].includes(name)) continue;
+    const apart = blocksApart(command, target);
+    if (apart.some(({ kind }) => kind === "subshell")) continue;
+    if (!rootDirectories.has(directory)) moved = true;
+    else if (!/^\.\/?$/u.test(directory) && apart.length === 0 && runsUnconditionally(command)) {
+      moved = false;
+    }
+  }
+  return moved;
 }
 function failFastSetting({ words }) {
   if (words[0] !== "set") return null;
@@ -4384,7 +4393,7 @@ function gateResults(step) {
   const variables = () => new Map(step.variables);
   return commands.flatMap((command, position) => {
     const direct = namesDecisionAt(commands, position, variables(), step) ? new Walk(commands, position, variables(), step, step.failFast).results("success") : [];
-    const inside = calledResults(command, step, leftDirectory(commands, position));
+    const inside = calledResults(commands, position, step);
     if (!inside) return direct;
     return [
       ...direct,
@@ -4407,11 +4416,12 @@ function invokedScript({ words }, step) {
   const certain = position === run || inlineShells.test(name) && shellOptions.test(options);
   return { path, position, certain, elsewhere, failFast: /(?:^| )-[a-z]*e/u.test(options) };
 }
-function calledResults(command, step, moved) {
-  const invoked = invokedScript(command, step);
+function calledResults(commands, position, step) {
+  const command = commands[position];
+  const invoked = command ? invokedScript(command, step) : null;
   const text = invoked ? step.scripts.get(invoked.path) : void 0;
-  if (!invoked || text === void 0 || !step.namesDecision(text)) return null;
-  const here = !invoked.elsewhere && !moved;
+  if (!command || !invoked || text === void 0 || !step.namesDecision(text)) return null;
+  const here = !invoked.elsewhere && !leftDirectory(commands, position);
   const readable = here && invoked.certain && shellScript.test(invoked.path);
   const script = readable ? parseShell(text) : null;
   return script ? scriptResults(script, command, invoked, step) : unreadGate;
@@ -6434,21 +6444,20 @@ function githubStepPreflights(step, job, workflow, harnesses, wired) {
   if (!run?.script || !run.atRoot) return [];
   const commands = inlinedCommands(run.script);
   return commands.flatMap((command, position) => {
-    if (!commandFailsStep(commands, position, run.failFast)) return [];
-    const moved = leftDirectory(commands, position);
-    return harnesses.flatMap((harness) => {
+    const matches3 = harnesses.flatMap((harness) => {
       const resolution = hookCommandScript(harness, command.text.replaceAll("\\\n", " "));
       if (!("script" in resolution)) return [];
       const { script, args } = resolution;
-      return wired.filter((preflight) => preflight.script === script).map((preflight) => {
-        const sameArguments = preflight.args.join("\n") === args.join("\n");
-        const doubt = sameArguments ? null : "with other arguments than in the hook";
-        return {
-          step,
-          harness: preflight.hook.harness.id,
-          doubt: moved ? "from another directory" : doubt
-        };
-      });
+      return wired.filter((preflight) => preflight.script === script).map((preflight) => ({
+        id: preflight.hook.harness.id,
+        sameArguments: preflight.args.join("\n") === args.join("\n")
+      }));
+    });
+    if (matches3.length === 0 || !commandFailsStep(commands, position, run.failFast)) return [];
+    const moved = leftDirectory(commands, position);
+    return matches3.map(({ id, sameArguments }) => {
+      const doubt = sameArguments ? null : "with other arguments than in the hook";
+      return { step, harness: id, doubt: moved ? "from another directory" : doubt };
     });
   });
 }
@@ -9396,13 +9405,20 @@ async function undocumentedEnvironments(context, { environments: environments2 }
     lines: passageLines(text, declaration)
   }));
   const missing = environments2.kinds.flatMap(({ name, terms }) => {
-    const named = (text) => terms.some((term) => containsPositiveTerm(text, term));
+    const named = (text) => terms.some((term) => namesEnvironment(text, term));
     if (records.some(({ environment }) => named(environment))) return [];
     const source = passages.find(({ lines }) => lines.some(named));
     return source ? [`no active record names the ${name} that ${source.path} declares`] : [];
   });
   const unknown = unread.filter(({ path }) => /\.(?:adoc|mdx?|rst|txt)$/iu.test(path)).map((file) => `${unreadNote(file)}, so it may declare more environments`);
   return [...missing, ...unknown];
+}
+function namesEnvironment(text, term) {
+  return termOccurrences(text, term).some(({ prefix, suffix }) => {
+    const before = (prefix.split("|").at(-1) ?? "").replaceAll(/\bwithout\b[^,]*,/gi, "");
+    const ruledOut = /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
+    return !hasNegativePrefix(before) && !ruledOut.test(suffix) && !hasPlaceholderQualifier(prefix, suffix);
+  });
 }
 function passageLines(text, {
   groups,

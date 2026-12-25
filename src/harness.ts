@@ -506,23 +506,22 @@ function githubStepPreflights(
   if (!run?.script || !run.atRoot) return [];
   const commands = inlinedCommands(run.script);
   return commands.flatMap((command, position) => {
-    if (!commandFailsStep(commands, position, run.failFast)) return [];
-    const moved = leftDirectory(commands, position);
-    return harnesses.flatMap((harness) => {
+    const matches = harnesses.flatMap((harness) => {
       const resolution = hookCommandScript(harness, command.text.replaceAll('\\\n', ' '));
       if (!('script' in resolution)) return [];
       const { script, args } = resolution;
       return wired
         .filter((preflight) => preflight.script === script)
-        .map((preflight): PreflightStep => {
-          const sameArguments = preflight.args.join('\n') === args.join('\n');
-          const doubt = sameArguments ? null : 'with other arguments than in the hook';
-          return {
-            step,
-            harness: preflight.hook.harness.id,
-            doubt: moved ? 'from another directory' : doubt,
-          };
-        });
+        .map((preflight) => ({
+          id: preflight.hook.harness.id,
+          sameArguments: preflight.args.join('\n') === args.join('\n'),
+        }));
+    });
+    if (matches.length === 0 || !commandFailsStep(commands, position, run.failFast)) return [];
+    const moved = leftDirectory(commands, position);
+    return matches.map(({ id, sameArguments }): PreflightStep => {
+      const doubt = sameArguments ? null : 'with other arguments than in the hook';
+      return { step, harness: id, doubt: moved ? 'from another directory' : doubt };
     });
   });
 }

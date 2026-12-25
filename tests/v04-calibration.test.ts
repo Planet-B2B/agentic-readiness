@@ -3872,6 +3872,50 @@ describe('v0.5 calibration corpus (RFC 004)', () => {
     }
   }, 30_000);
 
+  it('compares containment records with the environments that the guidance declares', async () => {
+    const { benchmark, controls } = await loadBenchmark(v05Root);
+    const contained = {
+      state: 'contained',
+      enforcement: 'managed-configuration',
+      enforced_by: 'managed agent settings',
+    };
+    const record = {
+      environment: 'local checkout',
+      components: {
+        filesystem_scope: contained,
+        network_egress: contained,
+        credential_placement: contained,
+      },
+      references: ['https://example.invalid/evidence/containment'],
+      collected_at: '2026-12-13T08:00:00Z',
+      expires_at: '2027-01-13T08:00:00Z',
+    };
+    const results: Record<string, string | undefined> = {};
+    const expected = {
+      '': 'met',
+      'The CI runner runs the required gates without network access.': 'unknown',
+      'Without network access, the hosted sandbox runs the same checks.': 'unknown',
+      'Agents also run on CI runners.': 'unknown',
+      'Agents never run in a dev container.': 'met',
+      'The dev container is not supported for agents.': 'met',
+    };
+    for (const line of Object.keys(expected)) {
+      const repository = await gitFixture({
+        'AGENTS.md': `# Agents\n\nIn a local checkout, the required gate is satisfied by \`npm test\`.\n${line}\n`,
+      });
+      try {
+        const report = await assess(repository, benchmark, controls, 'pr-creation', {
+          now: new Date(v05DefaultAssessedAt),
+          agentEvidence: v05EvidenceBundle(repository, { containment: [record] }),
+        });
+        results[line] = controlStatus(report, 'ADRB-SEC-007')?.status;
+      } finally {
+        await rm(repository, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 30_000);
+
   it('counts a preflight claim only beside session records and never against a judged hook', async () => {
     const { benchmark, controls } = await loadBenchmark(v05Root);
     const preflight = async (files: Record<string, string>, contents: Record<string, unknown>) => {
@@ -5433,6 +5477,13 @@ const v05HarnessEdgeCases: CalibrationCase[] = [
       ['an-earlier-cd', 'unknown', ['cd tools', v05PreflightCommand]],
       ['a-subshell-that-moved', 'met', ['(cd tools && ls)', v05PreflightCommand]],
       ['a-cd-to-the-root', 'met', ['cd "$GITHUB_WORKSPACE"', v05PreflightCommand]],
+      ['a-builtin-cd', 'unknown', ['builtin cd tools', v05PreflightCommand]],
+      ['a-return-to-the-root', 'met', ['cd tools', 'cd "$GITHUB_WORKSPACE"', v05PreflightCommand]],
+      [
+        'a-possible-return',
+        'unknown',
+        ['cd tools', 'true && cd "$GITHUB_WORKSPACE"', v05PreflightCommand],
+      ],
     ] as const
   ).map(([id, status, run]) =>
     v05HarnessCase(

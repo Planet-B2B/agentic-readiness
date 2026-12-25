@@ -117,13 +117,37 @@ controls:
           declared_by: ADRB-ENV-005
           kinds:
             - name: local checkout
-              terms: [local checkout, local clone, developer machine]
+              terms:
+                [
+                  local checkout,
+                  local checkouts,
+                  local clone,
+                  local clones,
+                  developer machine,
+                  developer machines,
+                ]
             - name: hosted sandbox
-              terms: [hosted sandbox, cloud sandbox, remote sandbox]
+              terms:
+                [
+                  hosted sandbox,
+                  hosted sandboxes,
+                  cloud sandbox,
+                  cloud sandboxes,
+                  remote sandbox,
+                  remote sandboxes,
+                ]
             - name: CI runner
-              terms: [ci runner, hosted runner, self-hosted runner]
+              terms:
+                [
+                  ci runner,
+                  ci runners,
+                  hosted runner,
+                  hosted runners,
+                  self-hosted runner,
+                  self-hosted runners,
+                ]
             - name: dev container
-              terms: [dev container, devcontainer]
+              terms: [dev container, dev containers, devcontainer, devcontainers]
     remediation: Limit what an agent can write, which hosts it can reach and where credentials are placed, through managed configuration or the hosted environment instead of settings the machine can override, and record the evidence for every agent environment.
   - id: ADRB-SEC-005
     level: 3

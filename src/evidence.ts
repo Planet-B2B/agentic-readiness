@@ -3300,7 +3300,7 @@ async function undocumentedEnvironments(
     lines: passageLines(text, declaration),
   }));
   const missing = environments.kinds.flatMap(({ name, terms }) => {
-    const named = (text: string) => terms.some((term) => containsPositiveTerm(text, term));
+    const named = (text: string) => terms.some((term) => namesEnvironment(text, term));
     if (records.some(({ environment }) => named(environment))) return [];
     const source = passages.find(({ lines }) => lines.some(named));
     return source ? [`no active record names the ${name} that ${source.path} declares`] : [];
@@ -3309,6 +3309,24 @@ async function undocumentedEnvironments(
     .filter(({ path }) => /\.(?:adoc|mdx?|rst|txt)$/iu.test(path))
     .map((file) => `${unreadNote(file)}, so it may declare more environments`);
   return [...missing, ...unknown];
+}
+
+/**
+ * Whether a line names an environment that agents do run in. "Without network access, the CI runner"
+ * and "the CI runner never deploys" restrict one; "never in a CI runner" and "the CI runner is not
+ * supported" rule it out.
+ */
+function namesEnvironment(text: string, term: string): boolean {
+  return termOccurrences(text, term).some(({ prefix, suffix }) => {
+    const before = (prefix.split('|').at(-1) ?? '').replaceAll(/\bwithout\b[^,]*,/gi, '');
+    const ruledOut =
+      /^\s*(?:(?:is|are)\s+)?(?:(?:not|never)\s+(?:allowed|available|permitted|supported|used)|forbidden|prohibited|unavailable|unsupported)\b/i;
+    return (
+      !hasNegativePrefix(before) &&
+      !ruledOut.test(suffix) &&
+      !hasPlaceholderQualifier(prefix, suffix)
+    );
+  });
 }
 
 /** The lines of every passage that is short enough and matches enough groups. */
