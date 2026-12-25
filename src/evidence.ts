@@ -1793,7 +1793,7 @@ function githubInputIsEnabled(value: unknown): boolean {
   return typeof value === 'string' && value.trim().toLowerCase() !== 'false';
 }
 
-const githubLiteral = String.raw`'(?:[^']|'')*'`;
+const githubLiteral = `'(?:[^']|'')*'`;
 
 /**
  * The `${{ ... }}` expressions in a value that always contribute what they name. Text outside them

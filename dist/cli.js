@@ -3142,7 +3142,7 @@ function afterWrapper(words, from, wrapper) {
   if (index === null) return null;
   if (!wrapper.duration) return { index, duration: null };
   const duration = words[index] ?? "";
-  return /^\.?\d|\$/u.test(duration) ? { index: index + 1, duration } : { index, duration: null };
+  return /(?:^\.?\d)|\$/u.test(duration) ? { index: index + 1, duration } : { index, duration: null };
 }
 function afterOptions(words, from, { flags = [], values = [], assignments = false }) {
   let index = from;
@@ -5792,22 +5792,7 @@ function shellScriptBlocking(harness, contract, text) {
     };
   }
   const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
-  if (blockingExits.length === 0) {
-    const outputs = contract.json_decisions.map((decision) => ({
-      decision: `structured "${decision.field}": "${decision.value}" output`,
-      output: decisionOutput(commands, decision)
-    }));
-    const printed = outputs.find(({ output }) => output === "printed");
-    if (printed) return { method: `a ${printed.decision}` };
-    const unclear = outputs.find(({ output }) => output === "unclear");
-    if (unclear) {
-      return { unread: `may print a ${unclear.decision} in a form this check does not follow` };
-    }
-    const alternatives = contract.json_decisions.length > 0 ? " or a structured decision" : "";
-    return {
-      reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`
-    };
-  }
+  if (blockingExits.length === 0) return decisionBlocking(harness, contract, commands);
   if (harness.exit_requires_stderr_reason) {
     const reasons = blockingExits.map((exit) => reasonBefore(commands, exit));
     if (reasons.includes("missing")) {
@@ -5822,6 +5807,23 @@ function shellScriptBlocking(harness, contract, text) {
     }
   }
   return { method: `exit ${code}${harness.exit_requires_stderr_reason ? " with a reason" : ""}` };
+}
+function decisionBlocking(harness, contract, commands) {
+  const outputs = contract.json_decisions.map((decision) => ({
+    decision: `structured "${decision.field}": "${decision.value}" output`,
+    output: decisionOutput(commands, decision)
+  }));
+  const printed = outputs.find(({ output }) => output === "printed");
+  if (printed) return { method: `a ${printed.decision}` };
+  const unclear = outputs.find(({ output }) => output === "unclear");
+  if (unclear) {
+    return { unread: `may print a ${unclear.decision} in a form this check does not follow` };
+  }
+  const code = harness.blocking_exit_code;
+  const alternatives = contract.json_decisions.length > 0 ? " or a structured decision" : "";
+  return {
+    reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`
+  };
 }
 function shellExits(commands) {
   return commands.flatMap((command, position) => {
@@ -7881,7 +7883,7 @@ function githubInputIsEnabled(value) {
   if (value === true) return true;
   return typeof value === "string" && value.trim().toLowerCase() !== "false";
 }
-var githubLiteral = String.raw`'(?:[^']|'')*'`;
+var githubLiteral = `'(?:[^']|'')*'`;
 function githubExpressions(value) {
   const expression = new RegExp(String.raw`\$\{\{((?:${githubLiteral}|[^'}])*)\}\}`, "g");
   return [...value.matchAll(expression)].map((match) => match[1] ?? "").filter((body) => !/[&|!=<>]/.test(body.replace(new RegExp(githubLiteral, "g"), "")));

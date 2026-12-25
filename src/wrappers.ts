@@ -150,7 +150,9 @@ function afterWrapper(
   if (!wrapper.duration) return { index, duration: null };
   const duration = words[index] ?? '';
   // Without a duration `timeout` fails, so it limits nothing.
-  return /^\.?\d|\$/u.test(duration) ? { index: index + 1, duration } : { index, duration: null };
+  return /(?:^\.?\d)|\$/u.test(duration)
+    ? { index: index + 1, duration }
+    : { index, duration: null };
 }
 
 /** The position after a wrapper's options, or null when one of them is not known. */

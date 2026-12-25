@@ -282,22 +282,7 @@ export function shellScriptBlocking(
     };
   }
   const blockingExits = exits.filter(({ code: exitCode }) => exitCode === code);
-  if (blockingExits.length === 0) {
-    const outputs = contract.json_decisions.map((decision) => ({
-      decision: `structured "${decision.field}": "${decision.value}" output`,
-      output: decisionOutput(commands, decision),
-    }));
-    const printed = outputs.find(({ output }) => output === 'printed');
-    if (printed) return { method: `a ${printed.decision}` };
-    const unclear = outputs.find(({ output }) => output === 'unclear');
-    if (unclear) {
-      return { unread: `may print a ${unclear.decision} in a form this check does not follow` };
-    }
-    const alternatives = contract.json_decisions.length > 0 ? ' or a structured decision' : '';
-    return {
-      reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`,
-    };
-  }
+  if (blockingExits.length === 0) return decisionBlocking(harness, contract, commands);
   if (harness.exit_requires_stderr_reason) {
     const reasons = blockingExits.map((exit) => reasonBefore(commands, exit));
     if (reasons.includes('missing')) {
@@ -312,6 +297,29 @@ export function shellScriptBlocking(
     }
   }
   return { method: `exit ${code}${harness.exit_requires_stderr_reason ? ' with a reason' : ''}` };
+}
+
+/** How a script without a blocking exit code may still block: a decision printed for the harness. */
+function decisionBlocking(
+  harness: Harness,
+  contract: HarnessBlockingEvent,
+  commands: ShellCommand[],
+): BlockingResult {
+  const outputs = contract.json_decisions.map((decision) => ({
+    decision: `structured "${decision.field}": "${decision.value}" output`,
+    output: decisionOutput(commands, decision),
+  }));
+  const printed = outputs.find(({ output }) => output === 'printed');
+  if (printed) return { method: `a ${printed.decision}` };
+  const unclear = outputs.find(({ output }) => output === 'unclear');
+  if (unclear) {
+    return { unread: `may print a ${unclear.decision} in a form this check does not follow` };
+  }
+  const code = harness.blocking_exit_code;
+  const alternatives = contract.json_decisions.length > 0 ? ' or a structured decision' : '';
+  return {
+    reason: `has no failure path that ${harness.name} blocks on (exit ${code}${alternatives})`,
+  };
 }
 
 /** The `exit` commands that end the script itself, not a subshell or part of a pipeline. */
